@@ -27,4 +27,6 @@ def csa_compress_regions_eager(index_k: torch.Tensor, index_z: torch.Tensor, reg
     shape = (region_count, region_size, *index_k.shape[1:])
     keys = index_k[: region_count * region_size].reshape(shape).float()
     logits = index_z[: region_count * region_size].reshape(shape).float()
-    return (torch.softmax(logits, dim=1) * keys).sum(dim=1)
+    weights = (logits - logits.amax(dim=(1, 3), keepdim=True)).exp()
+    denominator = weights.sum(dim=1).clamp_min(1.0e-20)
+    return (weights * keys).sum(dim=1) / denominator

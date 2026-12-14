@@ -34,7 +34,7 @@ from fsdp_turbo.ops.registry import register_op
 from .csa_compress_regions_eager import csa_compress_regions_eager
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["key_token_stride", "key_head_stride", "logit_token_stride", "logit_head_stride"])
 def _compress_kernel(
     keys,
     logits,
@@ -63,17 +63,24 @@ def _compress_kernel(
     logit_offsets = absolute_tokens[:, None] * logit_token_stride + head * logit_head_stride + dims[None, :]
     key_values = tl.load(keys + key_offsets, mask=mask, other=0).to(tl.float32)
     logit_values = tl.load(logits + logit_offsets, mask=mask, other=float("-inf")).to(tl.float32)
-    # Padded dimensions have no valid tokens; give them a finite shift.
-    shift = tl.where(dims < DIM, tl.max(logit_values, axis=0), 0.0)
-    weights = tl.exp(logit_values - shift[None, :])
+    # Match inference: one shared maximum per complete region and KV head.
+    shared_max = tl.max(logit_values)
+    weights = tl.exp(logit_values - shared_max)
     denominator = tl.sum(weights, axis=0)
-    probabilities = weights / tl.where(dims < DIM, denominator, 1.0)[None, :]
-    compressed = tl.sum(probabilities * key_values, axis=0)
+    divisor = tl.maximum(denominator, 1.0e-20)
+    compressed = tl.sum(weights * key_values, axis=0) / divisor
+    if BACKWARD:
+        probabilities = weights / divisor[None, :]
     output_offsets = (region.to(tl.int64) * HEADS + head) * DIM + dims
     if BACKWARD:
         grad_output = tl.load(upstream + output_offsets, mask=dims < DIM, other=0)
         key_gradient = probabilities * grad_output[None, :]
-        logit_gradient = key_gradient * (key_values - compressed[None, :])
+        clipped = denominator < 1.0e-20
+        center = tl.where(clipped, 0.0, compressed)
+        logit_gradient = key_gradient * (key_values - center[None, :])
+        max_mask = mask & (logit_values == shared_max)
+        shift_grad = tl.sum(tl.where(clipped, grad_output * compressed, 0.0))
+        logit_gradient -= tl.where(max_mask, shift_grad / tl.sum(max_mask.to(tl.float32)), 0.0)
         gradient_offsets = (absolute_tokens[:, None] * HEADS + head) * DIM + dims[None, :]
         tl.store(grad_keys + gradient_offsets, key_gradient, mask=mask)
         tl.store(grad_logits + gradient_offsets, logit_gradient, mask=mask)

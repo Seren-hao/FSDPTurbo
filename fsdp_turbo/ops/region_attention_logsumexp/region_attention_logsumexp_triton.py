@@ -32,14 +32,15 @@ _BLOCK_REGIONS_BY_DEVICE: dict[tuple[torch.device, bool], int] = {}
 logger = logging.getLogger(__name__)
 
 
-@triton.jit(do_not_specialize=["query_start"])
+# Sequence and tail chunk lengths vary across RL micro-batches; avoid per-length compiles.
+@triton.jit(do_not_specialize=["query_start", "query_count", "region_count", "region_program_count"])
 def _region_attention_logsumexp_kernel(
     query_ptr,
     key_ptr,
     output_ptr,
     query_start,
-    query_count: tl.constexpr,
-    region_count: tl.constexpr,
+    query_count,
+    region_count,
     query_stride_c: tl.constexpr,
     query_stride_g: tl.constexpr,
     query_stride_h: tl.constexpr,
@@ -55,7 +56,7 @@ def _region_attention_logsumexp_kernel(
     BLOCK_R: tl.constexpr,
     BLOCK_D: tl.constexpr,
     REGION_TILES_PER_PROGRAM: tl.constexpr,
-    region_program_count: tl.constexpr,
+    region_program_count,
 ):
     program_id = tl.program_id(0)
     group = program_id % group_count
