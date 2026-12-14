@@ -15,7 +15,7 @@
 
 import torch
 
-from fsdp_turbo.ops.loss import cce_loss
+from fsdp_turbo.ops.cce_loss import cce_loss
 
 
 def chunk_loss_cce_fused(
@@ -25,15 +25,21 @@ def chunk_loss_cce_fused(
     vt: int = 4096,
     ignore_index: int = -100,
     seq_chunk_size: int | None = None,
+    store_logits: bool = False,
 ) -> torch.Tensor:
-    """Return the summed cross-entropy without constructing full logits on NPU.
+    """Return summed cross-entropy with optional token and vocabulary chunking.
 
-    ``hidden_states`` is [B, S, H] or [N, H], ``head_weight`` is the full
-    [V, H] classifier weight, and ``shift_labels`` contains the corresponding
-    already-shifted labels. The NPU implementation uses bf16 inputs and Triton.
-    ``vt`` controls vocabulary tile size. A positive ``seq_chunk_size`` limits
-    the flattened valid tokens per invocation; None or <= 0 disables this limit.
-    The CPU fallback uses ordinary PyTorch cross-entropy and materializes logits.
+    ``hidden_states`` is ``[B, S, H]`` or ``[N, H]``, ``head_weight`` is the full
+    ``[V, H]`` classifier weight, and ``shift_labels`` contains corresponding
+    already-shifted labels. ``vt`` controls vocabulary tile size. A positive
+    ``seq_chunk_size`` limits valid tokens per invocation; None or <= 0 disables
+    this limit. The NPU implementation uses Triton and does not materialize full
+    logits by default. The eager fallback uses ordinary PyTorch cross-entropy.
+
+    If ``store_logits`` is true, the fused backend retains full logits in the
+    hidden dtype for backward instead of recomputing vocabulary tiles. This adds
+    ``N_valid * V * element_size`` bytes across retained sequence chunks and is
+    automatically disabled when gradients are not required.
     """
     if vt <= 0:
         raise ValueError("vt (vocab tile size) must be positive")
@@ -53,6 +59,6 @@ def chunk_loss_cce_fused(
         loss = hidden.new_zeros((), dtype=torch.float32)
         for start in range(0, hidden.shape[0], seq_chunk_size):
             stop = start + seq_chunk_size
-            loss = loss + cce_loss(hidden[start:stop], head_weight, labels[start:stop], vt, ignore_index)
+            loss = loss + cce_loss(hidden[start:stop], head_weight, labels[start:stop], vt, ignore_index, store_logits)
         return loss
-    return cce_loss(hidden, head_weight, labels, vt, ignore_index)
+    return cce_loss(hidden, head_weight, labels, vt, ignore_index, store_logits)

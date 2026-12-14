@@ -171,7 +171,7 @@ files:
     type: upstream
   - path: "./fsdp_turbo/ops/triton/causal_conv1d_kernel.py"
     type: upstream
-  - path: "./fsdp_turbo/ops/triton/chunkloss_cce_kernels.py"
+  - path: "./fsdp_turbo/ops/cce_loss/cce_loss_triton.py"
     type: upstream
   - path: "./fsdp_turbo/ops/triton/utils.py"
     type: upstream

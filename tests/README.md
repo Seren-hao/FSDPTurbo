@@ -25,6 +25,7 @@ CI 门禁用例看护仓库重点模型和基础特性，覆盖冒烟测试场�
 | UT | ops | fused_matmul eager参考结果与ascendc不可用时的回退 | [test_fused_matmul.py](unit_tests/ops/test_fused_matmul.py) | Y | | |
 | UT | utils | module patch | [test_patch.py](unit_tests/utils/test_patch.py) | Y | | |
 | UT | ops | Clipped SwiGLU 参考实现、梯度、边界与接口约束；可选真实 NPU 前反向 | [test_clipped_swiglu.py](unit_tests/ops/test_clipped_swiglu.py) | Y | | |
+| UT | ops | CCE eager参考、logits保存/重算、序列分块及跨流梯度初始化时序；可选真实NPU前反向 | [test_cce_loss.py](unit_tests/ops/test_cce_loss.py) | Y | | |
 | UT | ops | DeepGEMM wo_a 可选后端、参考梯度、非连续输入、重算及配置校验；可选真实 NPU 前反向 | [test_attention_projection.py](unit_tests/ops/test_attention_projection.py) | Y | | |
 
 Clipped SwiGLU 用例使用合成张量，无权重或数据集依赖。默认执行 CPU 用例；真实 NPU
@@ -34,6 +35,13 @@ Clipped SwiGLU 用例使用合成张量，无权重或数据集依赖。默认�
 ```bash
 python -m pytest tests/unit_tests/ops/test_clipped_swiglu.py -q
 RUN_NPU_TESTS=1 python -m pytest tests/unit_tests/ops/test_clipped_swiglu.py -q
+```
+
+CCE用例默认执行CPU eager参考与全忽略标签场景；真实NPU数值、logits分配和流时序用例需显式设置`RUN_NPU_TESTS=1`。
+
+```bash
+python -m pytest tests/unit_tests/ops/test_cce_loss.py -q
+RUN_NPU_TESTS=1 python -m pytest tests/unit_tests/ops/test_cce_loss.py -q
 ```
 
 DeepSeek V4.1 `wo_a` 的参考梯度、空输入、配置校验、三路适配器、非连续输入/梯度、重算及连续更新

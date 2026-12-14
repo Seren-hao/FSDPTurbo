@@ -11,14 +11,28 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
 """Pure PyTorch reference for summed linear cross-entropy."""
 
+import torch
 import torch.nn.functional as F
 
 from fsdp_turbo.ops.registry import register_op
 
 
-@register_op('cce_loss', 'cpu')
-def cce_loss_cpu(hidden_states, head_weight, shift_labels, vocab_tile_size=4096, ignore_index=-100):
+@register_op("cce_loss", "eager")
+def cce_loss_eager(
+    hidden_states: torch.Tensor,
+    head_weight: torch.Tensor,
+    shift_labels: torch.Tensor,
+    vocab_tile_size: int = 4096,
+    ignore_index: int = -100,
+    store_logits: bool = False,
+) -> torch.Tensor:
+    """Compute summed linear cross-entropy with materialized FP32 logits.
+
+    ``vocab_tile_size`` and ``store_logits`` only tune fused backends and do not
+    change this reference implementation.
+    """
     logits = F.linear(hidden_states, head_weight).float()
-    return F.cross_entropy(logits, shift_labels, ignore_index=ignore_index, reduction='sum')
+    return F.cross_entropy(logits, shift_labels, ignore_index=ignore_index, reduction="sum")

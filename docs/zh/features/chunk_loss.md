@@ -20,6 +20,25 @@ memory:
 
 `chunk_loss_size` 是每块的序列token数，必须为正整数，建议不超过4096，默认值为512。字段校验在`FSDPTurboConfig.__post_init__`的`validate_chunk_loss_config`中；chunk loss不能与head/root的recompute/swap_activation钩子叠加（启动时报错）。开启后模型前向按块计算lm_head与交叉熵，`logits=None`。
 
+## CCE融合实现
+
+公共入口`fsdp_turbo.memory.chunk_loss.chunkloss_cce_fused.chunk_loss_cce_fused`提供基于Cut Cross-Entropy的词表分块实现。NPU Triton后端按词表tile执行投影和在线softmax，默认只保存反向重算所需的输入与logsumexp，不物化完整logits。标签移位和loss归一化由调用方负责。
+
+```python
+loss = chunk_loss_cce_fused(
+    hidden_states,
+    head_weight,
+    shift_labels,
+    vt=4096,
+    seq_chunk_size=1024,
+    store_logits=False,
+)
+```
+
+`store_logits`默认值为`False`。开启后，前向以hidden states的dtype保存完整logits，反向直接读回并跳过词表tile重算，以减少矩阵乘。该模式额外占用`N_valid * vocab_size * element_size`字节显存，其中`N_valid`为过滤忽略标签后的token数。使用`seq_chunk_size`时，各分块logits均保留到反向，因此减小分块不会降低这部分总显存占用。
+
+`store_logits`由训练调用方通过Python API传入，不属于`FSDPTurboConfig.memory`字段。在`no_grad`评估或输入均不要求梯度时不会保存完整logits。未开启该选项时，反向仍按原路径重算logits。
+
 ## 与上下文并行（CP）的关系
 
 Qwen3.8和Kimi K3的Chunk Loss均支持与CP组合。Kimi K3在超长序列（100k+）下推荐同时开启。CP前向（`fsdp_turbo/models/kimi/kimi_k3/kimi_k3_cp.py`）检测到

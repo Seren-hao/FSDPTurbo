@@ -11,7 +11,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from fsdp_turbo.ops.cpu.cce_loss import cce_loss_cpu
 from fsdp_turbo.ops.cpu.payload_quant import (
     dequant_fp8_blockwise_cpu,
     dequant_int8_per_row_cpu,
@@ -58,7 +57,6 @@ __all__ = [
     'dynamic_block_quant_cpu',
     'dynamic_quant_cpu',
     'fp8_payload_quant_supported_cpu',
-    'cce_loss_cpu',
     'attn_res_cpu',
     'causal_conv1d_cpu',
     'causal_conv1d_update_cpu',

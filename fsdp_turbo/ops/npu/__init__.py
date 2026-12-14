@@ -13,8 +13,6 @@
 # limitations under the License.
 import logging
 
-# Register the lazy adapter before imports of optional native libraries.
-from fsdp_turbo.ops.npu.cce_loss import cce_loss_npu
 from fsdp_turbo.ops.npu.payload_quant import (
     dequant_fp8_blockwise_npu,
     dequant_int8_per_row_npu,
@@ -82,7 +80,6 @@ __all__ = [
     'dynamic_block_quant_npu',
     'dynamic_quant_npu',
     'fp8_payload_quant_supported_npu',
-    'cce_loss_npu',
     'attn_res_npu',
     'causal_conv1d_npu',
     'causal_conv1d_update_npu',

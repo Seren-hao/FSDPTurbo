@@ -11,19 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Loss operators with device dispatch."""
 
-from fsdp_turbo.ops import dispatch_op
+"""Cross-entropy loss over vocabulary tiles."""
 
+from .cce_loss import cce_loss
 
-def cce_loss(hidden_states, head_weight, shift_labels, vocab_tile_size=4096, ignore_index=-100):
-    """Compute summed linear cross-entropy for flattened, already-shifted tokens."""
-    return dispatch_op(
-        'cce_loss',
-        hidden_states,
-        head_weight,
-        shift_labels,
-        vocab_tile_size,
-        ignore_index,
-        device_type=hidden_states.device.type,
-    )
+__all__ = ["cce_loss"]
