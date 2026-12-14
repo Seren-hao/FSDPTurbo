@@ -5,7 +5,7 @@ The FLA chunk kernels need an accelerator, so the scan entry is replaced by a
 distributed reference built on FLA's own ``naive_recurrent_gated_delta_rule``
 (gather segments, run the full-sequence recurrence, slice back).  This
 validates everything around the scan — Ulysses head all-to-all, conv-tail
-exchange, conv/decay parameter slicing, GQA-free reshapes, the inverse
+exchange, conv/decay parameter slicing, grouped-head expansion, the inverse
 all-to-all and the gated norm — against a single-process reference.
 ``build_cp_context`` itself is pure PyTorch and is tested unmocked.
 """
@@ -83,6 +83,10 @@ def _naive_scan_inputs(module, mixed_qkv, b, a):
     q = q.view(batch, length, module.num_k_heads, module.head_k_dim)
     k = k.view(batch, length, module.num_k_heads, module.head_k_dim)
     v = v.view(batch, length, module.num_v_heads, module.head_v_dim)
+    if module.num_v_heads != module.num_k_heads:
+        repeats = module.num_v_heads // module.num_k_heads
+        q = q.repeat_interleave(repeats, dim=2)
+        k = k.repeat_interleave(repeats, dim=2)
     beta = b.sigmoid()
     g = -module.A_log.float().exp() * F.softplus(a.float() + module.dt_bias)
     return q, k, v, g, beta
@@ -182,7 +186,7 @@ def _mock_resolve_gdn_func(self, name, module_name=None):
     return {"causal_conv1d_fn": _cpu_causal_conv1d, "chunk_gated_delta_rule": _cpu_chunk_gdn}.get(name)
 
 
-def _gdn_worker(rank, world, port, kv_size, ulysses_size, seed):
+def _gdn_worker(rank, world, port, kv_size, ulysses_size, seed, value_heads=4):
     _init_gloo(rank, world, port)
     ulysses_rank = rank % ulysses_size
     kv_rank = rank // ulysses_size
@@ -200,7 +204,7 @@ def _gdn_worker(rank, world, port, kv_size, ulysses_size, seed):
                 kv_group = group
 
         torch.manual_seed(seed)
-        module = _FakeGDN(hidden=24, k_heads=4, v_heads=4, head_k=8, head_v=8, kernel=4)
+        module = _FakeGDN(hidden=24, k_heads=4, v_heads=value_heads, head_k=8, head_v=8, kernel=4)
         seq_len = 64
         torch.manual_seed(seed + 1)
         hidden_full = torch.randn(1, seq_len, 24)
@@ -277,8 +281,25 @@ def _cp_context_worker(rank, world, port):
 
 
 class GDNKVAllGatherCPTests(unittest.TestCase):
+    def test_expand_gdn_heads_matches_repeat_interleave(self):
+        for heads, repeats in ((1, 2), (3, 2), (2, 4)):
+            with self.subTest(heads=heads, repeats=repeats):
+                packed = torch.randn(2, 5, 3 * heads, 8)
+                states = packed[:, :, heads : 2 * heads].requires_grad_()
+                actual = gdn_mod.expand_gdn_heads(states, repeats)
+                expected = states.repeat_interleave(repeats, dim=2)
+                self.assertTrue(actual.is_contiguous())
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                grad = torch.arange(actual.numel(), dtype=states.dtype).reshape_as(actual)
+                torch.testing.assert_close(
+                    torch.autograd.grad(actual, states, grad)[0],
+                    torch.autograd.grad(expected, states, grad)[0],
+                    rtol=0,
+                    atol=0,
+                )
+
     def test_gdn_forward_and_backward_kv2_ulysses2(self):
-        mp.spawn(_gdn_worker, args=(4, 29631, 2, 2, 2024), nprocs=4, join=True)
+        mp.spawn(_gdn_worker, args=(4, 29631, 2, 2, 2024, 8), nprocs=4, join=True)
 
     def test_gdn_forward_kv4_ulysses1(self):
         mp.spawn(_gdn_worker, args=(4, 29632, 4, 1, 2025), nprocs=4, join=True)

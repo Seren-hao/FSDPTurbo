@@ -1,5 +1,6 @@
 # Copyright (c) 2026, Huawei Technologies Co., Ltd. All rights reserved.
 import sys
+from importlib import import_module
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from types import ModuleType
@@ -71,6 +72,92 @@ def test_chunk_gdn_npu_registry_uses_ascendc_when_available():
 
     registered = get_op('chunk_gated_delta_rule', 'npu')
     assert registered.__name__ == 'chunk_gdn_npu'
+
+
+@pytest.mark.parametrize(
+    ("backend", "value_heads", "decode", "expected_qk_heads"),
+    [
+        ("ascendc", 4, False, 2),
+        ("ascendc", 10, False, 10),
+        ("ascendc", 4, True, 4),
+        ("eager", 4, False, 4),
+        ("auto", 4, False, 4),
+    ],
+)
+def test_qwen35_moe_gdn_head_routing(monkeypatch, backend, value_heads, decode, expected_qk_heads):
+    model = import_module("fsdp_turbo.models.qwen.qwen3_5_moe.modeling_qwen3_5_moe")
+    config = model.Qwen3_5MoeTextConfig(
+        hidden_size=16,
+        num_hidden_layers=1,
+        layer_types=["linear_attention"],
+        linear_num_key_heads=2,
+        linear_num_value_heads=value_heads,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        gdn_implementation=backend,
+    )
+    layer = model.Qwen3_5MoeGatedDeltaNet(config, 0).to(torch.bfloat16)
+    kernel = Mock(side_effect=lambda query, key, value, *args, **kwargs: (value, None))
+    monkeypatch.setattr(model, "fused_recurrent_gdn" if decode else "chunk_gdn", kernel)
+    monkeypatch.setattr(
+        model, "causal_conv1d_update" if decode else "causal_conv1d", lambda states, *args, **kwargs: (states, None)
+    )
+    cache = None
+    if decode:
+        cache = Mock(layers=[Mock(record_past=False, conv_states=[None], recurrent_states=[None])])
+        cache.has_previous_state.return_value = True
+    layer(torch.randn(1, 1 if decode else 3, 16, dtype=torch.bfloat16), cache_params=cache)
+    query, key, value = kernel.call_args.args[:3]
+    assert (query.size(2), key.size(2), value.size(2)) == (expected_qk_heads, expected_qk_heads, value_heads)
+
+
+@pytest.mark.parametrize(
+    ("batch_size", "sequence_length", "key_heads", "value_heads"),
+    [
+        (1, 128, 32, 32),
+        (1, 128, 16, 32),
+        (1, 128, 8, 24),
+        (1, 128, 8, 32),
+        (2, 127, 16, 32),
+        (2, 127, 8, 24),
+        (2, 127, 8, 32),
+        (2, 129, 16, 32),
+        (2, 129, 8, 24),
+        (2, 129, 8, 32),
+    ],
+)
+def test_ascendc_grouped_heads_match_explicit_expansion(batch_size, sequence_length, key_heads, value_heads):
+    if not torch.accelerator.is_available() or torch.accelerator.current_accelerator().type != "npu":
+        pytest.skip("requires an NPU with the AscendC GDN kernel")
+    pytest.importorskip("fla_npu")
+    pytest.importorskip("mindspeed_ops")
+    device = torch.accelerator.current_accelerator()
+    shape = (batch_size, sequence_length, value_heads, 128)
+    qk_shape = (*shape[:2], key_heads, shape[3])
+    inputs = [
+        torch.randn(size, device=device, dtype=torch.bfloat16).requires_grad_() for size in (qk_shape, qk_shape, shape)
+    ]
+    inputs.extend(
+        [
+            (-torch.rand(shape[:-1], device=device)).requires_grad_(),
+            torch.rand(shape[:-1], device=device, dtype=torch.bfloat16).requires_grad_(),
+        ]
+    )
+    options = dict(use_qk_l2norm_in_kernel=True, implementation="ascendc")
+    repeats = shape[2] // key_heads
+    query, key = (states.repeat_interleave(repeats, dim=2) for states in inputs[:2]) if repeats > 1 else inputs[:2]
+    reference, _ = chunk_gdn(query, key, *inputs[2:], **options)
+    upstream = torch.randn_like(reference)
+    reference_grads = torch.autograd.grad(reference, inputs, upstream)
+    actual, _ = chunk_gdn(*inputs, **options)
+    actual_grads = torch.autograd.grad(actual, inputs, upstream)
+    torch.testing.assert_close(actual, reference)
+    for index, (result, expected) in enumerate(zip(actual_grads, reference_grads)):
+        if repeats > 1 and index < 2:
+            error = (result.float() - expected.float()).norm()
+            assert error <= 0.01 * expected.float().norm()
+        else:
+            torch.testing.assert_close(result, expected)
 
 
 def test_fused_recurrent_gdn_npu_registry_available():

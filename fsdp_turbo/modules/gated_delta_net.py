@@ -31,6 +31,11 @@ from fsdp_turbo.distributed.context_parallel.ulysses.utils import (
 )
 
 
+def expand_gdn_heads(states: torch.Tensor, repeats: int) -> torch.Tensor:
+    """Repeat each BTHD query or key head consecutively, returning contiguous BTHD states."""
+    return states.unsqueeze(3).expand(-1, -1, -1, repeats, -1).flatten(2, 3).contiguous()
+
+
 def apply_mask_to_padding_states(hidden_states: torch.Tensor, attention_mask: Optional[torch.Tensor]):
     """
     # pylint: disable=import-errorZero padded hidden states when a two-dimensional mask is available."""
@@ -351,9 +356,10 @@ class GatedDeltaNet(nn.Module):
         else:
             g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
 
-        if local_num_v_heads // local_num_k_heads > 1:
-            query = query.repeat_interleave(local_num_v_heads // local_num_k_heads, dim=2)
-            key = key.repeat_interleave(local_num_v_heads // local_num_k_heads, dim=2)
+        head_repeats = local_num_v_heads // local_num_k_heads
+        if head_repeats > 1:
+            query = expand_gdn_heads(query, head_repeats)
+            key = expand_gdn_heads(key, head_repeats)
 
         if kv_size > 1:
             # FLA context-parallel scan across the KV-AllGather axis: the

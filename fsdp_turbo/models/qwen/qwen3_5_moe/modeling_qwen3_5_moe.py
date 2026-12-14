@@ -47,7 +47,7 @@ from fsdp_turbo.distributed.context_parallel.communication import (
 )
 from fsdp_turbo.distributed.context_parallel.loss import cp_compute_lm_loss
 from fsdp_turbo.distributed.context_parallel.ulysses.ulysses_attention import ulysses_context_parallel_attention
-from fsdp_turbo.modules.gated_delta_net import GatedDeltaNet
+from fsdp_turbo.modules.gated_delta_net import GatedDeltaNet, expand_gdn_heads
 from fsdp_turbo.ops.causal_conv1d import causal_conv1d, causal_conv1d_update
 from fsdp_turbo.ops.gdn import chunk_gdn, fused_recurrent_gdn
 from fsdp_turbo.ops.flash_attn import flash_attention_forward
@@ -187,8 +187,18 @@ class Qwen3_5MoeGatedDeltaNet(hf.Qwen3_5MoeGatedDeltaNet):
         key = key.reshape(batch_size, sequence_length, self.num_k_heads, self.head_k_dim)
         value = value.reshape(batch_size, sequence_length, self.num_v_heads, self.head_v_dim)
         if self.num_v_heads != self.num_k_heads:
-            query = query.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
-            key = key.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
+            head_repeats, remainder = divmod(self.num_v_heads, self.num_k_heads)
+            native_grouped_heads = (
+                self.gdn_implementation == "ascendc"
+                and cache_params is None
+                and query.dtype == torch.bfloat16
+                and self.head_k_dim == self.head_v_dim == 128
+                and remainder == 0
+                and 1 < head_repeats <= 4
+            )
+            if not native_grouped_heads:
+                query = expand_gdn_heads(query, head_repeats)
+                key = expand_gdn_heads(key, head_repeats)
         if decode:
             output, state = fused_recurrent_gdn(
                 query,
