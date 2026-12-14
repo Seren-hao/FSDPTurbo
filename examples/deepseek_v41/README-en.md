@@ -213,7 +213,7 @@ use the default value.
 | TileKernels sqrtsoftplus router | Set top-level `ops.sqrtsoftplus_router: tilekernels`, supporting normalized sqrtsoftplus routing with topk>1; explicit `eager` preserves the PyTorch path, and omitting the configuration selects automatically. See TileKernels |
 | TileKernels MhcPost | Optional for Ascend 950PR&950DT products; set top-level `ops.mhc_post: tilekernels`, replacing only post |
 | Engram Gate backend | `model.engram_gate_impl` takes `eager` (default), `pypto`, or `tilekernels`; TileKernels preserves the lookup table and WKV on Ascend 950PR&950DT products, replacing only the gate |
-| Clipped SwiGLU forward and backward fusion | Optional; set `model.use_fused_clipped_swiglu: true`, and the model's `swiglu_limit` must be greater than 0 |
+| Clipped SwiGLU forward and backward fusion | Optional; set `ops.clipped_swiglu: ascendc`, and the model's `swiglu_limit` must be greater than 0 |
 | Inplace-RoPE Triton operator | Optional; set `ops.inplace_rope: triton` |
 | DeepGEMM attention output projection | Optional; set top-level `ops.einsum: deepgemm`, optimizing only `wo_a` for BF16 NPU |
 | Vision FlashAttentionScore/Grad fusion operator | Optional; set `ops.vision_flash_attention: ascendc`; supports only BF16 |
@@ -243,7 +243,7 @@ distributed:
 
 TP, Ulysses, and KCP are all set to 1, and `memory.chunk_batch` is disabled. The example Trainer pads the sequence to the right according to the CP size and the compression ratio of each layer, and the padded length must be within `data.max_seq_length`. Each rank passes the complete, unshifted `labels`.
 
-SparseFlashMla selects the CANN implementation through top-level `ops.sparse_flash_mla: ascendc`; setting it to `eager` supports only the BSND PyTorch reference implementation. Enabling `model.use_fused_lightning_indexer`, `model.use_fused_clipped_swiglu`, and `ops.vision_flash_attention: ascendc` is allowed; Compressor selects the CANN implementation through top-level `ops.compressor: ascendc`. mHC selects the AscendC implementation through top-level `ops.mhc_pre_sinkhorn_premix: ascendc` and `ops.mhc_post: ascendc`.
+SparseFlashMla selects the CANN implementation through top-level `ops.sparse_flash_mla: ascendc`; setting it to `eager` supports only the BSND PyTorch reference implementation. Enabling `model.use_fused_lightning_indexer`, `ops.clipped_swiglu: ascendc`, and `ops.vision_flash_attention: ascendc` is allowed; Compressor selects the CANN implementation through top-level `ops.compressor: ascendc`. mHC selects the AscendC implementation through top-level `ops.mhc_pre_sinkhorn_premix: ascendc` and `ops.mhc_post: ascendc`.
 
 When recomputation is enabled per Block, the cross-layer KV and index states are explicitly passed, and the CP/EP communication is fully replayed.
 

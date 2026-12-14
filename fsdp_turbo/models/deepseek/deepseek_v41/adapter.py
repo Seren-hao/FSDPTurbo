@@ -516,7 +516,6 @@ def build_deepseek_v41_model(
     use_fused_lightning_indexer_loss: bool = False,
     indexer_loss_coeff: float = 0.0,
     ops: dict[str, Backend | None] | None = None,
-    use_fused_clipped_swiglu: bool = False,
     use_tnd_vision_flash_attn: bool = False,
     head_compute_dtype: Literal["fp32", "bf16"] = "fp32",
     chunk_loss: bool = False,
@@ -553,7 +552,6 @@ def build_deepseek_v41_model(
         use_fused_lightning_indexer_loss=use_fused_lightning_indexer_loss,
         indexer_loss_coeff=indexer_loss_coeff,
         ops=dict(selected_ops),
-        use_fused_clipped_swiglu=use_fused_clipped_swiglu,
         use_tnd_vision_flash_attn=use_tnd_vision_flash_attn,
     )
     return _build_deepseek_v41_model(

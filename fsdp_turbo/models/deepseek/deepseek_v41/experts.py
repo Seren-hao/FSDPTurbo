@@ -148,7 +148,6 @@ class DeepSeekV41Experts(nn.Module):
         intermediate_size: int,
         *,
         swiglu_limit: float = 0.0,
-        use_fused_clipped_swiglu: bool = False,
         dtype: torch.dtype | None = None,
     ) -> None:
         super().__init__()
@@ -156,7 +155,6 @@ class DeepSeekV41Experts(nn.Module):
         self.hidden_dim = hidden_size
         self.intermediate_size = intermediate_size
         self.limit = swiglu_limit if swiglu_limit > 0 else None
-        self.use_fused_clipped_swiglu = use_fused_clipped_swiglu
         self.act_fn = F.silu
         self.gate_up_proj = nn.Parameter(
             torch.empty(
@@ -174,6 +172,10 @@ class DeepSeekV41Experts(nn.Module):
                 dtype=dtype,
             )
         )
+
+    def apply_expert_activation(self, gate_up: torch.Tensor) -> torch.Tensor:
+        """Use the same clipped backend in native and EP expert computation."""
+        return limited_swiglu(gate_up, self.limit)
 
     def forward(
         self,
@@ -217,7 +219,7 @@ class DeepSeekV41Experts(nn.Module):
                 selected_hidden_states,
                 self.gate_up_proj[expert_index],
             ).float()
-            intermediate_states = limited_swiglu(gate_up_states, self.limit, fused=self.use_fused_clipped_swiglu)
+            intermediate_states = self.apply_expert_activation(gate_up_states)
             intermediate_states = intermediate_states * topk_weights[token_indices, topk_positions, None]
             expert_output = F.linear(
                 intermediate_states.to(hidden_states.dtype),
@@ -274,7 +276,7 @@ class DeepSeekV41Experts(nn.Module):
         intermediates = []
         for states, (rows, slots) in zip(gate_up.split(sizes), selections):
             states = states.float()
-            intermediate = limited_swiglu(states, self.limit, fused=self.use_fused_clipped_swiglu)
+            intermediate = self.apply_expert_activation(states)
             # Match eager type promotion and apply probabilities before down.
             intermediate = intermediate * probs[rows, slots, None]
             intermediates.append(intermediate.to(x.dtype))
@@ -362,7 +364,7 @@ class DeepSeekV41Experts(nn.Module):
             gate_up_proj,
             use_eager=False,
         ).float()
-        intermediate = limited_swiglu(gate_up, self.limit, fused=self.use_fused_clipped_swiglu)
+        intermediate = self.apply_expert_activation(gate_up)
         # Do not mutate an activation output that a fused backward may save.
         intermediate = intermediate * router_weights.float().unsqueeze(-1)
         expert_output = grouped_matmul(

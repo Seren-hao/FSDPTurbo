@@ -226,13 +226,12 @@ class Expert(nn.Module):
     range: the up branch is clamped on both sides, the gate branch only from above.
     """
 
-    def __init__(self, dim: int, inter_dim: int, dtype=None, swiglu_limit=0.0, use_fused_clipped_swiglu=False):
+    def __init__(self, dim: int, inter_dim: int, dtype: torch.dtype | None = None, swiglu_limit: float = 0.0) -> None:
         super().__init__()
         self.w1 = Linear(dim, inter_dim, dtype=dtype)
         self.w2 = Linear(inter_dim, dim, dtype=dtype)
         self.w3 = Linear(dim, inter_dim, dtype=dtype)
         self.swiglu_limit = swiglu_limit
-        self.use_fused_clipped_swiglu = use_fused_clipped_swiglu
 
     def forward(self, x: torch.Tensor, weights: torch.Tensor | None = None) -> torch.Tensor:
         """Apply the shared expert with FP32 activation and input-dtype projections."""
@@ -251,12 +250,9 @@ class Expert(nn.Module):
         weights: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Apply clipped SwiGLU, optional weights, and the original-dtype down projection."""
-        if self.use_fused_clipped_swiglu and self.swiglu_limit > 0:
-            x = limited_swiglu(torch.cat((gate, up), dim=-1), self.swiglu_limit, fused=True)
+        if self.swiglu_limit > 0:
+            x = limited_swiglu(torch.cat((gate, up), dim=-1), self.swiglu_limit)
         else:
-            if self.swiglu_limit > 0:
-                up = torch.clamp(up, min=-self.swiglu_limit, max=self.swiglu_limit)
-                gate = torch.clamp(gate, max=self.swiglu_limit)
             x = silu_mul(gate, up)
         if weights is not None:
             x = weights * x
@@ -282,14 +278,12 @@ class MoE(nn.Module):
             intermediate_size=args.moe_inter_dim,
             dtype=None,
             swiglu_limit=args.swiglu_limit,
-            use_fused_clipped_swiglu=args.use_fused_clipped_swiglu,
         )
         assert args.n_shared_experts == 1
         self.shared_experts = Expert(
             args.dim,
             args.moe_inter_dim,
             swiglu_limit=args.swiglu_limit,
-            use_fused_clipped_swiglu=args.use_fused_clipped_swiglu,
         )
 
     def forward(

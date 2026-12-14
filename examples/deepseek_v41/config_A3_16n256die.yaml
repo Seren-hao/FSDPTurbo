@@ -24,6 +24,7 @@ model:
   engram_storage_backend: "host_offload"
 
 ops:
+  clipped_swiglu: ascendc
   compressor: eager
   sparse_flash_mla: ascendc
   lightning_indexer_v2: ascendc

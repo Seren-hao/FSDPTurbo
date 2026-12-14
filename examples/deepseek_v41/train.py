@@ -137,7 +137,6 @@ class DeepseekV41Trainer(BaseTrainer):
             use_fused_lightning_indexer_loss=self.config.model.use_fused_lightning_indexer_loss,
             indexer_loss_coeff=self.config.model.indexer_loss_coeff,
             ops={name: value for name, value in asdict(self.config.ops).items() if value is not None},
-            use_fused_clipped_swiglu=self.config.model.use_fused_clipped_swiglu,
             head_compute_dtype=self.config.model.head_compute_dtype,
             chunk_loss=self.config.memory.chunk_loss,
             chunk_loss_size=self.config.memory.chunk_loss_size,

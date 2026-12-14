@@ -15,6 +15,7 @@ model:
   # Use CANN SparseFlashMla/SparseFlashMlaGrad instead of eager indexed attention.
 
 ops:
+  clipped_swiglu: ascendc
   compressor: eager
   sparse_flash_mla: ascendc
   lightning_indexer_v2: ascendc

@@ -130,7 +130,6 @@ class ModelArgs:
     indexer_loss_coeff: float = 0.0
     # Missing/None partial_rope uses eager; other entries use backend priority.
     ops: dict[str, Backend | None] = field(default_factory=dict)
-    use_fused_clipped_swiglu: bool = False
     # Pack images into one TND FlashAttentionScore call per vision block.
     use_tnd_vision_flash_attn: bool = False
     lightning_indexer_page_size: int = 128

@@ -24,6 +24,7 @@ model:
   # Select reference, PyPTO-Pro or TileKernels Engram gating.
   # The pypto backend retains its eager fallback when pypto_pro is unavailable.
 ops:
+  clipped_swiglu: ascendc
   engram_gate: eager
   compressor: ascendc
   sparse_flash_mla: ascendc

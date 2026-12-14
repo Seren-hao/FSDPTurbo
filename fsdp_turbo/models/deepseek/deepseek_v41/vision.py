@@ -22,7 +22,7 @@ from torch import nn
 from fsdp_turbo.ops.vision_flash_attention import vision_flash_attention
 from fsdp_turbo.ops.rope import rope
 from fsdp_turbo.ops.rms_norm import rms_norm
-from .activation import packed_swiglu
+from fsdp_turbo.ops.quantize import swiglu
 
 
 @lru_cache(8)
@@ -126,7 +126,7 @@ class MLP(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Project and apply the device-dispatched SwiGLU activation."""
         gate_up = self.w1(x)
-        intermediate = packed_swiglu(gate_up)
+        intermediate = swiglu(gate_up, dim=-1)
         return self.w2(intermediate)
 
 
