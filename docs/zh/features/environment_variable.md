@@ -27,6 +27,7 @@ NNODES=2 GPUS_PER_NODE=16 MASTER_ADDR=10.0.0.1 MASTER_PORT=29500 bash run.sh
 |---|---|
 | `LOCAL_RANK` | torchrun设置的本机进程序号，启动时由utils.env.get_local_rank()读取；未设置时返回-1 |
 | `WORLD_SIZE` | torchrun设置的进程总数，未设置时默认取1。VP根据进程总数推导V-FSDP大小和默认梯度除数。若进程组已初始化，则WORLD_SIZE以默认进程组的实际大小为准，而非上述默认值1。 |
+| `CATLASS_DSL_CACHE_DIR` | CATLASS DSL算子JIT编译缓存根目录。为避免多卡并发编译同一缓存目录引发文件写竞争，分布式启动时由`fsdp_turbo/utils/jit_cache.py`中的`ensure_catlass_cache_dir()`按rank隔离：未设置时默认在节点本地临时目录创建`catlass_dsl_cache/rank_<LOCAL_RANK>`；外部已设置时自动在其下派生`<hostname>_rank_<LOCAL_RANK>`子目录（单进程非分布式场景保持原目录不变）。仅设置缓存路径，不会提前触发编译。 |
 |  `HCCL_NPU_SOCKET_PORT_RANGE` | NPU通信socket端口范围（示例脚本中设置为`auto`） |
 | `ASCEND_LAUNCH_BLOCKING` | NPU同步执行开关（示例脚本中设置为`1`，便于调试定位） |
 | `ASCEND_SLOG_PRINT_TO_STDOUT` | NPU日志输出到标准输出（调试用，默认关闭） |

@@ -83,6 +83,9 @@ class ParallelState(metaclass=Singleton):
         if not torch.distributed.is_initialized():
             device = get_accelerator_name()  # 'npu' | 'cuda'
             torch.distributed.init_process_group(backend=f"cpu:gloo,{device}:{device_backend}")
+        from fsdp_turbo.utils.jit_cache import ensure_catlass_cache_dir
+
+        ensure_catlass_cache_dir()
         if self.device_mesh_map is None:
             self.device_mesh_map = dict()
 
