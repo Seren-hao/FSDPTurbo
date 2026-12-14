@@ -49,6 +49,7 @@ from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
     DeepseekV4Attention as HFDeepseekV4Attention,
     DeepseekV4Indexer as HFDeepseekV4Indexer,
     DeepseekV4RMSNorm as HFDeepseekV4RMSNorm,
+    DeepseekV4UnweightedRMSNorm as HFDeepseekV4UnweightedRMSNorm,
     load_balancing_loss_func,
     DeepseekV4CSACompressor as HFDeepseekV4CSACompressor,
     DeepseekV4HCACompressor as HFDeepseekV4HCACompressor,
@@ -74,7 +75,7 @@ from fsdp_turbo.distributed.expert_parallel.utils import (
 )
 from fsdp_turbo.memory.chunk_loss.chunk_loss import calculate_lm_loss, chunk_loss as compute_chunk_loss
 from fsdp_turbo.ops.clipped_swiglu import clipped_swiglu
-from fsdp_turbo.ops.rope import rope
+from fsdp_turbo.ops.rope import partial_rope, rope
 from fsdp_turbo.ops.moe import grouped_matmul
 from fsdp_turbo.ops.mhc import mhc_post, mhc_pre_sinkhorn
 from fsdp_turbo.ops.lightning_indexer_v2 import lightning_indexer_v2
@@ -93,22 +94,29 @@ def apply_rotary_pos_emb(
     x: torch.Tensor,
     cos: torch.Tensor,
     sin: torch.Tensor,
+    *,
+    inverse: bool = False,
 ) -> torch.Tensor:
-    """Use the existing NPU RoPE op, retaining stock RoPE on other devices.
+    """Rotate trailing channels with fixed [B,S,R/2] coefficients.
 
-    Coefficients are [B,S,R/2]. The input and its leading non-rotary channels
-    remain unchanged; negating sin applies the attention output rotation.
+    Leading non-rotary channels remain unchanged; inverse rotates outputs back.
     """
     if x.device.type != "npu":
-        return _stock_apply_rotary_pos_emb(x, cos, sin)
+        return _stock_apply_rotary_pos_emb(x, cos, -sin if inverse else sin)
     rotary_dim = 2 * cos.shape[-1]
     rotated = rope(
         x[..., -rotary_dim:].transpose(1, 2),
         cos.unsqueeze(2),
         sin.unsqueeze(2),
         interleaved=True,
+        inverse=inverse,
     )
     return torch.cat((x[..., :-rotary_dim].transpose(1, 2), rotated), dim=-1).transpose(1, 2)
+
+
+def _apply_partial_query_rope(query: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """Rotate the fresh RMSNorm output in place; its backward saves the pre-norm input."""
+    return partial_rope(query, cos[0], sin[0], inplace=True).transpose(1, 2)
 
 
 @dataclass
@@ -259,6 +267,27 @@ def lightning_indexer_loss_attention(
     )
 
 
+def _validated_sparse_position_ids(
+    position_ids: torch.Tensor | None,
+    batch_size: int,
+    sequence_length: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Check the sparse path's contiguous-position contract once per model call."""
+    if position_ids is None:
+        return torch.arange(sequence_length, device=device).unsqueeze(0)
+    if (
+        position_ids.ndim != 2
+        or position_ids.shape[0] not in (1, batch_size)
+        or position_ids.shape[1] != sequence_length
+    ):
+        raise NotImplementedError("DeepSeek-V4 sparse attention requires contiguous positions starting at zero.")
+    expected = torch.arange(sequence_length, device=position_ids.device).unsqueeze(0)
+    if not torch.equal(position_ids, expected.expand_as(position_ids)):
+        raise NotImplementedError("DeepSeek-V4 sparse attention requires contiguous positions starting at zero.")
+    return position_ids
+
+
 def _sliding_window_indices(
     batch_size: int,
     sequence_length: int,
@@ -303,10 +332,30 @@ def _compress_training_key_value(
         (key_value * gate.softmax(dim=2, dtype=torch.float32).to(key_value.dtype)).sum(dim=2)
     )
     positions = (torch.arange(compressed_length, device=compressed.device) * ratio).unsqueeze(0)
-    cos, sin = compressor.rotary_emb(
-        compressed, position_ids=positions.expand(batch_size, -1), layer_type=compressor.rope_layer_type
-    )
+    cos, sin = compressor.rotary_emb(compressed, position_ids=positions, layer_type=compressor.rope_layer_type)
     return apply_rotary_pos_emb(compressed.unsqueeze(1), cos, sin)
+
+
+class _DeepseekV4QueryRMSNorm(HFDeepseekV4UnweightedRMSNorm):
+    """Normalize projected query heads using the registered RMSNorm backend."""
+
+    def __init__(self, eps: float = 1e-6) -> None:
+        super().__init__(eps=eps)
+        self.register_buffer("_unit_weight", None, persistent=False)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Normalize the final dimension with a cached unit scale matching the input dtype."""
+        scale = self._unit_weight
+        if (
+            scale is None
+            or scale.shape[0] != hidden_states.shape[-1]
+            or scale.device != hidden_states.device
+            or scale.dtype != hidden_states.dtype
+        ):
+            with torch.inference_mode(False):
+                scale = torch.ones(hidden_states.shape[-1], device=hidden_states.device, dtype=hidden_states.dtype)
+            self._unit_weight = scale
+        return rms_norm(hidden_states, scale, self.eps).to(hidden_states.dtype)
 
 
 class DeepseekV4RMSNorm(HFDeepseekV4RMSNorm):
@@ -492,6 +541,7 @@ def _deepseek_v4_sparse_attention(
     indexer_inputs=None,
     indexer_loss_context: AttentionIndexerLoss | None = None,
     cu_seqlens: torch.Tensor | None = None,
+    sliding_window_indices: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, None]:
     """Pass separate raw/compressed KV and indexer output to SparseFlashMla."""
     if dropout:
@@ -546,7 +596,9 @@ def _deepseek_v4_sparse_attention(
     query = query.transpose(1, 2).contiguous()
     key_value = key_value[:, 0].to(dtype=query.dtype).contiguous()
     if cu_seqlens is None:
-        windows = _sliding_window_indices(batch_size, sequence_length, module.sliding_window, query.device)
+        windows = sliding_window_indices
+        if windows is None:
+            windows = _sliding_window_indices(batch_size, sequence_length, module.sliding_window, query.device)
     else:
         query, key_value = query[0], key_value[0]
         boundaries = cu_seqlens.tolist()
@@ -583,6 +635,7 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
         """Assemble attention and compressor norms with shared operator dispatch."""
         super().__init__(config, layer_idx)
         self.q_a_norm = DeepseekV4RMSNorm(config.q_lora_rank, config.rms_norm_eps)
+        self.q_b_norm = _DeepseekV4QueryRMSNorm(eps=config.rms_norm_eps)
         self.kv_norm = DeepseekV4RMSNorm(self.head_dim, config.rms_norm_eps)
         if self.layer_type == "compressed_sparse_attention":
             self.compressor = DeepseekV4CSACompressor(config)
@@ -596,6 +649,8 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
         position_ids: torch.Tensor,
         attention_mask: torch.Tensor | None,
         past_key_values: object | None = None,
+        *,
+        share_query_rope_coefficients: bool = False,
         **kwargs: object,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Preserve BSND attention and add document-local compression for packed TND."""
@@ -608,6 +663,8 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
         )
         fused_indexer = getattr(self.config, "ops", {}).get("lightning_indexer_v2", "eager") == "ascendc"
         sparse_attention = hidden_states.device.type == "npu" and getattr(self.config, "use_sparse_flash_attn", False)
+        positions_validated = kwargs.pop("_sparse_positions_validated", False)
+        shared_sliding_indices = kwargs.pop("_sparse_sliding_window_indices", None)
         if cu_seqlens is None and not sparse_attention and not needs_loss and not fused_indexer:
             return super().forward(
                 hidden_states,
@@ -620,19 +677,25 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
         if past_key_values is not None and past_key_values.get_seq_length() > 0:
             raise ValueError("DeepSeek-V4 sparse-attention training does not support non-empty KV cache inputs.")
 
-        if cu_seqlens is None:
-            expected_positions = torch.arange(hidden_states.shape[1], device=position_ids.device)
-            if not torch.equal(position_ids, expected_positions.unsqueeze(0).expand_as(position_ids)):
-                raise NotImplementedError(
-                    "DeepSeek-V4 sparse attention requires contiguous positions starting at zero."
-                )
+        if cu_seqlens is None and not positions_validated:
+            position_ids = _validated_sparse_position_ids(
+                position_ids, hidden_states.shape[0], hidden_states.shape[1], hidden_states.device
+            )
 
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
         cos, sin = position_embeddings[self.rope_layer_type]
         q_residual = self.q_a_norm(self.q_a_proj(hidden_states))
-        query = self.q_b_norm(self.q_b_proj(q_residual).view(*hidden_shape)).transpose(1, 2)
-        query = apply_rotary_pos_emb(query, cos, sin)
+        query = self.q_b_norm(self.q_b_proj(q_residual).view(*hidden_shape))
+        if (
+            sparse_attention
+            and cu_seqlens is None
+            and query.is_contiguous()
+            and (cos.shape[0] == 1 or share_query_rope_coefficients)
+        ):
+            query = _apply_partial_query_rope(query, cos, sin)
+        else:
+            query = apply_rotary_pos_emb(query.transpose(1, 2), cos, sin)
         key_value = self.kv_norm(self.kv_proj(hidden_states)).view(*hidden_shape).transpose(1, 2)
         key_value = apply_rotary_pos_emb(key_value, cos, sin)
 
@@ -706,6 +769,7 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
                 indexer_inputs=indexer_inputs,
                 indexer_loss_context=loss_context if fused_loss else None,
                 cu_seqlens=cu_seqlens,
+                sliding_window_indices=shared_sliding_indices,
             )
         else:
             combined = key_value
@@ -766,7 +830,17 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
                 raw_key=key_value,
                 raw_attention_mask=attention_mask,
             )
-        attention_output = apply_rotary_pos_emb(attention_output.transpose(1, 2), cos, -sin).transpose(1, 2)
+        if (
+            sparse_attention
+            and cu_seqlens is None
+            and attention_output.is_contiguous()
+            and (cos.shape[0] == 1 or share_query_rope_coefficients)
+        ):
+            attention_output = partial_rope(attention_output, cos[0], sin[0], inverse=True, inplace=False)
+        else:
+            attention_output = apply_rotary_pos_emb(attention_output.transpose(1, 2), cos, sin, inverse=True).transpose(
+                1, 2
+            )
         grouped = attention_output.reshape(*input_shape, self.config.o_groups, -1)
         grouped = self.o_a_proj(grouped).flatten(2)
         return self.o_b_proj(grouped), attention_weights
@@ -1054,11 +1128,40 @@ class DeepseekV4Model(HFDeepseekV4Model):
         **kwargs: object,
     ) -> MoeModelOutputWithPast:
         """Use the inherited backbone unless MTP needs its pre-normalization output."""
+        reference = input_ids if inputs_embeds is None else inputs_embeds
+        sparse_metadata_enabled = (
+            self.training
+            and reference is not None
+            and reference.device.type == "npu"
+            and getattr(self.config, "use_sparse_flash_attn", False)
+        )
+        if (
+            sparse_metadata_enabled
+            and kwargs.get("cu_seqlens") is None
+            and past_key_values is None
+            and getattr(self, "_fsdp_turbo_context_parallel", None) is None
+        ):
+            batch_size, sequence_length = reference.shape[:2]
+            position_ids = _validated_sparse_position_ids(position_ids, batch_size, sequence_length, reference.device)
+            kwargs["_sparse_positions_validated"] = True
+            kwargs["_sparse_sliding_window_indices"] = _sliding_window_indices(
+                batch_size, sequence_length, self.config.sliding_window, reference.device
+            )
         forward = (
             self._forward_with_mtp_hidden
             if getattr(self.config, "num_nextn_predict_layers", 0) or kwargs.get("cu_seqlens") is not None
             else super().forward
         )
+        # This backbone constructs the coefficients from position_ids. The sparse
+        # attention path verifies identical contiguous positions before using them.
+        if (
+            self.training
+            and past_key_values is None
+            and kwargs.get("cu_seqlens") is None
+            and getattr(self.config, "use_sparse_flash_attn", False)
+            and getattr(self, "_fsdp_turbo_context_parallel", None) is None
+        ):
+            kwargs["share_query_rope_coefficients"] = True
         return forward(
             input_ids=input_ids,
             attention_mask=attention_mask,
