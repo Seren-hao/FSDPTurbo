@@ -273,7 +273,11 @@ class Qwen3_5MoeAttention(hf.Qwen3_5MoeAttention):
         cache_position: torch.LongTensor | None = None,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Project Q/K/V, update KV cache, and apply gated attention."""
+        """Keep dense NPU FlashAttention in BSND; use BNSD for the other attention interfaces.
+
+        Without cumulative lengths the NPU adapter's ``1TND`` route uses native
+        BSND, preserving the batch axis and returning sequence-major output.
+        """
         if kwargs.get("position_ids") is not None and kwargs["position_ids"].ndim == 3:
             kwargs["position_ids"] = kwargs["position_ids"][0]
         input_shape = hidden_states.shape[:-1]
@@ -284,18 +288,34 @@ class Qwen3_5MoeAttention(hf.Qwen3_5MoeAttention):
         )
         gate = gate.reshape(*input_shape, -1)
 
-        query_states = self.q_norm(query_states.view(hidden_shape)).transpose(1, 2)
-        key_states = self.k_norm(self.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
-        value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        query_states = self.q_norm(query_states.view(hidden_shape))
+        key_states = self.k_norm(self.k_proj(hidden_states).view(hidden_shape))
+        value_states = self.v_proj(hidden_states).view(hidden_shape)
+
+        use_bsnd = (
+            self.config._attn_implementation == "flash_attention_2"
+            and hidden_states.device.type == "npu"
+            and self.ulysses_group is None
+            and past_key_values is None
+            and attention_mask is None
+            and kwargs.get("cu_seq_lens_q") is None
+            and kwargs.get("cu_seq_lens_k") is None
+            and kwargs.get("cu_seqlens") is None
+        )
+        if not use_bsnd:
+            query_states = query_states.transpose(1, 2)
+            key_states = key_states.transpose(1, 2)
+            value_states = value_states.transpose(1, 2)
 
         cos, sin = position_embeddings
-        query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
+        query_states, key_states = apply_rotary_pos_emb(
+            query_states, key_states, cos, sin, unsqueeze_dim=2 if use_bsnd else 1
+        )
 
         if past_key_values is not None:
             key_states, value_states = past_key_values.update(key_states, value_states, self.layer_idx)
 
         attention_interface = _attention_interface(self.config._attn_implementation)
-        total_seq_len = query_states.shape[2]
         attention_kwargs = dict(
             attention_mask=attention_mask,
             dropout=0.0 if not self.training else self.attention_dropout,
@@ -317,12 +337,14 @@ class Qwen3_5MoeAttention(hf.Qwen3_5MoeAttention):
                 **attention_kwargs,
             )
         else:
+            if use_bsnd:
+                attention_kwargs["input_layout"] = "1TND"
             attn_output, attn_weights = attention_interface(
                 self,
                 query_states,
                 key_states,
                 value_states,
-                total_seq_len=total_seq_len,
+                total_seq_len=input_shape[1],
                 seq_split_lens=None,
                 **attention_kwargs,
             )
