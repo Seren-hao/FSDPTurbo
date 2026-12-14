@@ -108,6 +108,7 @@ distributed:
   expert_parallel_size: 8
   expert_fully_shard_parallel_size: 1
   expert_data_parallel_size: 1
+  vocab_parallel_size: 8
 
   # --- FSDP Plan ---
   fsdp_plan:

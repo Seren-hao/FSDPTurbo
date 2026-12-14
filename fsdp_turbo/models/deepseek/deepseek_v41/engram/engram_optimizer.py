@@ -104,13 +104,23 @@ class ActiveRowAdam(torch.optim.Optimizer):
         return loss
 
     def load_state_dict(self, state_dict):
-        super().load_state_dict(state_dict)
-        # Base Optimizer restoration follows the BF16 parameter dtype. Keep
-        # moments FP32 even when this optimizer is loaded directly by DCP.
-        for state in self.state.values():
-            for name in ("exp_avg", "exp_avg_sq"):
-                if name in state:
-                    state[name] = state[name].float()
+        # DCP can leave the integer-keyed template alongside restored fields
+        # under a string key (including the saved, non-tensor step counter).
+        state = state_dict["state"].copy()
+        moments = {}
+        for group in state_dict["param_groups"]:
+            for idx in group["params"]:
+                if idx not in state and str(idx) not in state:
+                    continue
+                entry = {**state.get(idx, {}), **state.pop(str(idx), {})}
+                # The base loader would round FP32 moments to the BF16 weight dtype.
+                moments[idx] = {name: entry.pop(name) for name in ("exp_avg", "exp_avg_sq") if name in entry}
+                state[idx] = entry
+        super().load_state_dict({**state_dict, "state": state})
+        for saved, live in zip(state_dict["param_groups"], self.param_groups, strict=True):
+            for idx, parameter in zip(saved["params"], live["params"], strict=True):
+                for name, value in moments.get(idx, {}).items():
+                    self.state[parameter][name] = value.to(device=parameter.device, dtype=torch.float32)
 
 
 class EngramOptimizer:

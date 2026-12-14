@@ -9,7 +9,7 @@ from fsdp_turbo.models.deepseek.deepseek_v41.engram.host_offload_engram import (
 
 
 def _build_table() -> HostOffloadEngram:
-    # Gradient bookkeeping needs neither EP materialization nor a CANN lookup.
+    # Gradient bookkeeping needs neither VP materialization nor a CANN lookup.
     return HostOffloadEngram(2048, 128, layer_id=1)
 
 

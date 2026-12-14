@@ -13,7 +13,7 @@
 # limitations under the License.
 """DCP checkpoint tests for Host Engram tables when optimizer state is skipped.
 
-The owner-local shards use dotted ``weight.ep_shard_XXXXX_of_YYYYY`` keys, which
+The owner-local shards use dotted ``weight.vp_shard_XXXXX_of_YYYYY`` keys, which
 the generic model conversion cannot walk, so model-only saves and loads must keep
 routing the table through the Engram optimizer hooks.
 """
@@ -40,8 +40,8 @@ _NUM_EMBEDDINGS = 64
 _CHECKPOINT_FIELDS = ("global_step", "consumed_samples", "dataset_fingerprint")
 
 
-class _FakeEpMesh:
-    """Stand-in for the one-dimensional EP mesh consumed by ``_checkpoint_suffix``."""
+class _FakeVpMesh:
+    """Stand-in for the one-dimensional VP mesh consumed by ``_checkpoint_suffix``."""
 
     def __init__(self, rank: int, size: int) -> None:
         self._rank = rank
@@ -64,7 +64,7 @@ class _OptimizerFactory:
 
 
 class _TinyModel(nn.Module):
-    """Dense embedding plus one EP-sharded Host Engram table."""
+    """Dense embedding plus one VP-sharded Host Engram table."""
 
     def __init__(self, seed: int) -> None:
         super().__init__()
@@ -75,7 +75,7 @@ class _TinyModel(nn.Module):
             layer_id=0,
             pin_memory=False,
         )
-        # Host weights stay on the meta device until FSDPTurbo shards them over EP.
+        # Host weights stay on the meta device until FSDPTurbo shards them over VP.
         self.table.weight = nn.Parameter(
             torch.randn(
                 self.table.num_embeddings,
@@ -84,7 +84,7 @@ class _TinyModel(nn.Module):
                 generator=torch.Generator().manual_seed(seed),
             )
         )
-        self.table.mesh = _FakeEpMesh(0, 2)
+        self.table.mesh = _FakeVpMesh(0, 2)
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -127,9 +127,9 @@ def test_save_without_optimizer_keeps_engram_shards(tmp_path):
     Checkpointer(str(tmp_path), save_optim=False, load_optim=False).save(model, optimizer, None, global_step=1)
 
     keys = set(dcp.FileSystemReader(_checkpoint_dir(tmp_path)).read_metadata().state_dict_metadata)
-    assert any(key.startswith("app.engram_tables.layer_0.ep_shard_") for key in keys)
-    assert any(key.startswith("app.engram_metadata.layer_0.ep_shard_") for key in keys)
-    assert not any(".ep_shard_" in key and key.startswith("app.model") for key in keys)
+    assert any(key.startswith("app.engram_tables.layer_0.vp_shard_") for key in keys)
+    assert any(key.startswith("app.engram_metadata.layer_0.vp_shard_") for key in keys)
+    assert not any(".vp_shard_" in key and key.startswith("app.model") for key in keys)
     assert not any(key.startswith("app.optim") for key in keys)
     assert not any(key.startswith("app.engram_optimizer") for key in keys)
 
@@ -166,7 +166,8 @@ def test_round_trip_with_optimizer_restores_engram_moments(tmp_path):
     """The optimizer-enabled schema is unchanged by the model-only fix."""
     model, optimizer = _build(seed=0)
     sparse_state = optimizer.sparse_optimizer.initialize_state(model.table.weight)
-    sparse_state["exp_avg"].fill_(0.25)
+    sparse_state["step"] = 17
+    sparse_state["exp_avg"].fill_(0.1234567)
     sparse_state["exp_avg_sq"].fill_(0.5)
 
     checkpointer = Checkpointer(str(tmp_path), save_optim=True, load_optim=True)
@@ -176,7 +177,8 @@ def test_round_trip_with_optimizer_restores_engram_moments(tmp_path):
     checkpointer.load(_checkpoint_dir(tmp_path), restored, restored_optimizer, None, strict=True)
 
     loaded_state = restored_optimizer.sparse_optimizer.state[restored.table.weight]
-    assert torch.equal(loaded_state["exp_avg"], torch.full_like(loaded_state["exp_avg"], 0.25))
+    assert loaded_state["step"] == 17
+    assert torch.equal(loaded_state["exp_avg"], sparse_state["exp_avg"])
     assert torch.equal(loaded_state["exp_avg_sq"], torch.full_like(loaded_state["exp_avg_sq"], 0.5))
 
 

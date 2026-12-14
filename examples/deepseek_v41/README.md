@@ -341,9 +341,15 @@ FP32/HF32 投影的权重及其梯度累加仍使用 FP32，不具备上述缓�
 384,006,168 和 384,016,682 行，权重分别约 98.306B 和 98.308B 参数。
 Engram 不再保留参考实现的 FP8 `ParallelEngramEmbedding` 路径。存储后端直接决定
 表实现；当前支持 PyTorch Host offload 和 CANN `ElasticBuffer` 两种实现。
-哈希表沿 EP 域切行，TP/EDP 副本共享相同行分片；小型 `wkv`、`q_weight`、
-`k_weight` 仍由所属 Block 的 FSDP 管理。FSDPTurbo 自动把表参数加入 FSDP
-的忽略集合，不需要修改 `fsdp_plan`，也不要给表配置通用 TP。
+哈希表沿独立的 VP 域（副本数固定为
+`world_size // vocab_parallel_size` 派生）切行，不经过
+EP 通信域，TP/VDP 副本共享相同行分片；该切分经由引擎对
+`pre_fsdp_hook` 的统一调用完成，FSDPTurbo 单独运行即可生效，
+无需依赖 FSDPTraining 侧接线；小型 `wkv`、`q_weight`、`k_weight` 仍由
+所属 Block 的
+FSDP 管理。FSDPTurbo 自动把表参数加入 FSDP
+的忽略集合，不需要修改 `fsdp_plan`，也不要给表配置通用 TP 或 `vp_plan`。
+切分行数向上取整并零填充尾行，不再要求行数被 VP 整除。
 
 当前训练配置在第 1 层放置一张 384,006,168 行的发布规模 Engram 表；其 BF16
 纯权重约为 183.11 GiB，实际运行必须结合切分后的梯度和优化器状态评估容量。
@@ -352,7 +358,7 @@ Host Engram 始终先在 meta 上创建表，无需在构造模型时传入 mesh
 其他参数和运行时 buffer 先在 CPU 创建。
 `prepare_deepseek_v41_model_for_fsdp` 将普通参数转换为统一 dtype 的 meta 参数，
 只搬运 buffer 并保留其值和 dtype，不把完整模型参数搬到设备。
-随后 `FSDPTurbo` 根据 EP/FSDP mesh 分片参数并分配本地 Engram 权重，
+随后 `FSDPTurbo` 根据 VP/FSDP mesh 分片参数并分配本地 Engram 权重，
 未加载已有权重时，`initialize_deepseek_v41_model` 统一物化各 rank 的本地参数 shard 并随机初始化；
 加载已有权重时，先调用 `initialize_deepseek_v41_model(..., initialize_weights=False)` 只物化本地参数，再调用 `from_pretrained`。
 初始化逻辑在 `adapter.py` 中按职责分为三层：
@@ -432,7 +438,7 @@ model.model.from_pretrained(
 ```
 
 加载器通过 DCP 直接读取当前 rank 所需的 FSDP/TP/EP shard，并逐层合并 HF 的
-`w1/w3/w2` 专家权重到本仓的 `gate_up_proj/down_proj`。Engram 表按 EP 行范围和
+`w1/w3/w2` 专家权重到本仓的 `gate_up_proj/down_proj`。Engram 表按 VP 行范围和
 固定行块流式读入 Host 权重，不会在单个 rank 上构造完整表。权重目录需包含
 `model.safetensors.index.json`（或单个/多个无索引 safetensors 文件）；当前入口
 只接受已反量化权重，不在加载阶段处理 FP8 scale。残留的 `.scale` 以及训练模型
@@ -468,22 +474,25 @@ model:
 `model_name_or_path` / `--model_name_or_path` / `--model-name-or-path` 目录读取 `config.json`。
 
 两个 Host 后端都会根据模型的 batch、序列长度和 N-gram 列数自动计算每 rank 的最大 token
-容量，并固定使用 pinned host memory。物理行数向上对齐到 2048，以便沿 EP 等分；补齐行
-不参与 hash。表的权威 BF16 分片和两个 FP32 Adam moment 位于 CPU，FSDP 仅管理 gate 参数；
+容量，并固定使用 pinned host memory。物理行数向上对齐到 2048；VP 切分向上取整等分并
+以零行补尾，不再要求行数被 VP 整除，补齐行不参与 hash。表的权威 BF16 分片和两个
+FP32 Adam moment 位于 CPU，FSDP 仅管理 gate 参数；
 ActiveRowAdam 与普通优化器使用相同的学习率和调度参数，其更新公式与 SparseAdam 一致。
 稀疏梯度在归并、累积、裁剪和优化器更新期间保持 FP32。优化器仅通过
 `index_select`/`index_copy_` 读写本步活跃行，最后将更新后的权重行转回 BF16，避免原生
 SparseAdam 在 BF16 权重与 FP32 moments 组合下触发随整表大小增长的混合精度稀疏加。
-两个 moment 仍是与 EP-local 完整表分片同形状的稠密张量；当前单表配置在 8 个
-EP rank 同机时，BF16 权重与 FP32 moments 合计约 915.55 GiB。
+两个 moment 仍是与 VP-local 完整表分片同形状的稠密张量；当前单表配置在 8 个
+VP rank 同机时，BF16 权重与 FP32 moments 合计约 915.55 GiB。
 
-两个 Host 后端均要求 `EP > 1`。`host_offload` 使用 PyTorch `all_to_all_single` 与显式
+`host_offload` 使用 PyTorch `all_to_all_single` 与显式
 CPU/NPU 搬运，不依赖 `cann_ops_transformer`，当前仅面向 eager 正确性路径；
 `elastic_buffer` 要求安装提供 `cann_ops_transformer.ElasticBuffer` 训练接口的 CANN 算子包。
 算子包不支持直接注册 Host storage 时，eager 会在每次 forward 重新提交；
 `torch.compile` 会显式拒绝该路径，避免产生表未更新的静默错误。Host 表不参与 TP，
 可以与当前仅切分 shared expert 的 TP plan 共存；当前仍不支持对 Engram 模块本身应用 TP、
-PP或跨EP degree checkpoint转换；BSND KV-AllGather CP已支持，其他CP组合仍不支持。
+PP或跨VP degree checkpoint转换；BSND KV-AllGather CP已支持，其他CP组合仍不支持。
+ElasticBuffer 要求 VP 至少为 2；使用 `host_offload` 时，`vocab_parallel_size: 1` 使整表本地驻留（多卡训练打印警告），
+`expert_parallel_size` 不再影响 Engram 可用性。VP 表分片使用 `.vp_shard_` 后缀，旧的 `.ep_shard_` 断点无法直接续训。
 
 token 压缩、特殊 token 处理和 hash multiplier 已与发布参考实现保持同一 ABI。压缩词表
 不是 99,092 时会直接失败，不再通过告警后静默改写配置。

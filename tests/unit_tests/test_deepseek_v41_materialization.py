@@ -91,7 +91,7 @@ def test_materialization_leaves_host_engram_storage_untouched(has_local_storage)
     model = nn.Module()
     model.engram = HostOffloadEngram(2048, 128, layer_id=1)
     if has_local_storage:
-        # Represent a table whose EP hook has already allocated a small local shard.
+        # Represent a table whose VP hook has already allocated a small local shard.
         model.engram.weight = nn.Parameter(torch.full((2, 128), 7.0, dtype=torch.bfloat16))
     weight = model.engram.weight
     model.dense = nn.Linear(4, 3, bias=False, device="meta", dtype=torch.bfloat16)

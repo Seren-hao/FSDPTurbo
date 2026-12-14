@@ -1521,7 +1521,7 @@ class FSDPTurboConfig:
             raise ValueError(f"vocab_parallel_size ({vp_size}) must be positive and divide WORLD_SIZE ({world_size}).")
         has_targets = bool(vp_plan and vp_plan.apply_modules)
         if vp_size == 1 or not has_targets:
-            if vp_size > 1 or has_targets:
+            if has_targets or (vp_size > 1 and self.model.engram_storage_backend is None):
                 print_rank(
                     logger.warning,
                     "Skipping vocabulary parallelism. Set vocab_parallel_size > 1 and specify vp_plan.apply_modules.",
@@ -1582,7 +1582,7 @@ class FSDPTurboConfig:
                     fsdp_plan.ignored_modules.append(pattern)
 
     def validate_engram_config(self) -> None:
-        """Validate parallel topology required by Host-offload Engram."""
+        """Validate the topology required by Host-offload Engram."""
         backend = self.model.engram_storage_backend
         supported_backends = (
             "host_offload",
@@ -1592,14 +1592,21 @@ class FSDPTurboConfig:
             return
         if backend not in supported_backends:
             raise ValueError(f"model.engram_storage_backend must be one of {supported_backends}, got {backend!r}.")
-        if self.distributed.expert_parallel_size <= 1:
-            raise ValueError("Host-offload Engram requires expert_parallel_size > 1.")
         if self.distributed.kv_allgather_parallel_size != 1 or self.distributed.ulysses_parallel_size != 1:
             if (
                 self.distributed.kv_allgather_parallel_size == 1
                 or self.distributed.cp_plan.kv_allgather_function_patches
             ):
                 raise ValueError("Host-offload Engram CP requires native KV-AllGather CP without function patches.")
+        # Warn on the degenerate topology instead of rejecting it: with
+        # vocab_parallel_size == 1 every rank materializes the full table.
+        if get_world_size() > 1 and self.distributed.vocab_parallel_size == 1:
+            print_rank(
+                logger.warning,
+                "Host-offload Engram shards over the VP domain; with "
+                "distributed.vocab_parallel_size <= 1 every rank materializes the full table. "
+                "Set distributed.vocab_parallel_size > 1 to shard it.",
+            )
 
     def validate_module_patches(self):
         """Validate the namespace-neutral module patch configuration.

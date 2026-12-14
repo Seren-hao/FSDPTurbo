@@ -14,12 +14,10 @@
 
 """Ascend Host-offloaded sparse embedding used by DeepSeek-V4.1 Engram.
 
-The authoritative EP-local BF16 weight and FP32 Adam moments stay on CPU. CANN's
+The authoritative VP-local BF16 weight and FP32 Adam moments stay on CPU. CANN's
 ElasticBuffer moves only requested rows to the accelerator and routes their
-gradients back to the owning EP rank. This module is optional: importing it does
-not import ``cann_ops_transformer``; selecting the backend without the operator
-package fails with an actionable error while the regular PyTorch Engram path
-remains available.
+gradients back to the owning VP rank. Replicas of a shard synchronize across
+the remaining dimensions of the vocabulary mesh.
 """
 
 from __future__ import annotations
@@ -39,9 +37,9 @@ _INT32_MAX = torch.iinfo(torch.int32).max
 _ENGRAM_GROUPS: dict[tuple[tuple[int, ...], int], dist.ProcessGroup] = {}
 
 
-def _dedicated_engram_group(ep_group, layer_id):
+def _dedicated_engram_group(vp_group, layer_id):
     """ElasticBuffer needs a distinct HCCL communicator for every table."""
-    ranks = tuple(dist.get_process_group_ranks(ep_group))
+    ranks = tuple(dist.get_process_group_ranks(vp_group))
     key = (ranks, layer_id)
     group = _ENGRAM_GROUPS.get(key)
     if group is None:
@@ -55,7 +53,7 @@ class _HostFetch(torch.autograd.Function):
     def forward(ctx, weight, row_ids, table, keepalive):
         indices = row_ids.reshape(-1).to(torch.int32)
         local_count = indices.numel()
-        # CANN requires equal query lengths on every EP rank. Repeating an existing
+        # CANN requires equal query lengths on every VP rank. Repeating an existing
         # global query adds no new sparse optimizer rows when its gradient is zero.
         request = indices.new_tensor([local_count, 0], dtype=torch.int64)
         if local_count:
@@ -111,7 +109,7 @@ class _HostFetch(torch.autograd.Function):
 
 
 class HostOffloadEngram(nn.Module):
-    """CPU BF16 table served by ElasticBuffer, with capacity inferred per EP lookup.
+    """CPU BF16 table served by ElasticBuffer, with capacity inferred per VP lookup.
 
     The lookup supports eager execution only, without graph capture.
     """
@@ -127,7 +125,7 @@ class HostOffloadEngram(nn.Module):
         layer_id: int,
         pin_memory: bool = True,
     ) -> None:
-        """Create a meta table; EP sharding materializes storage and the first lookup creates its buffer."""
+        """Create a meta table; VP sharding materializes storage and the first lookup creates its buffer."""
         super().__init__()
         if self.requires_cann_alignment and embedding_dim % _ROW_ALIGNMENT:
             raise ValueError(
@@ -144,7 +142,7 @@ class HostOffloadEngram(nn.Module):
         self.layer_id = layer_id
         self.pin_memory = pin_memory
         self.init_std = 0.02
-        # Ownership is unknown until FSDPTurbo has constructed its EP mesh.
+        # Ownership is unknown until FSDPTurbo has constructed the VP mesh.
         self.weight = nn.Parameter(
             torch.empty(
                 self.num_embeddings,
@@ -165,17 +163,25 @@ class HostOffloadEngram(nn.Module):
         self._grad_keepalive = torch.zeros((), requires_grad=True)
 
     def shard_(self, mesh: dist.device_mesh.DeviceMesh) -> HostOffloadEngram:
-        """Materialize stable CPU storage on a one-dimensional EP mesh with at least two ranks."""
-        if mesh is None or mesh.ndim != 1 or mesh.size() <= 1:
-            raise ValueError("Host-offload Engram requires a one-dimensional EP mesh with EP > 1.")
+        """Materialize the owner-local CPU rows on the one-dimensional VP mesh."""
+        if mesh is None or mesh.ndim != 1:
+            raise ValueError("Host-offload Engram requires the one-dimensional VP mesh.")
+        if self.requires_cann_alignment and mesh.size() < 2:
+            raise ValueError(
+                "ElasticBuffer requires vocab_parallel_size >= 2 (HCCL_MIN_RANK_SIZE). "
+                "Use engram_storage_backend=host_offload for VP=1."
+            )
         if self.mesh is not None:
             if self.mesh != mesh:
-                raise ValueError("Host-offload Engram cannot change EP topology after materialization.")
+                raise ValueError("Host-offload Engram cannot change VP topology after materialization.")
             return self
-        if self.num_embeddings % mesh.size():
-            raise ValueError(f"Host Engram rows ({self.num_embeddings}) must be divisible by EP ({mesh.size()}).")
+        # Split the 2048-aligned physical table across the VP domain into
+        # equal-sized shards, padding the tail with zero rows: ceil division
+        # keeps owner resolution a single integer division and preserves CANN
+        # EngramFetch's equal-shard layout assumption. A size-1 mesh keeps the
+        # whole table local and degenerates every collective.
         self.mesh = mesh
-        self.local_rows = self.num_embeddings // mesh.size()
+        self.local_rows = (self.num_embeddings + mesh.size() - 1) // mesh.size()
         self.row_start = mesh.get_local_rank() * self.local_rows
         try:
             local = torch.empty(
@@ -191,9 +197,13 @@ class HostOffloadEngram(nn.Module):
             print_rank(logger.warning, "Pinned Host allocation is unavailable; allocating pageable Engram storage.")
             local = torch.empty(self.local_rows, self.embedding_dim, dtype=self.weight.dtype)
         generator = torch.Generator(device="cpu")
+        # Replicas of this shard share row_start, so every replica draws the
+        # same values and no initialization broadcast is needed.
         seed = (torch.initial_seed() + self.layer_id + self.row_start) % (2**64)
         generator.manual_seed(seed)
-        nn.init.normal_(local, std=self.init_std, generator=generator)
+        valid_rows = max(0, min(self.local_rows, self.num_embeddings - self.row_start))
+        nn.init.normal_(local[:valid_rows], std=self.init_std, generator=generator)
+        local[valid_rows:].zero_()
         self.weight = nn.Parameter(local, requires_grad=self.weight.requires_grad)
         self.weight._engram_host_offload = True
         self.weight._engram_checkpoint_suffix = self._checkpoint_suffix()
@@ -209,16 +219,16 @@ class HostOffloadEngram(nn.Module):
             self._replica_size = flat.size()
 
     def pre_fsdp_hook(self, parallel_state):
-        """Materialize the owner-local table before its parent is FSDP-wrapped."""
-        self.shard_(parallel_state.get_ep_device_mesh())
-        replica_mesh = parallel_state.get_device_mesh("edp_efsdp")
+        """Materialize the VP owner-local table before its parent is FSDP-wrapped."""
+        self.shard_(parallel_state.get_vp_device_mesh())
+        replica_mesh = parallel_state.get_device_mesh("vdp_vfsdp")
         if replica_mesh.ndim != 1:
             replica_mesh = replica_mesh._flatten(mesh_dim_name="engram_replica")
         self.wire_replica_mesh(replica_mesh)
 
     @torch.no_grad()
     def reduce_sparse_gradient_across_replicas(self):
-        """Sparse reduce-by-key over replicas of one EP-owned shard."""
+        """Sparse reduce-by-key over replicas of one VP-owned shard."""
         if self._replica_group is None:
             return
         pending = self._materialize_pending_sparse_grad()
@@ -256,7 +266,7 @@ class HostOffloadEngram(nn.Module):
     def _checkpoint_suffix(self):
         if self.mesh is None:
             return ""
-        return f".ep_shard_{self.mesh.get_local_rank():05d}_of_{self.mesh.size():05d}"
+        return f".vp_shard_{self.mesh.get_local_rank():05d}_of_{self.mesh.size():05d}"
 
     def _get_elastic_buffer(self, request_count):
         """Reuse a capacity bucket with CPU weights mapped directly for training."""
@@ -282,10 +292,10 @@ class HostOffloadEngram(nn.Module):
 
     def _check_sharded(self):
         if self.mesh is None or self.weight.is_meta:
-            raise RuntimeError("Host Engram must be EP-sharded by FSDPTurbo before forward.")
+            raise RuntimeError("Host Engram must be VP-sharded by FSDPTurbo before forward.")
 
     def forward(self, indices: torch.Tensor) -> torch.Tensor:
-        """Fetch global row IDs collectively over EP, growing capacity from the actual query lengths."""
+        """Fetch global row IDs collectively over VP, growing capacity from the actual query lengths."""
         self._check_sharded()
         if not self.weight.requires_grad:
             with torch.no_grad():
@@ -445,7 +455,7 @@ class HostOffloadEngram(nn.Module):
 
 
 class _TorchHostFetch(torch.autograd.Function):
-    """EP-routed CPU lookup using only PyTorch collectives and copies."""
+    """VP-routed CPU lookup using only PyTorch collectives and copies."""
 
     @staticmethod
     def forward(ctx, weight, row_ids, table, keepalive):
@@ -525,7 +535,7 @@ class _TorchHostFetch(torch.autograd.Function):
 
 
 class TorchHostOffloadEngram(HostOffloadEngram):
-    """CPU BF16 Engram table routed over EP without ElasticBuffer."""
+    """CPU BF16 Engram table routed over the VP domain without ElasticBuffer."""
 
     requires_cann_alignment = False
 
