@@ -99,7 +99,7 @@ class DeepseekV4CausalLMOutput:
     """Minimal Transformers-like output consumed by :class:`BaseTrainer`."""
 
     loss: Optional[torch.Tensor]
-    logits: torch.Tensor
+    logits: torch.Tensor | None
     hidden_states: Optional[tuple[torch.Tensor, ...]] = None
     mtp_loss: list[torch.Tensor] | None = None
     indexer_loss: torch.Tensor | None = None
@@ -124,6 +124,14 @@ class DeepseekV4ForCausalLMAdapter(nn.Module):
         super().__init__()
         self.model = backbone
         self.model_args = model_args
+
+    def configure_chunk_loss(self, plan: object) -> None:
+        """Bind Training's chunk-loss plan to the model-owned output head."""
+        if plan.apply_module != "model.lm_head" or plan.impl_type != "legacy":
+            raise ValueError("DeepSeek-V4 chunk loss requires model.lm_head and impl_type=legacy.")
+        if getattr(self.model.model, "_fsdp_turbo_context_parallel", None) is not None:
+            raise NotImplementedError("DeepSeek-V4 chunk loss currently requires CP=1.")
+        self.model.configure_chunk_loss(plan.chunk_size)
 
     def forward(
         self,

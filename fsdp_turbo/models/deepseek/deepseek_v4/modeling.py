@@ -72,6 +72,7 @@ from fsdp_turbo.distributed.expert_parallel.utils import (
     fixed_router_for_debug,
     normalize_expert_args,
 )
+from fsdp_turbo.memory.chunk_loss.chunk_loss import calculate_lm_loss, chunk_loss as compute_chunk_loss
 from fsdp_turbo.ops.clipped_swiglu import clipped_swiglu
 from fsdp_turbo.ops.rope import rope
 from fsdp_turbo.ops.moe import grouped_matmul
@@ -1151,13 +1152,43 @@ class DeepseekV4Model(HFDeepseekV4Model):
         )
 
 
+class _DeepseekV4ChunkLossHead(nn.Linear):
+    """Keep chunked projection and loss inside the FSDP-managed head forward."""
+
+    def __init__(self, head: nn.Linear, chunk_size: int) -> None:
+        super().__init__(head.in_features, head.out_features, bias=False, device="meta", dtype=head.weight.dtype)
+        self.weight = head.weight
+        self.bias = head.bias
+        self.chunk_size = chunk_size
+        self.train(head.training)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        labels: torch.Tensor | None = None,
+        num_items_in_batch: torch.Tensor | int | None = None,
+    ) -> torch.Tensor:
+        """Project normally without targets; otherwise compute an aligned token loss."""
+        if labels is None:
+            return super().forward(hidden_states)
+        weight = self.weight.to_local() if isinstance(self.weight, DTensor) else self.weight
+        count = labels.ne(-100).sum().clamp_min(1) if num_items_in_batch is None else num_items_in_batch
+        count = torch.as_tensor(count, device=hidden_states.device)
+        return compute_chunk_loss(
+            hidden_states,
+            weight,
+            self.bias,
+            calculate_lm_loss,
+            [dict(shift_labels=labels, alpha=count, reduction="sum")],
+            self.chunk_size,
+        )
+
+
 class DeepseekV4ForCausalLM(HFDeepseekV4ForCausalLM):
     """Causal-LM head over the FSDPTurbo model chain.
 
-    Same construction as the stock class; the replaced model chain (see
-    :class:`DeepseekV4Model`) is a drop-in for the parent's stack, so the
-    inherited ``forward``/loss path (``ForCausalLMLoss``, router aux loss)
-    applies unchanged.
+    Preserve the stock loss path unless MTP or the optional chunked head
+    requires an explicit backbone/head forward.
     """
 
     def __init__(self, config: DeepseekV4Config) -> None:
@@ -1165,7 +1196,17 @@ class DeepseekV4ForCausalLM(HFDeepseekV4ForCausalLM):
         super().__init__(config)
         self.model = DeepseekV4Model(config)
         self.mtp = MultiTokenPredictionBlock(config, DeepseekV4DecoderLayer, DeepseekV4RMSNorm)
+        self.enable_chunk_loss = False
         self.post_init()
+
+    def configure_chunk_loss(self, chunk_size: int) -> None:
+        """Enable the legacy chunk-loss head before distributed wrapping."""
+        if not isinstance(chunk_size, int) or isinstance(chunk_size, bool) or chunk_size <= 0:
+            raise ValueError("DeepSeek-V4 chunk_size must be a positive integer.")
+        if self.lm_head.bias is not None:
+            raise ValueError("DeepSeek-V4 chunk loss requires a bias-free output head.")
+        self.lm_head = _DeepseekV4ChunkLossHead(self.lm_head, chunk_size)
+        self.enable_chunk_loss = True
 
     @can_return_tuple
     def forward(
@@ -1225,6 +1266,7 @@ class DeepseekV4ForCausalLM(HFDeepseekV4ForCausalLM):
             raise ValueError("actual_seq_len requires sfa_layout=TND")
         if (
             not self.mtp.layers
+            and not self.enable_chunk_loss
             and not getattr(self.config, "indexer_loss_coeff", 0.0)
             and getattr(self.config, "ops", {}).get("lightning_indexer_v2", "eager") != "ascendc"
         ):
@@ -1304,7 +1346,7 @@ class DeepseekV4ForCausalLM(HFDeepseekV4ForCausalLM):
         **kwargs: object,
     ) -> MoeCausalLMOutputWithPast:
         """Keep the PR loss path when disabled; return separate LLM MTP objectives when enabled."""
-        if not self.mtp.layers:
+        if not self.mtp.layers and not (self.enable_chunk_loss and labels is not None):
             return super().forward(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
@@ -1318,7 +1360,7 @@ class DeepseekV4ForCausalLM(HFDeepseekV4ForCausalLM):
                 **kwargs,
             )
         if input_ids is None or use_cache or past_key_values is not None:
-            raise ValueError("MTP training requires input_ids and no KV cache.")
+            raise ValueError("MTP and chunk-loss training require input_ids and no KV cache.")
         output_router_logits = (
             self.config.output_router_logits if output_router_logits is None else output_router_logits
         )
@@ -1334,8 +1376,17 @@ class DeepseekV4ForCausalLM(HFDeepseekV4ForCausalLM):
         )
         hidden = outputs.last_hidden_state
         selection = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
-        logits = self.lm_head(hidden[:, selection])
-        loss = None if labels is None else self.loss_function(logits, labels, self.vocab_size, **kwargs)
+        if self.enable_chunk_loss and labels is not None:
+            if not isinstance(logits_to_keep, int) or logits_to_keep != 0:
+                raise ValueError("DeepSeek-V4 chunk loss requires logits_to_keep=0.")
+            if getattr(self.model, "_fsdp_turbo_context_parallel", None) is not None:
+                raise NotImplementedError("DeepSeek-V4 chunk loss currently requires CP=1.")
+            shift_labels = labels[:, 1:].to(hidden.device)
+            loss = self.lm_head(hidden[:, :-1], shift_labels, kwargs.get("num_items_in_batch"))
+            logits = None
+        else:
+            logits = self.lm_head(hidden[:, selection])
+            loss = None if labels is None else self.loss_function(logits, labels, self.vocab_size, **kwargs)
         aux_loss = None
         if output_router_logits:
             aux_loss = load_balancing_loss_func(
