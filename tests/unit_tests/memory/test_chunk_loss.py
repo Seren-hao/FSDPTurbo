@@ -4,7 +4,96 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from fsdp_turbo.memory.chunk_loss.chunk_loss import calculate_lm_loss, chunk_loss
+from fsdp_turbo.memory.chunk_loss.chunk_loss import ChunkLoss, calculate_lm_loss, chunk_loss
+
+
+@pytest.mark.parametrize(
+    ("budget_mb", "rows"),
+    [
+        (None, [11]),
+        (48 / 2**20, [3, 3, 3, 2]),
+        (1 / 2**20, [1] * 11),
+        (1.0, [11]),
+    ],
+)
+def test_optional_weight_grad_budget(monkeypatch, budget_mb, rows):
+    torch.manual_seed(7)
+    hidden = torch.randn(1, 7, 4, requires_grad=True)
+    weight = torch.randn(11, 4, requires_grad=True)
+    targets = torch.randint(11, (1, 7))
+    expected = F.cross_entropy(F.linear(hidden, weight).flatten(0, 1), targets.flatten())
+    expected_grads = torch.autograd.grad(expected, (hidden, weight))
+    arguments = [dict(shift_labels=targets, alpha=torch.tensor(targets.numel()), reduction="sum")]
+    observed = []
+    addmm = torch.Tensor.addmm_
+
+    def record_tile(target, left, right):
+        observed.append(target.size(0))
+        return addmm(target, left, right)
+
+    monkeypatch.setattr(torch.Tensor, "addmm_", record_tile)
+    options = {} if budget_mb is None else {"weight_grad_tile_mb": budget_mb}
+    actual = chunk_loss(hidden, weight, None, calculate_lm_loss, arguments, 3, **options)
+    assert observed == rows * 3
+    torch.testing.assert_close(actual, expected)
+    for result, reference in zip(torch.autograd.grad(actual, (hidden, weight)), expected_grads):
+        torch.testing.assert_close(result, reference)
+
+
+@pytest.mark.parametrize("budget_mb", [0, -1, float("nan"), float("inf"), True])
+def test_invalid_weight_grad_budget(budget_mb):
+    arguments = [dict(shift_labels=torch.zeros(1, 1, dtype=torch.long), alpha=torch.tensor(1), reduction="sum")]
+    with pytest.raises(ValueError, match="weight_grad_tile_mb"):
+        chunk_loss(
+            torch.zeros(1, 1, 2), torch.ones(3, 2), None, calculate_lm_loss, arguments, 1, weight_grad_tile_mb=budget_mb
+        )
+
+
+@pytest.mark.parametrize("custom_callback", [False, True])
+def test_budget_reuses_autocast_projection_weight(monkeypatch, custom_callback):
+    torch.manual_seed(7)
+    hidden = torch.randn(1, 7, 4, requires_grad=True)
+    weight = torch.randn(11, 4, requires_grad=True)
+    targets = torch.randint(11, (1, 7))
+    operands = []
+    matmul = torch.Tensor.matmul
+
+    def record_matmul(left, right):
+        operands.append(right)
+        return matmul(left, right)
+
+    def callback(inputs, head, bias, **kwargs):
+        assert head is weight
+        return calculate_lm_loss(inputs, head, bias, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "matmul", record_matmul)
+    arguments = [dict(shift_labels=targets, alpha=torch.tensor(targets.numel()), reduction="sum")]
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        expected = F.cross_entropy(F.linear(hidden, weight).float().flatten(0, 1), targets.flatten())
+        actual = chunk_loss(
+            hidden,
+            weight,
+            None,
+            callback if custom_callback else calculate_lm_loss,
+            arguments,
+            3,
+            weight_grad_tile_mb=48 / 2**20,
+        )
+    assert len(operands) == 3 and all(operand is operands[0] for operand in operands)
+    assert operands[0].dtype == torch.bfloat16
+    torch.testing.assert_close(actual, expected)
+    expected_grads = torch.autograd.grad(expected, (hidden, weight))
+    for result, reference in zip(torch.autograd.grad(actual, (hidden, weight)), expected_grads):
+        torch.testing.assert_close(result, reference, rtol=0.02, atol=0.002)
+
+
+def test_original_six_argument_chunk_loss_function():
+    hidden = torch.randn(1, 2, 4, requires_grad=True)
+    weight = torch.randn(3, 4, requires_grad=True)
+    arguments = [dict(shift_labels=torch.zeros(1, 2, dtype=torch.long), alpha=torch.tensor(2), reduction="sum")]
+    loss = ChunkLoss.apply(hidden, weight, None, calculate_lm_loss, arguments, 2)
+    loss.backward()
+    assert hidden.grad is not None and weight.grad is not None
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
