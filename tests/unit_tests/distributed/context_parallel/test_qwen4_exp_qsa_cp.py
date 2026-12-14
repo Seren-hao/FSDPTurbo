@@ -156,7 +156,7 @@ class _GlooAllGather(torch.autograd.Function):
         return total[tuple(index)], None, None
 
 
-def _qsa_worker(rank, world, port, kv_size, ulysses_size, sparse, seed):
+def _qsa_worker(rank, world, port, kv_size, ulysses_size, sparse, seed, batch):
     _init_gloo(rank, world, port)
     kv_rank = rank // ulysses_size
     try:
@@ -190,9 +190,11 @@ def _qsa_worker(rank, world, port, kv_size, ulysses_size, sparse, seed):
         seq_len = 96
         assert seq_len % (world * module.indexer.compress_ratio) == 0
         torch.manual_seed(seed + 1)
-        hidden_full = torch.randn(1, seq_len, 32)
-        validity = torch.ones(1, seq_len, dtype=torch.bool)
+        hidden_full = torch.randn(batch, seq_len, 32)
+        validity = torch.ones(batch, seq_len, dtype=torch.bool)
         validity[0, seq_len - 8 :] = False  # right padding
+        if batch > 1:
+            validity[1, seq_len - 16 :] = False
         cos, sin = _build_rope(seq_len, module.head_dim, hidden_full.device)
 
         reference_hidden = hidden_full.clone().requires_grad_(True)
@@ -210,10 +212,20 @@ def _qsa_worker(rank, world, port, kv_size, ulysses_size, sparse, seed):
             qsa_mod.get_kv_allgather_context,
             qsa_mod.get_flattened_cp_context,
             qsa_mod.kv_allgather,
+            qsa_mod.F.scaled_dot_product_attention,
         )
+
+        def checked_sdpa(query, key, value, **kwargs):
+            attention_mask = kwargs.get("attn_mask")
+            assert attention_mask is None or attention_mask.dim() in (2, 4), (
+                f"SDPA mask must be 2D or 4D, got shape {attention_mask.shape}"
+            )
+            return original_contexts[3](query, key, value, **kwargs)
+
         qsa_mod.get_kv_allgather_context = lambda: (kv_group, kv_rank, kv_size)
         qsa_mod.get_flattened_cp_context = lambda: (cp_group, rank, world)
         qsa_mod.kv_allgather = lambda x, group, gather_dim=2: _GlooAllGather.apply(x, gather_dim, group)
+        qsa_mod.F.scaled_dot_product_attention = checked_sdpa
         try:
             forward = qsa_mod.get_qwen4_exp_ulysses_forward(_FakeQSAAttention.forward, ulysses_group)
             output, _ = forward(module, local_hidden, (local_cos, local_sin), validity, None)
@@ -222,6 +234,7 @@ def _qsa_worker(rank, world, port, kv_size, ulysses_size, sparse, seed):
                 qsa_mod.get_kv_allgather_context,
                 qsa_mod.get_flattened_cp_context,
                 qsa_mod.kv_allgather,
+                qsa_mod.F.scaled_dot_product_attention,
             ) = original_contexts
 
         expected = reference[:, rank * shard : (rank + 1) * shard]
@@ -239,11 +252,11 @@ def _qsa_worker(rank, world, port, kv_size, ulysses_size, sparse, seed):
 
 
 class Qwen4ExpQSACPForwardTests(unittest.TestCase):
-    def _run(self, kv_size, ulysses_size, sparse, port):
+    def _run(self, kv_size, ulysses_size, sparse, port, batch=1):
         world = kv_size * ulysses_size
         mp.spawn(
             _qsa_worker,
-            args=(world, port, kv_size, ulysses_size, sparse, 77 + world),
+            args=(world, port, kv_size, ulysses_size, sparse, 77 + world, batch),
             nprocs=world,
             join=True,
         )
@@ -262,6 +275,12 @@ class Qwen4ExpQSACPForwardTests(unittest.TestCase):
 
     def test_kv1_ulysses4_dense_with_head_padding(self):
         self._run(1, 4, False, 29625)
+
+    def test_kv2_ulysses2_dense_batch_two(self):
+        self._run(2, 2, False, 29626, batch=2)
+
+    def test_kv2_ulysses2_sparse_batch_two(self):
+        self._run(2, 2, True, 29627, batch=2)
 
 
 class QsaBlockKeysSelectionTests(unittest.TestCase):

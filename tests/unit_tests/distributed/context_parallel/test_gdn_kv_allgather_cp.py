@@ -11,7 +11,10 @@ all-to-all and the gated norm — against a single-process reference.
 """
 
 import os
+import sys
+import types
 import unittest
+from unittest import mock
 
 import torch
 import torch.distributed as dist
@@ -154,7 +157,7 @@ def _mock_distributed_scan(kv_group, kv_size):
     return scan
 
 
-def _cpu_chunk_gdn(
+def _cpu_chunk_gated_delta_rule(
     query,
     key,
     value,
@@ -183,10 +186,10 @@ def _cpu_chunk_gdn(
 
 
 def _mock_resolve_gdn_func(self, name, module_name=None):
-    return {"causal_conv1d_fn": _cpu_causal_conv1d, "chunk_gated_delta_rule": _cpu_chunk_gdn}.get(name)
+    return {"causal_conv1d_fn": _cpu_causal_conv1d, "chunk_gated_delta_rule": _cpu_chunk_gated_delta_rule}.get(name)
 
 
-def _gdn_worker(rank, world, port, kv_size, ulysses_size, seed, value_heads=4):
+def _gdn_worker(rank, world, port, kv_size, ulysses_size, seed, value_heads=4, batch=1):
     _init_gloo(rank, world, port)
     ulysses_rank = rank % ulysses_size
     kv_rank = rank // ulysses_size
@@ -207,9 +210,11 @@ def _gdn_worker(rank, world, port, kv_size, ulysses_size, seed, value_heads=4):
         module = _FakeGDN(hidden=24, k_heads=4, v_heads=value_heads, head_k=8, head_v=8, kernel=4)
         seq_len = 64
         torch.manual_seed(seed + 1)
-        hidden_full = torch.randn(1, seq_len, 24)
-        validity = torch.ones(1, seq_len, dtype=torch.bool)
+        hidden_full = torch.randn(batch, seq_len, 24)
+        validity = torch.ones(batch, seq_len, dtype=torch.bool)
         validity[0, seq_len - 6 :] = False
+        if batch > 1:
+            validity[1, seq_len - 12 :] = False
 
         reference_hidden = hidden_full.clone().requires_grad_(True)
         reference = _reference_gdn_forward(module, reference_hidden, validity)
@@ -281,6 +286,68 @@ def _cp_context_worker(rank, world, port):
 
 
 class GDNKVAllGatherCPTests(unittest.TestCase):
+    def test_gdn_kv_allgather_scan_processes_each_batch_item(self):
+        build_calls = []
+        chunk_calls = []
+
+        def build_cp_context(cu_seqlens, group):
+            build_calls.append((cu_seqlens.clone(), group))
+            return object()
+
+        def chunk_gated_delta_rule(query, key, value, **kwargs):
+            chunk_calls.append((query.clone(), key.clone(), value.clone(), kwargs))
+            return query + key + value, None
+
+        fla_module = types.ModuleType("fla")
+        fla_ops_module = types.ModuleType("fla.ops")
+        fla_cp_module = types.ModuleType("fla.ops.cp")
+        fla_cp_module.build_cp_context = build_cp_context
+        gdn_module = types.ModuleType("fsdp_turbo.ops.chunk_gated_delta_rule")
+        gdn_module.chunk_gated_delta_rule = chunk_gated_delta_rule
+
+        batch, sequence, heads, dimension = 2, 3, 1, 2
+        query = torch.arange(batch * sequence * heads * dimension, dtype=torch.float32).reshape(
+            batch, sequence, heads, dimension
+        )
+        key = query + 100
+        value = query + 200
+        g = query[..., :1] + 300
+        beta = query[..., :1] + 400
+        group = object()
+
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "fla": fla_module,
+                "fla.ops": fla_ops_module,
+                "fla.ops.cp": fla_cp_module,
+                "fsdp_turbo.ops.chunk_gated_delta_rule": gdn_module,
+            },
+        ):
+            output = gdn_mod.gdn_kv_allgather_scan(
+                query,
+                key,
+                value,
+                g=g,
+                beta=beta,
+                kv_group=group,
+                total_seq_len=sequence * 2,
+            )
+
+        self.assertEqual(len(build_calls), 1)
+        self.assertEqual(build_calls[0][0].tolist(), [0, sequence * 2, sequence * 4])
+        self.assertIs(build_calls[0][1], group)
+        self.assertEqual(len(chunk_calls), 1)
+        called_query, called_key, called_value, kwargs = chunk_calls[0]
+        self.assertTrue(torch.equal(called_query, query.reshape(1, batch * sequence, heads, dimension)))
+        self.assertTrue(torch.equal(called_key, key.reshape(1, batch * sequence, heads, dimension)))
+        self.assertTrue(torch.equal(called_value, value.reshape(1, batch * sequence, heads, dimension)))
+        self.assertTrue(torch.equal(kwargs["g"], g.reshape(1, batch * sequence, heads, -1)))
+        self.assertTrue(torch.equal(kwargs["beta"], beta.reshape(1, batch * sequence, heads, -1)))
+
+        expected = query + key + value
+        self.assertTrue(torch.equal(output, expected))
+
     def test_expand_gdn_heads_matches_repeat_interleave(self):
         for heads, repeats in ((1, 2), (3, 2), (2, 4)):
             with self.subTest(heads=heads, repeats=repeats):
@@ -306,6 +373,9 @@ class GDNKVAllGatherCPTests(unittest.TestCase):
 
     def test_gdn_forward_kv1_ulysses4(self):
         mp.spawn(_gdn_worker, args=(4, 29633, 1, 4, 2026), nprocs=4, join=True)
+
+    def test_gdn_forward_and_backward_kv2_ulysses2_batch_two(self):
+        mp.spawn(_gdn_worker, args=(4, 29635, 2, 2, 2027, 4, 2), nprocs=4, join=True)
 
     def test_fla_build_cp_context_metadata(self):
         mp.spawn(_cp_context_worker, args=(4, 29634), nprocs=4, join=True)

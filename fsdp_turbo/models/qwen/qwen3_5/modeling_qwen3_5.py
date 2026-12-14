@@ -26,7 +26,8 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.qwen3_5 import modeling_qwen3_5 as hf
 
 from fsdp_turbo.ops.causal_conv1d import causal_conv1d, causal_conv1d_update
-from fsdp_turbo.ops.gdn import chunk_gdn, fused_recurrent_gdn
+from fsdp_turbo.ops.chunk_gated_delta_rule import chunk_gated_delta_rule
+from fsdp_turbo.ops.fused_recurrent_gated_delta_rule import fused_recurrent_gated_delta_rule
 from fsdp_turbo.ops.flash_attn import flash_attention_forward
 from fsdp_turbo.ops.rms_norm import rms_norm
 from fsdp_turbo.ops.rope import rotary_mul
@@ -132,7 +133,7 @@ class Qwen3_5GatedDeltaNet(hf.Qwen3_5GatedDeltaNet):
             query = query.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
             key = key.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
         if decode:
-            output, state = fused_recurrent_gdn(
+            output, state = fused_recurrent_gated_delta_rule(
                 query,
                 key,
                 value,
@@ -141,10 +142,9 @@ class Qwen3_5GatedDeltaNet(hf.Qwen3_5GatedDeltaNet):
                 initial_state=recurrent_state,
                 output_final_state=True,
                 use_qk_l2norm_in_kernel=True,
-                implementation="eager",
             )
         else:
-            output, state = chunk_gdn(
+            output, state = chunk_gated_delta_rule(
                 query,
                 key,
                 value,
@@ -154,7 +154,6 @@ class Qwen3_5GatedDeltaNet(hf.Qwen3_5GatedDeltaNet):
                 output_final_state=cache_params is not None,
                 use_qk_l2norm_in_kernel=True,
                 cu_seqlens=cu_seqlens,
-                implementation=self.gdn_implementation,
             )
         if cache_params is not None:
             cache_params.update_recurrent_state(state, self.layer_idx)

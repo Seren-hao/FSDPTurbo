@@ -19,6 +19,7 @@ from typing import Optional
 
 import torch
 
+from fsdp_turbo.ops.registry import register_op
 from fsdp_turbo.utils.log import log_warning_once
 
 from fla_npu.ops.ascendc import (
@@ -222,8 +223,9 @@ class _ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         )
 
 
+@register_op("chunk_gated_delta_rule", "ascendc", devices=("npu",))
 @torch.compiler.disable
-def chunk_gdn_ascendc(
+def chunk_gated_delta_rule_ascendc(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -248,8 +250,27 @@ def chunk_gdn_ascendc(
     Final-state gradients are rejected:
     the currently supported state-backward kernel ignores its dht argument.
     The fused ``chunk_gated_delta_rule_fwd``/``chunk_gated_delta_rule_bwd``
-    AscendC composite-core kernels with the ``BSND`` layout are always used.
+    AscendC composite-core kernels with the ``BSND`` layout are used outside
+    context parallelism; CP calls are forwarded to the FLA Triton backend.
     """
+    if kwargs.get("cp_context") is not None:
+        from .chunk_gated_delta_rule_triton import chunk_gated_delta_rule_triton
+
+        return chunk_gated_delta_rule_triton(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            head_first=head_first,
+            **kwargs,
+        )
     if q.dtype != k.dtype or k.dtype != v.dtype:
         raise ValueError(f"q={q.dtype}, k={k.dtype}, v={v.dtype}; they should be equal")
     if q.dtype == torch.float32:

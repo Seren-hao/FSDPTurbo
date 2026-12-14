@@ -47,8 +47,8 @@ distributed:
 | `kv_allgather_function_patches` | `list[mapping]` | `[]` | KV AllGather场景的函数替换 |
 | `kv_allgather_native` | `bool` | `false` | 声明模型原生实现KV-AllGather（如GLM-5.2），无需配置`kv_allgather_function_patches` |
 | `loss_function_patches` | `list[mapping]` | `[]` | 损失函数替换（如`causal_lm_loss`），保证CP切分后loss正确同步 |
-| `qsa_cp_query_chunk_size` | `int`或`None` | `None` | Qwen3.8 QSA在CP下的query分块大小；`None`使用模型默认值128 |
-| `qsa_sparse_gather` | `bool`或`None` | `None` | Qwen3.8是否只收集QSA选中的KV；长序列建议设为`true` |
+| `qsa_cp_query_chunk_size` | `int`或`None` | `None` | QSA在CP下的query分块大小；`None`使用模型默认值128 |
+| `qsa_sparse_gather` | `bool`或`None` | `None` | 是否只收集QSA选中的KV；长序列建议设为`true`，支持多Batch |
 | `tnd_exchange_style` | `str` | `"full_prefix"` | 仅packed-TND生效，取值`full_prefix`或`halo_prefix`：`full_prefix`交换每个文档的完整KV前缀，`halo_prefix`只交换本地窗口仍能读到的尾部行，通信量更小 |
 
 ## 配合module_patches

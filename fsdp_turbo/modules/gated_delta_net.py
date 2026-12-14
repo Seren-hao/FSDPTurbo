@@ -171,6 +171,9 @@ def gdn_kv_allgather_scan(query, key, value, g, beta, kv_group, total_seq_len):
 
     Each rank holds one contiguous segment (after the Ulysses head all-to-all)
     of the global sequence described by ``cu_seqlens = [0, total_seq_len]``.
+    Batch items are packed as independent variable-length sequences because
+    FLA's CP path requires a leading batch dimension of one when cu_seqlens is
+    provided.
     FLA's CP pre-process computes every rank's local prefix state, exchanges
     the packed ``[S_ext | M]`` tensors (traffic independent of sequence
     length) and merges the chain to recover this rank's initial state, with
@@ -184,22 +187,30 @@ def gdn_kv_allgather_scan(query, key, value, g, beta, kv_group, total_seq_len):
             "fla.ops.cp (KCP support); the installed copy does not provide it."
         ) from error
 
-    from fsdp_turbo.ops.gdn import chunk_gdn
+    from fsdp_turbo.ops.chunk_gated_delta_rule import chunk_gated_delta_rule
 
-    cu_seqlens = torch.tensor([0, total_seq_len], dtype=torch.long, device=query.device)
+    batch_size, local_seq_len = query.shape[:2]
+    cu_seqlens = torch.arange(
+        0,
+        (batch_size + 1) * total_seq_len,
+        total_seq_len,
+        dtype=torch.long,
+        device=query.device,
+    )
     cp_context = build_cp_context(cu_seqlens, group=kv_group)
-    core_attn_out, _ = chunk_gdn(
-        query,
-        key,
-        value,
-        g=g,
-        beta=beta,
+    packed = [
+        tensor.reshape(1, batch_size * local_seq_len, *tensor.shape[2:]) for tensor in (query, key, value, g, beta)
+    ]
+    output, _ = chunk_gated_delta_rule(
+        *packed[:3],
+        g=packed[3],
+        beta=packed[4],
         initial_state=None,
         output_final_state=False,
         use_qk_l2norm_in_kernel=True,
         cp_context=cp_context,
     )
-    return core_attn_out
+    return output.reshape(batch_size, local_seq_len, *output.shape[2:])
 
 
 class GatedDeltaNet(nn.Module):
@@ -239,11 +250,6 @@ class GatedDeltaNet(nn.Module):
         hidden_states = apply_mask_to_padding_states(hidden_states, attention_mask)
 
         batch_size, seq_len, _ = hidden_states.shape
-        if kv_size > 1 and batch_size != 1:
-            raise ValueError(
-                "GDN KV-AllGather CP requires batch size 1 (FLA context parallelism "
-                "operates on flattened varlen sequences)."
-            )
         use_precomputed_states = cache_params is not None and cache_params.has_previous_state(self.layer_idx)
 
         conv_state = None

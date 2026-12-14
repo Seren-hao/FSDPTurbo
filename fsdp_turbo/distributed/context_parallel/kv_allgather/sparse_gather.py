@@ -74,8 +74,8 @@ def sparse_gather_rows(
     tensors: tuple[torch.Tensor, ...],
     global_indices: torch.Tensor,
     shard_length: int,
-    group,
-):
+    group: dist.ProcessGroup,
+) -> tuple[torch.Tensor, ...]:
     """Gather rows of CP-sharded tensors at global token indices.
 
     Args:
@@ -94,15 +94,12 @@ def sparse_gather_rows(
         return tuple(t.index_select(2, global_indices) for t in tensors)
     if not tensors:
         raise ValueError("sparse_gather_rows requires at least one tensor")
-    if global_indices.numel() == 0:
-        shapes = tensors[0].shape
-        return tuple(t.new_zeros((shapes[0], shapes[1], 0, shapes[3])) for t in tensors)
-
     indices = global_indices.to(torch.int64)
     owners = _owner_rank(indices, shard_length)
-    if int(owners.max()) >= world_size:
+    if owners.numel() and int(owners.max()) >= world_size:
         raise ValueError("sparse_gather_rows received out-of-range global indices")
 
+    # Empty requests still participate so rank-specific selections stay aligned.
     # Requests I send: for each source rank s, my local offsets into its shard.
     # ``indices`` is sorted, hence owner-grouped, so the flat order already
     # groups requests by source rank in rank order.

@@ -27,7 +27,7 @@ def _l2norm(x: torch.FloatTensor, dim: int = -1, eps: float = 1e-6):
     return x * inv_norm
 
 
-def _chunk_gdn(
+def _chunk_gated_delta_rule(
     query,
     key,
     value,
@@ -159,8 +159,8 @@ def _recurrent_gdn(
     return core_attn_out, last_recurrent_state
 
 
-@register_op("chunk_gated_delta_rule", "cpu")
-def chunk_gdn_cpu(
+@register_op("chunk_gated_delta_rule", "eager")
+def chunk_gated_delta_rule_eager(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -178,7 +178,7 @@ def chunk_gdn_cpu(
     if head_first:
         q, k, v, g, beta = (value.transpose(1, 2) for value in (q, k, v, g, beta))
     if cu_seqlens is None:
-        output, state = _chunk_gdn(
+        output, state = _chunk_gated_delta_rule(
             q,
             k,
             v,
@@ -198,58 +198,13 @@ def chunk_gdn_cpu(
         for index, (start, end) in enumerate(zip(offsets[:-1], offsets[1:])):
             sequence_state = None if initial_state is None else initial_state[index : index + 1]
             values = [value[:, start:end] for value in (q, k, v, g, beta)]
-            output, state = _chunk_gdn(
+            output, state = _chunk_gated_delta_rule(
                 *values,
                 chunk_size,
                 sequence_state,
                 output_final_state,
                 use_qk_l2norm_in_kernel,
                 scale=scale,
-            )
-            outputs.append(output)
-            if output_final_state:
-                states.append(state)
-        output = torch.cat(outputs, dim=1)
-        state = torch.cat(states, dim=0) if output_final_state else None
-    return (output.transpose(1, 2) if head_first else output), state
-
-
-@register_op("fused_recurrent_gated_delta_rule", "cpu")
-def recurrent_gdn_cpu(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    g: torch.Tensor,
-    beta: torch.Tensor,
-    scale: float | None = None,
-    initial_state: torch.Tensor | None = None,
-    output_final_state: bool = False,
-    use_qk_l2norm_in_kernel: bool = False,
-    cu_seqlens: torch.Tensor | None = None,
-    head_first: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Compute recurrent GDN with packed boundaries and differentiable states.
-
-    Inputs use BTHD layout unless ``head_first`` selects BHTD. Packed inputs
-    require batch size one; ``cu_seqlens`` identifies independent sequences,
-    each with its own initial and final state.
-    """
-    if head_first:
-        q, k, v, g, beta = (value.transpose(1, 2) for value in (q, k, v, g, beta))
-    if cu_seqlens is None:
-        output, state = _recurrent_gdn(
-            q, k, v, g, beta, initial_state, output_final_state, use_qk_l2norm_in_kernel, scale=scale
-        )
-    else:
-        if q.shape[0] != 1:
-            raise ValueError("Packed GDN requires batch size one.")
-        offsets = cu_seqlens.tolist()
-        outputs, states = [], []
-        for index, (start, end) in enumerate(zip(offsets[:-1], offsets[1:])):
-            sequence_state = None if initial_state is None else initial_state[index : index + 1]
-            values = [value[:, start:end] for value in (q, k, v, g, beta)]
-            output, state = _recurrent_gdn(
-                *values, sequence_state, output_final_state, use_qk_l2norm_in_kernel, scale=scale
             )
             outputs.append(output)
             if output_final_state:

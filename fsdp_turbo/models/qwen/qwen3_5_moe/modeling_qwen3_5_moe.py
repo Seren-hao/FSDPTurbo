@@ -49,7 +49,8 @@ from fsdp_turbo.distributed.context_parallel.loss import cp_compute_lm_loss
 from fsdp_turbo.distributed.context_parallel.ulysses.ulysses_attention import ulysses_context_parallel_attention
 from fsdp_turbo.modules.gated_delta_net import GatedDeltaNet, expand_gdn_heads
 from fsdp_turbo.ops.causal_conv1d import causal_conv1d, causal_conv1d_update
-from fsdp_turbo.ops.gdn import chunk_gdn, fused_recurrent_gdn
+from fsdp_turbo.ops.chunk_gated_delta_rule import chunk_gated_delta_rule
+from fsdp_turbo.ops.fused_recurrent_gated_delta_rule import fused_recurrent_gated_delta_rule
 from fsdp_turbo.ops.flash_attn import flash_attention_forward
 from fsdp_turbo.ops.moe import grouped_matmul, permute, swiglu, unpermute
 from fsdp_turbo.ops.rms_norm import rms_norm
@@ -124,7 +125,7 @@ class Qwen3_5MoeGatedDeltaNet(hf.Qwen3_5MoeGatedDeltaNet):
 
     def chunk_gated_delta_rule(self, *args: torch.Tensor, **kwargs: object) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Use the configured GDN backend for the Ulysses path."""
-        return chunk_gdn(*args, implementation=self.gdn_implementation, **kwargs)
+        return chunk_gated_delta_rule(*args, **kwargs)
 
     def forward(
         self,
@@ -200,7 +201,7 @@ class Qwen3_5MoeGatedDeltaNet(hf.Qwen3_5MoeGatedDeltaNet):
                 query = expand_gdn_heads(query, head_repeats)
                 key = expand_gdn_heads(key, head_repeats)
         if decode:
-            output, state = fused_recurrent_gdn(
+            output, state = fused_recurrent_gated_delta_rule(
                 query,
                 key,
                 value,
@@ -209,10 +210,9 @@ class Qwen3_5MoeGatedDeltaNet(hf.Qwen3_5MoeGatedDeltaNet):
                 initial_state=recurrent_state,
                 output_final_state=True,
                 use_qk_l2norm_in_kernel=True,
-                implementation="eager",
             )
         else:
-            output, state = chunk_gdn(
+            output, state = chunk_gated_delta_rule(
                 query,
                 key,
                 value,
@@ -222,7 +222,6 @@ class Qwen3_5MoeGatedDeltaNet(hf.Qwen3_5MoeGatedDeltaNet):
                 output_final_state=cache_params is not None,
                 use_qk_l2norm_in_kernel=True,
                 cu_seqlens=cu_seqlens,
-                implementation=self.gdn_implementation,
             )
         if cache_params is not None:
             cache_params.update_recurrent_state(state, self.layer_idx)

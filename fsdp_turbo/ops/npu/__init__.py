@@ -64,11 +64,6 @@ except ImportError as _error:
     causal_conv1d_npu = causal_conv1d_update_npu = None
     log_warning_once(_logger, f"NPU causal convolution is unavailable: {_error}")
 try:
-    from fsdp_turbo.ops.npu.gdn import chunk_gdn_npu, fused_recurrent_gdn_npu
-except ImportError as _error:
-    chunk_gdn_npu = fused_recurrent_gdn_npu = None
-    log_warning_once(_logger, f"NPU GDN is unavailable: {_error}")
-try:
     from fsdp_turbo.ops.npu.sinkhorn import hc_split_sinkhorn_npu
 except ImportError:  # triton is optional; the package must still load without it
     hc_split_sinkhorn_npu = None
@@ -91,8 +86,6 @@ __all__ = [
     'attn_res_npu',
     'causal_conv1d_npu',
     'causal_conv1d_update_npu',
-    'chunk_gdn_npu',
-    'fused_recurrent_gdn_npu',
     'grouped_matmul_npu',
     'w4a16_grouped_matmul_npu',
     'all2all_grouped_matmul_npu',

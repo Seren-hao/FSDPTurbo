@@ -173,7 +173,7 @@ distributed:
           - transformers.loss.loss_utils.ForCausalLMLoss
         type: causal_lm_loss
     qsa_cp_query_chunk_size: null # QSA query rows per CP attention chunk; null uses the model default.
-    qsa_sparse_gather: false # Whether to gather only QSA-selected K/V tokens across the CP group.
+    qsa_sparse_gather: false # Whether to gather only QSA-selected K/V tokens; supports batches larger than one.
 
   # --- Expert Parallel Plan ---
   ep_plan:

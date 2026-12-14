@@ -24,7 +24,7 @@ def _init_gloo(rank, world, port):
     dist.init_process_group("gloo", rank=rank, world_size=world)
 
 
-def _sparse_gather_worker(rank, world, port, shard_len, head_count, head_dim, seed):
+def _sparse_gather_worker(rank, world, port, shard_len, head_count, head_dim, seed, empty_rank=None):
     _init_gloo(rank, world, port)
     try:
         torch.manual_seed(seed)
@@ -41,6 +41,8 @@ def _sparse_gather_worker(rank, world, port, shard_len, head_count, head_dim, se
             random_ids = torch.randint(0, world * shard_len, (count,), generator=generator)
             coverage = torch.arange(0, world * shard_len, shard_len)
             request_sets.append(torch.sort(torch.unique(torch.cat([random_ids, coverage])))[0])
+        if empty_rank is not None:
+            request_sets[empty_rank] = torch.empty(0, dtype=torch.int64)
         indices = request_sets[rank].to(torch.int64)
 
         local_k = full_k[:, :, rank * shard_len : (rank + 1) * shard_len].clone().requires_grad_(True)
@@ -79,6 +81,52 @@ def _sparse_gather_worker(rank, world, port, shard_len, head_count, head_dim, se
         assert torch.allclose(local_v.grad, ref_v.grad[:, :, rank * shard_len : (rank + 1) * shard_len], atol=1e-5), (
             "backward mismatch (v)"
         )
+    finally:
+        dist.destroy_process_group()
+
+
+def _sparse_gather_batch_worker(rank, world, port, shard_len, head_count, head_dim, seed):
+    _init_gloo(rank, world, port)
+    try:
+        batch = 2
+        torch.manual_seed(seed)
+        full_k = torch.randn(batch, head_count, world * shard_len, head_dim)
+        full_v = torch.randn(batch, head_count, world * shard_len, head_dim)
+        request_sets = []
+        for batch_index in range(batch):
+            for requester in range(world):
+                generator = torch.Generator().manual_seed(seed + batch_index * 100 + requester)
+                ids = torch.randint(0, world * shard_len, (5,), generator=generator)
+                request_sets.append(torch.sort(torch.unique(ids))[0])
+
+        local_k = full_k[:, :, rank * shard_len : (rank + 1) * shard_len].clone().requires_grad_(True)
+        local_v = full_v[:, :, rank * shard_len : (rank + 1) * shard_len].clone().requires_grad_(True)
+        gathered = [
+            sparse_gather_rows(
+                (local_k[b : b + 1], local_v[b : b + 1]),
+                request_sets[b * world + rank],
+                shard_len,
+                dist.group.WORLD,
+            )
+            for b in range(batch)
+        ]
+        for batch_index, (gathered_k, gathered_v) in enumerate(gathered):
+            indices = request_sets[batch_index * world + rank]
+            torch.testing.assert_close(gathered_k, full_k[batch_index : batch_index + 1].index_select(2, indices))
+            torch.testing.assert_close(gathered_v, full_v[batch_index : batch_index + 1].index_select(2, indices))
+
+        loss = sum((key.sum() + value.sum()) for key, value in gathered)
+        loss.backward()
+        expected_k = torch.zeros_like(local_k)
+        expected_v = torch.zeros_like(local_v)
+        for batch_index in range(batch):
+            for requester in range(world):
+                ids = request_sets[batch_index * world + requester]
+                owned = ids[(ids >= rank * shard_len) & (ids < (rank + 1) * shard_len)] - rank * shard_len
+                expected_k[batch_index].index_add_(1, owned, torch.ones(head_count, owned.numel(), head_dim))
+                expected_v[batch_index].index_add_(1, owned, torch.ones(head_count, owned.numel(), head_dim))
+        torch.testing.assert_close(local_k.grad, expected_k)
+        torch.testing.assert_close(local_v.grad, expected_v)
     finally:
         dist.destroy_process_group()
 
@@ -130,6 +178,23 @@ class SparseGatherTests(unittest.TestCase):
                     nprocs=world,
                     join=True,
                 )
+
+    def test_forward_and_backward_with_empty_requests(self):
+        world = 2
+        mp.spawn(
+            _sparse_gather_worker,
+            args=(world, 29613, 8, 3, 5, 2234, 0),
+            nprocs=world,
+            join=True,
+        )
+
+    def test_forward_and_backward_with_batch_two(self):
+        mp.spawn(
+            _sparse_gather_batch_worker,
+            args=(2, 29614, 8, 3, 5, 3234),
+            nprocs=2,
+            join=True,
+        )
 
 
 class ConvTailExchangeTests(unittest.TestCase):

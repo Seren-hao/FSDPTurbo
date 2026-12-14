@@ -359,8 +359,7 @@ def get_qwen4_exp_ulysses_forward(original: Callable, group: dist.ProcessGroup) 
         if self.config._attn_implementation != "sdpa":
             raise ValueError("Qwen4 QSA CP requires SDPA.")
         batch, local_length, _ = hidden_states.shape
-        if batch != 1:
-            raise ValueError("Qwen4 QSA CP currently requires batch size 1.")
+        sparse_gather = bool(getattr(self.config, "qsa_sparse_gather", True))
         full_length = local_length * cp_size
         if attention_mask is None or attention_mask.shape != (batch, full_length):
             raise ValueError("Qwen4 QSA CP requires the full padded [batch, sequence] validity mask.")
@@ -368,7 +367,7 @@ def get_qwen4_exp_ulysses_forward(original: Callable, group: dist.ProcessGroup) 
         # Block keys are pooled per shard, so a 0 -> 1 transition inside the
         # validity mask would break the prefix-visible assumption of the
         # scorer (right padding only).
-        if (validity[0, 1:] & ~validity[0, :-1]).any():
+        if (validity[:, 1:] & ~validity[:, :-1]).any():
             raise ValueError("Qwen4 QSA CP requires a right-padded validity mask (no holes).")
 
         heads = self.config.num_attention_heads
@@ -377,7 +376,6 @@ def get_qwen4_exp_ulysses_forward(original: Callable, group: dist.ProcessGroup) 
         chunk_size = getattr(self.config, "qsa_cp_query_chunk_size", 128) or 128
         if not isinstance(chunk_size, int) or chunk_size <= 0:
             raise ValueError("qsa_cp_query_chunk_size must be a positive integer.")
-        sparse_gather = bool(getattr(self.config, "qsa_sparse_gather", True))
         indexer = self.indexer
         if indexer.index_kv_heads != 1:
             raise ValueError("Qwen4 QSA CP currently requires one indexer KV head.")
@@ -474,30 +472,70 @@ def get_qwen4_exp_ulysses_forward(original: Callable, group: dist.ProcessGroup) 
             # Selection is a no-grad constant; only the selected-token gather
             # and SDPA participate in autograd (replayed under checkpoint).
             with torch.no_grad():
-                sel_ids = select(start, end, return_ids=True)[0]
-                width = sel_ids.shape[-1]
-                flat = sel_ids.reshape(-1).to(torch.int64)
-                keep = flat >= 0
-                union_ids = torch.unique(flat[keep])
-            n_union = union_ids.numel()
-            if n_union == 0:
-                return q.new_zeros(q.shape[0], q.shape[1], q.shape[2], v.shape[-1])
-            k_sel, v_sel = sparse_gather_rows((k, v), union_ids, local_length, cp_group)
-            k_sel = k_sel.index_select(1, head_map)
-            v_sel = v_sel.index_select(1, head_map)
-            with torch.no_grad():
-                # Position of every selected token inside the gathered set.
-                pos = torch.searchsorted(union_ids, flat.clamp(min=0))
-                row = torch.arange(flat.shape[0], device=flat.device) // width
-                rows = end - start
-                chunk_mask = torch.zeros(rows, n_union + 1, dtype=torch.bool, device=q.device)
-                chunk_mask.view(-1).index_fill_(0, (row * (n_union + 1) + pos)[keep], True)
-                chunk_mask = chunk_mask[:, :n_union].unsqueeze(0).unsqueeze(0)
+                sel_ids = select(start, end, return_ids=True)
+            gathered_keys = []
+            gathered_values = []
+            gathered_masks = []
+            max_union = 0
+            for batch_index in range(batch):
+                with torch.no_grad():
+                    flat = sel_ids[batch_index].reshape(-1).to(torch.int64)
+                    keep = flat >= 0
+                    union_ids = torch.unique(flat[keep])
+                k_sel, v_sel = sparse_gather_rows(
+                    (k[batch_index : batch_index + 1], v[batch_index : batch_index + 1]),
+                    union_ids,
+                    local_length,
+                    cp_group,
+                )
+                n_union = union_ids.numel()
+                if n_union == 0:
+                    query = q[batch_index : batch_index + 1]
+                    zero = query.sum() * 0 + k_sel.sum() * 0 + v_sel.sum() * 0
+                    k_sel = k_sel.index_select(1, head_map)
+                    v_sel = v_sel.index_select(1, head_map)
+                    k_sel = zero + torch.zeros(
+                        (1, k_sel.shape[1], 1, k_sel.shape[3]), dtype=k_sel.dtype, device=k_sel.device
+                    )
+                    v_sel = zero + torch.zeros(
+                        (1, v_sel.shape[1], 1, v_sel.shape[3]), dtype=v_sel.dtype, device=v_sel.device
+                    )
+                else:
+                    k_sel = k_sel.index_select(1, head_map)
+                    v_sel = v_sel.index_select(1, head_map)
+                with torch.no_grad():
+                    # Position of every selected token inside the gathered set.
+                    pos = torch.searchsorted(union_ids, flat.clamp(min=0)) if n_union else flat.new_zeros(flat.shape)
+                    row = torch.arange(flat.shape[0], device=flat.device) // sel_ids.shape[-1]
+                    rows = end - start
+                    chunk_mask = torch.zeros(rows, max(n_union, 1), dtype=torch.bool, device=q.device)
+                    if n_union:
+                        chunk_mask.view(-1).index_fill_(0, (row * n_union + pos)[keep], True)
+                    else:
+                        # Keep the empty sample numerically defined while its output stays zero.
+                        chunk_mask[:, 0] = True
+                gathered_keys.append(k_sel)
+                gathered_values.append(v_sel)
+                gathered_masks.append(chunk_mask)
+                max_union = max(max_union, k_sel.shape[2])
+
+            padded_keys = []
+            padded_values = []
+            padded_masks = []
+            for k_sel, v_sel, chunk_mask in zip(gathered_keys, gathered_values, gathered_masks):
+                padding = max_union - k_sel.shape[2]
+                if padding:
+                    k_sel = F.pad(k_sel, (0, 0, 0, padding))
+                    v_sel = F.pad(v_sel, (0, 0, 0, padding))
+                    chunk_mask = F.pad(chunk_mask, (0, padding))
+                padded_keys.append(k_sel)
+                padded_values.append(v_sel)
+                padded_masks.append(chunk_mask)
             return F.scaled_dot_product_attention(
                 q,
-                k_sel,
-                v_sel,
-                attn_mask=chunk_mask,
+                torch.cat(padded_keys, dim=0),
+                torch.cat(padded_values, dim=0),
+                attn_mask=torch.stack(padded_masks, dim=0).unsqueeze(1),
                 dropout_p=self.attention_dropout if self.training else 0.0,
                 is_causal=False,
                 scale=self.scaling,

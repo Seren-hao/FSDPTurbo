@@ -356,13 +356,8 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
         )
         self.gdn_implementation = str(getattr(config, "gdn_implementation", "eager")).lower().strip()
         self.skip_gdn_recompute = bool(getattr(config, "skip_gdn_recompute", False))
-        # The ascendc+triton combination is not supported here because this
-        # repository has no ascendc GDN operator, so fall back.
-        if self.gdn_implementation in ("ascendc", "ascendc_legacy") and self.causal_conv1d_implementation == "triton":
+        if self.gdn_implementation == "ascendc" and self.causal_conv1d_implementation == "triton":
             self.causal_conv1d_implementation = "triton_with_transpose"
-        # Unsupported ascendc variants degrade to eager (no ascendc gdn op here).
-        if self.gdn_implementation in ("ascendc", "ascendc_legacy"):
-            self.gdn_implementation = "eager"
         if self.causal_conv1d_implementation in ("ascendc",):
             self.causal_conv1d_implementation = "eager"
         if self.gdn_implementation == "eager" and self.skip_gdn_recompute:
@@ -391,8 +386,10 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
             return super().forward(hidden_states, cache_params=cache_params, attention_mask=attention_mask, **kwargs)
         from fsdp_turbo.ops.causal_conv1d import causal_conv1d as _ft_causal_conv1d
         from fsdp_turbo.ops.causal_conv1d import causal_conv1d_update as _ft_causal_conv1d_update
-        from fsdp_turbo.ops.gdn import chunk_gdn as _ft_chunk_gdr
-        from fsdp_turbo.ops.gdn import fused_recurrent_gdn as _ft_recurrent_gdr
+        from fsdp_turbo.ops.chunk_gated_delta_rule import chunk_gated_delta_rule as _ft_chunk_gdr
+        from fsdp_turbo.ops.fused_recurrent_gated_delta_rule import (
+            fused_recurrent_gated_delta_rule as _ft_recurrent_gdr,
+        )
 
         hidden_states = apply_mask_to_padding_states(hidden_states, attention_mask)
         batch_size, seq_len, _ = hidden_states.shape
