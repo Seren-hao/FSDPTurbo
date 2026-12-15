@@ -10,18 +10,9 @@ export HCCL_SOCKET_IFNAME=***
 export GLOO_SOCKET_IFNAME=***
 export TP_SOCKET_IFNAME=***
 export HCCL_CONNECT_TIMEOUT=1200
-
 export HCCL_NPU_SOCKET_PORT_RANGE="auto"
-export PYTHONPATH="$SCRIPT_DIR/../..${PYTHONPATH:+:$PYTHONPATH}"
 
 # --- Cluster Configuration ---
-# Master node IP, must be set manually and identical on every node.
-MASTER_ADDR=${MASTER_ADDR:-"*.*.*.*"}
-if [[ -z "$MASTER_ADDR" ]]; then
-    echo "[ERROR] MASTER_ADDR is not set. Example: MASTER_ADDR=10.0.0.1 NNODES=2 bash $0" >&2
-    exit 1
-fi
-
 MASTER_PORT=${MASTER_PORT:-29500}
 NPUS_PER_NODE=${NPUS_PER_NODE:-16}
 
@@ -33,10 +24,20 @@ if [[ -z "$NNODES" ]]; then
     exit 1
 fi
 
+# The first entry of HOSTS is always the master, identical on every node;
+# MASTER_ADDR is never passed in by hand.
+IFS=',' read -ra HOST_LIST <<< "$HOSTS"
+MASTER_ADDR="${HOST_LIST[0]}"
+if [[ -z "$MASTER_ADDR" ]]; then
+    echo "[ERROR] HOSTS must start with the master IP, e.g. HOSTS=10.0.0.1,10.0.0.2." >&2
+    exit 1
+fi
+
 # --- Training Arguments ---
 CONFIG_FILE=${CONFIG_FILE:-"config.yaml"}
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
+export PYTHONPATH="$SCRIPT_DIR/../..${PYTHONPATH:+:$PYTHONPATH}"
 
 get_local_ips() {
     local ips=""

@@ -111,6 +111,34 @@ IMPL_FOR_CAUSAL_CONV = (IMPL_EAGER, IMPL_TRITON)
 IMPL_FOR_DSA = (IMPL_DENSE, IMPL_SFA)
 IMPL_FOR_INDEXER = (IMPL_EAGER, IMPL_TRITON)
 
+# Ascend's masked_scatter counts elements in int32: past 2**31 the block
+# dimension wraps to zero, so chunk the sequence axis.
+MASKED_SCATTER_CHUNK_TOKENS = 1 << 16
+
+
+def masked_scatter_row_chunks(base: torch.Tensor, mask: torch.Tensor, source: torch.Tensor) -> torch.Tensor:
+    """Apply ``base.masked_scatter(mask, source)`` with the sequence axis chunked.
+
+    The chunk walk follows masked_scatter's fill order (batch-major, then
+    sequence), so mask positions map to source rows exactly as in one fused
+    launch. Below the int32 ceiling the plain op is used unchanged.
+    """
+    seq_len = base.shape[1]
+    if base.numel() < (1 << 31):
+        return base.masked_scatter(mask, source)
+    offset = 0
+    for batch_idx in range(base.shape[0]):
+        for start in range(0, seq_len, MASKED_SCATTER_CHUNK_TOKENS):
+            end = min(start + MASKED_SCATTER_CHUNK_TOKENS, seq_len)
+            chunk_mask = mask[batch_idx, start:end]
+            count = int(chunk_mask.sum())
+            if count == 0:
+                continue
+            chunk = base[batch_idx, start:end]
+            base[batch_idx, start:end] = chunk.masked_scatter(chunk_mask, source[offset : offset + count])
+            offset += count
+    return base
+
 
 class Glm5NextTextRMSNorm(nn.Module):
     def __init__(self, hidden_size, eps: float = 1e-6) -> None:
@@ -2476,19 +2504,22 @@ class Glm5NextModel(Glm5NextPreTrainedModel):
         if inputs_embeds is None:
             inputs_embeds = self.get_input_embeddings()(input_ids)
 
-        if pixel_values is not None:
+        # A batch without images still runs the vision tower above so the FSDP
+        # collectives stay in sync, but it produces no features to fuse. Scattering
+        # zero rows launches a MaskedScatter kernel with blockDim 0 on NPU.
+        if pixel_values is not None and pixel_values.numel() > 0:
             image_embeds = torch.cat(image_embeds, dim=0).to(inputs_embeds.device, inputs_embeds.dtype)
             image_mask, _ = self.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, image_features=image_embeds
             )
-            inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
+            inputs_embeds = masked_scatter_row_chunks(inputs_embeds, image_mask, image_embeds)
 
-        if pixel_values_videos is not None:
+        if pixel_values_videos is not None and pixel_values_videos.numel() > 0:
             video_embeds = torch.cat(video_embeds, dim=0).to(inputs_embeds.device, inputs_embeds.dtype)
             _, video_mask = self.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, video_features=video_embeds
             )
-            inputs_embeds = inputs_embeds.masked_scatter(video_mask, video_embeds)
+            inputs_embeds = masked_scatter_row_chunks(inputs_embeds, video_mask, video_embeds)
 
         # Under CP the vision tower ran on the full sequence; shard the fused tokens
         # before the LM, but materialise GLOBAL position ids first (the indexer needs them).
