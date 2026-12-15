@@ -52,7 +52,7 @@ echo 2 > /proc/sys/kernel/randomize_va_space
 
 1. 建议用户结合运行资源状况编写训练配置。若配置与资源状况不匹配，如数据集加载内存大小超出内存容量限制、`swap_activation` / `swap_optimizer`的Host内存预留（`mem_fraction_static`）超出主机可用内存、断点写入超出磁盘空间大小等情况，可能引发错误并导致进程意外退出。
 
-2. FSDPTurbo依赖PyTorch（>= 2.9.0）与torch_npu（>= 2.9.0，昇腾环境），可能因版本不匹配导致运行错误，具体版本要求见[安装指南](training/install_guide.md)。
+2. FSDPTurbo依赖PyTorch、TorchNPU等组件，请严格按照[FSDPTurbo软件安装](training/install_guide.md)选择配套版本，并关注各组件发布的安全公告。PyTorch/TorchNPU相关安全建议可参考[安全声明](https://gitcode.com/Ascend/pytorch/blob/master/SECURITYNOTE.md)。
 
 3. 本软件在断点回退路径中使用PyTorch的`torch.load`做状态加载；对于PyTorch版本 <= 2.5.1，`weights_only`机制存在反序列化漏洞CVE-2025-32434，请用户保障所加载文件的安全性，避免恶意文件加载使执行机/设备遭到攻击。
 

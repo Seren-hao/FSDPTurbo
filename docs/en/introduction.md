@@ -17,7 +17,7 @@ Responsibilities of each module:
 - **Distributed Parallelism (`Distributed`)**
     - **FSDP**: implemented based on the PyTorch FSDP2 API; supports mixed-precision training, forward/backward prefetch, selective module sharding, and provides a `custom` implementation path.
     - **EFSDP**: fully shards the expert parameters after EP sharding; configured via `apply_efsdp_modules`.
-    - **EP**: designed for MoE models; supports multiple dispatchers (`eager`, `fused`, `mc2`, `domino`) and custom EP forward.
+    - **EP**: designed for MoE models; supports multiple dispatchers (`all2all`, `allgather`, `chunkmoe`, `mc2`, `domino`; fused operators are controlled by `use_fused_ops`) and custom EP forward.
     - **TP**: supports column parallelism, row parallelism, and sequence parallelism, integrated with DTensor.
     - **CP**: Ulysses style; supports long-sequence training.
     - **parallel_state**: global parallelism state management that uniformly manages the multi-dimensional parallel device mesh (DeviceMesh).
@@ -25,7 +25,7 @@ Responsibilities of each module:
     - **Recompute**: gradient checkpointing that reduces activation memory usage.
     - **ChunkLoss**: chunk loss computation, suitable for large-vocabulary models.
     - **SwapActivation**: asynchronously offloads activations to CPU memory.
-    - **SwapOptimizer**: offloads optimizer states to CPU to reduce memory usage.
+    - **SwapOptimizer**: offloads optimizer states to CPU to reduce device memory usage.
 - **Quantization Acceleration (`Quant`)**
     - **Converter**: model conversion framework that makes it easy to deploy quantization in models.
     - **QuantWeight**: block-wise quantization with configurable block size for fine-grained control.
@@ -51,7 +51,7 @@ Responsibilities of each module:
     - **Sinkhorn**: HC-Split Sinkhorn algorithm for MoE routing normalization.
     - **MxGMM**: MXFP8 low-precision grouped matrix multiplication for the quantized MoE path.
 
-**Figure 1**  FSDPTurbo architecture<a id="architecture"></a>
+**Figure 1** FSDPTurbo architecture<a id="architecture"></a>
 
 <img src="figures/introduction/architecture_fsdpturbo_en.png" width="100%"/>
 
@@ -59,6 +59,6 @@ Responsibilities of each module:
 
 - **Multi-dimensional parallelism strategies**: supports free combination of FSDP/TP/EP/EFSDP/CP multi-dimensional parallelism (DP × FSDP × TP × EP × CP), selects modules based on wildcard patterns (such as `*.q_proj`, `model.layers.{*}`), and is decoupled from specific model structures.
 - **Native Transformers compatibility**: enables non-invasive replacement of model forward via the `module_patches` mechanism.
-- **Memory optimization**: provides activation recomputation (Recompute), chunk loss (ChunkLoss), activation swapping (SwapActivation), and optimizer state swapping (SwapOptimizer), supporting large-model training with low memory usage.
+- **Memory optimization**: provides activation recomputation (Recompute), chunk loss (ChunkLoss), activation swapping (SwapActivation), and optimizer state swapping (SwapOptimizer), supporting training of ultra-large-scale models with low device memory.
 - **Quantization training**: supports MXFP8 (E4M3/E5M2/HIF8) quantization formats and block-wise quantization (QuantWeight), and provides quantization-aware training (QAT), compatible with grouped GEMM on the expert parallelism path.
 - **Out-of-the-box examples**: provides training example scripts and configurations for mainstream models such as Qwen3.5/Qwen3-MoE/DeepSeek V4/Kimi K3, ready to use out of the box.

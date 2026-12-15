@@ -10,6 +10,7 @@ Configure the performance data profiling parameters in the `run.profile` section
 run:
   profile:
     enabled: true
+    ranks: [0]
     wait_steps: 0
     warmup_steps: 0
     active_steps: 10
@@ -26,15 +27,16 @@ run:
 | Parameter | Description |
 |---|---|
 | `enabled` | Profiling switch |
+| `ranks` | Collect only on the specified global ranks (such as `[0]`); unlisted ranks are skipped with zero overhead; when not configured (or set to `null`), all ranks are collected |
 | `wait_steps` / `warmup_steps` / `active_steps` / `repeat` | Profiler scheduling: number of wait/warmup/active steps and number of repeats |
 | `skip_first` | Number of initial steps to skip |
 | `output_dir` | Output directory for profiling data |
 | `record_shapes` | Whether to record operator input shapes |
-| `profile_memory` | Whether to record memory allocations |
+| `profile_memory` | Whether to record device memory allocations |
 | `with_stack` | Whether to record call stacks |
 
 ## Usage Recommendations
 
 - Complete the `warmup_steps` warmup before profiling, to avoid interference from the compilation/initialization phase.
-- Enable `profile_memory` when analyzing memory issues; enable `record_shapes` when analyzing operator time hotspots.
+- Enable `profile_memory` when analyzing device memory issues; enable `record_shapes` when analyzing operator time hotspots.
 - The profiling results can be viewed with `tensorboard --logdir ./profile` or Chrome tracing tools.

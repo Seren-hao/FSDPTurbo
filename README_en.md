@@ -65,15 +65,15 @@ FSDPTurbo/
 
 The FSDPTurbo documentation directory contains the following core content:
 
-- **Project Introduction**: [Introduction](docs/en/introduction.md) —— framework positioning, architecture, and features
-- **Environment Installation Guide**: [Software Installation](docs/en/training/install_guide.md) —— hardware compatibility, software version compatibility, and installation configuration
-- **Quick Start**: [Quick Start](docs/en/training/quick_start_fsdpturbo.md) —— an introductory guide from environment installation to launching training
-- **User Guide**: [Model Usage Guide](docs/en/training/user_guide.md) —— pretraining and fine-tuning training solutions
-- **Feature Description**: [Supported Features](docs/en/features/supported_features.md) —— all training features with documentation links
+- **Project Introduction**: [Introduction](docs/en/introduction.md) — framework positioning, architecture, and features
+- **Environment Installation Guide**: [Software Installation](docs/en/training/install_guide.md) — hardware compatibility, software version compatibility, and installation configuration
+- **Quick Start**: [Quick Start](docs/en/training/quick_start_fsdpturbo.md) — an introductory guide from environment installation to launching training
+- **User Guide**: [Model Usage Guide](docs/en/training/user_guide.md) — pretraining and fine-tuning training solutions
+- **Feature Description**: [Supported Features](docs/en/features/supported_features.md) — all training features with documentation links
 - **Performance Tuning**: [Performance Tuning](docs/en/training/tuning/performance_tuning.md)
 - **Development Guide**: [Feature Development Guide](docs/en/develop/feature_development.md), [Model Adaptation Guide](docs/en/develop/model_adaptation.md)
 - **Testing**: [Test Case Contribution Guide](tests/README.md)
-- **Docker Images**: [FSDPTurbo Runtime Docker Image Overview](ci/OVERVIEW.zh.md)
+- **Docker Images**: [FSDPTurbo Runtime Docker Image Overview](ci/OVERVIEW.md)
 
 # Release Notes
 
@@ -123,7 +123,10 @@ model = create_your_model()
 
 # Configure parallelism strategies and memory optimization
 config = FSDPTurboConfig(
-    fully_shard_parallel_size=8,
+    distributed=DistributedConfig(
+        fully_shard_parallel_size=8,
+        tensor_parallel_size=4,
+    ),
     fsdp_plan=FSDPPlanConfig(
         param_dtype=torch.bfloat16,
         reduce_dtype=torch.bfloat16,

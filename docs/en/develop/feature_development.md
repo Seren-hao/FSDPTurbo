@@ -25,7 +25,7 @@ When constructing `FSDPTurbo(config, model)`, transformations are applied to the
 | 1 | `init_parallel_state` | Initialize process groups and the device mesh |
 | 2 | Quantization conversion | Weight format conversion such as MXFP8/W8A16 |
 | 3 | Tensor parallelism (TP) | Column/row-parallel sharding of Linear |
-| 4 | Post-TP capture | Restore mesh and placements on quantized Linear after sharding |
+| 4 | TP post-processing | Restore mesh and placements on quantized Linear after sharding |
 | 5 | Context parallelism (CP) | Ulysses/KV-AllGather attention, packed-TND runtime and loss patch |
 | 6 | `module_patches` | User-configured function replacements |
 | 7 | Expert parallelism (EP/EFSDP) | MoE expert sharding and dispatcher |
@@ -79,12 +79,6 @@ Implement the `validate_xxx_config` validation method and register it for invoca
 ```python
 # fsdp_turbo/fsdp_turbo_config.py
 def validate_chunk_batch_config(self):
-    """Normalize and validate chunk-batch configuration.
-
-    The selected modules and at least one sliced input are required. Without
-    ``apply_modules`` no module would be patched; without arg/kwarg selectors
-    the wrapper cannot infer batch size or know which tensors must be sliced.
-    """
     if not self.memory.chunk_batch:
         return
     self.memory.chunk_batch_plan = (
@@ -111,6 +105,7 @@ def validate_chunk_batch_config(self):
         raise ValueError(
             "chunk_batch_plan must specify chunk_arg_indexes or chunk_kwarg_names when chunk_batch is enabled."
         )
+
 
 # Register it in __post_init__
 def __post_init__(self):
@@ -201,7 +196,7 @@ When a feature needs to replace Hugging Face/PyTorch functions (such as attentio
 ```yaml
 module_patches:
   - target: transformers.models.qwen3.modeling_qwen3.Qwen3Model.forward
-    replacement: fsdp_turbo.models.qwen.qwen3_5.qwen3_5_model_forward
+    replacement: fsdp_turbo.models.qwen.qwen3_5_moe.qwen3_5.qwen3_5_model_forward
 ```
 
 The following notes apply:
@@ -213,7 +208,7 @@ The following notes apply:
 
 ## Multi-Backend Operator Development
 
-Features that involve device-related operators (such as MoE grouped matmul) use the operator registry to support multiple backends. A new operator always lives in its own `fsdp_turbo/ops/<op>/` directory: the interface file provides the semantic entry and dispatch, backend files provide the implementations, and callers use only the semantic entry. For the full directory, naming, registration, and dispatch conventions, see `fsdp_turbo/ops/` and `fsdp_turbo/ops/registry.py`.
+Features that involve device-related operators (such as MoE grouped matmul) use the operator registry to support multiple backends. A new operator always lives in its own `fsdp_turbo/ops/<op>/` directory: the interface file provides the semantic entry and dispatch, backend files provide the implementations, and callers use only the semantic entry. For the full conventions on directories, naming, and registration, see [Multi-Operator Backend](../features/op_backends.md).
 
 ```python
 # fsdp_turbo/ops/my_op/my_op_eager.py
@@ -244,7 +239,7 @@ The following notes apply:
 
 - One operator per directory: the directory name matches the interface file name and the public interface name; a directory exports exactly one operator interface and registers exactly one operator name.
 - Every operator must provide an `eager` portable fallback and at least one accelerated backend; the registry selects the backend by the `ascendc → tilelang → tilekernels → triton → eager` priority, and the top-level `ops.<op>` config can pin one.
-- Accelerated backends may depend on `torch_npu` or the AscendC runtime (`import torch_npu` is allowed inside an NPU backend file); import them in the interface file inside `try/except ImportError`. Never let `import fsdp_turbo.ops` fail where `torch_npu` is unavailable — the `eager` fallback must always remain importable.
+- Accelerated backends may depend on `torch_npu` or the Ascend C runtime (`import torch_npu` is allowed inside an NPU backend file); import them in the interface file inside `try/except ImportError`. Never let `import fsdp_turbo.ops` fail where `torch_npu` is unavailable — the `eager` fallback must always remain importable.
 - Callers use only the semantic entry and never scatter `dispatch_op` in business code; custom autograd operators subclass `torch.autograd.Function` inside the implementation backend and bind forward/backward in the operator directory.
 - The legacy device-dimension scheme (`fsdp_turbo/ops/{cpu,npu,cuda}/`) is frozen: only deletion is allowed, with no new or modified code; once an operator's new interface lands, delete its legacy implementation in the same change.
 

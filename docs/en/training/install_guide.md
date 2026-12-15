@@ -1,4 +1,4 @@
-# Software Installation
+# Installing FSDPTurbo
 
 This document describes how to quickly install FSDPTurbo (a distributed training acceleration library) based on the PyTorch framework.
 
@@ -26,7 +26,7 @@ This document describes how to quickly install FSDPTurbo (a distributed training
 
 ## Before You Start
 
-Download and install the corresponding software versions by following the "[Matching Notes for Related Product Versions](../release_notes_fsdpturbo.md#related-product-version-compatibility-description)" section of the *Release Notes*.
+Download and install the corresponding software versions by following the "[Related Product Version Compatibility Description](../release_notes_fsdpturbo.md#related-product-version-compatibility-description)" section of the *Release Notes*.
 
 Click [Firmware and Drivers](https://www.hiascend.com/hardware/firmware-drivers) and follow the instructions to install the firmware and drivers.
 
@@ -36,7 +36,7 @@ Click [Firmware and Drivers](https://www.hiascend.com/hardware/firmware-drivers)
 >
 > For more security-related content, see the "File Permission Control" notes for each component in the [Security Statement](../SECURITYNOTE.md).
 
-## Installing FSDPTurbo
+## FSDPTurbo Installation
 
 ### Method 1: Image Installation
 
@@ -44,27 +44,28 @@ Click [Firmware and Drivers](https://www.hiascend.com/hardware/firmware-drivers)
 >
 > - Before using an image, confirm the machine model and system architecture, and select the corresponding image tag.
 > - The latest image has CANN 9.2.0, PyTorch 2.10.0, TorchNPU 26.2.0, Triton-Ascend 3.6.0, FSDPTurbo 26.2.0, and related source dependencies preinstalled.
+> - New images will be released for the 26.3.0 branch. To build a custom image, see [Image Overview](../../../docker/OVERVIEW.md).
 > - If the current environment is incompatible with the provided image, choose [Method 2: Source Installation](#method-2-source-installation).
-> - To build a custom image, see the [Dockerfile](../../../docker/Dockerfile) and [Docker image build instructions](../../../docker/OVERVIEW.md).
+> - To build a custom image, see the [Dockerfile](../../../docker/Dockerfile) and [Docker Image Build Instructions](../../../docker/OVERVIEW.md).
 
 1. Obtain the image.
 
-   The latest images correspond to the [FSDPTurbo 26.2.0 branch](https://gitcode.com/Ascend/FSDPTurbo/tree/26.2.0), Click [Obtain the image](https://www.hiascend.com/en-sg/developer/ascendhub/detail/e2284cdcb23647538a9ec51b8c9988c7) as needed.
+   The latest images all correspond to the [FSDPTurbo 26.2.0 branch](https://gitcode.com/Ascend/FSDPTurbo/tree/26.2.0). Click [Obtain the image](https://www.hiascend.com/developer/ascendhub/detail/e2284cdcb23647538a9ec51b8c9988c7) as needed.
 
-      <!-- npu="950" id1 -->
-   - <term>Ascend 950PR&950DT products</term>: `v26.2.0-cann9.2.0-torch_npu2.10.0.post7-950-ubuntu22.04-py3.12`
+   <!-- npu="950" id1 -->
+   - <term>Ascend 950PR&950DT products</term>: v26.2.0-cann9.2.0-torch_npu2.10.0.post7-950-ubuntu22.04-py3.12
 
-   - <term>Ascend 950PR&950DT products</term>: `v26.2.0-cann9.2.0-torch_npu2.10.0.post7-950-openeuler24.03-py3.12`
+   - <term>Ascend 950PR&950DT products</term>: v26.2.0-cann9.2.0-torch_npu2.10.0.post7-950-openeuler24.03-py3.12
    <!-- end id1 -->
    <!-- npu="A3" id2 -->
-   - <term>Atlas A3 training products</term>: `v26.2.0-cann9.2.0-torch_npu2.10.0.post7-a3-ubuntu22.04-py3.12`
+   - <term>Atlas A3 training products</term>: v26.2.0-cann9.2.0-torch_npu2.10.0.post7-a3-ubuntu22.04-py3.12
 
-   - <term>Atlas A3 training products</term>: `v26.2.0-cann9.2.0-torch_npu2.10.0.post7-a3-openeuler24.03-py3.12`
+   - <term>Atlas A3 training products</term>: v26.2.0-cann9.2.0-torch_npu2.10.0.post7-a3-openeuler24.03-py3.12
    <!-- end id2 -->
    <!-- npu="910b" id3 -->
-   - <term>Atlas A2 training products</term>: `v26.2.0-cann9.2.0-torch_npu2.10.0.post7-910b-ubuntu22.04-py3.12`
+   - <term>Atlas A2 training products</term>: v26.2.0-cann9.2.0-torch_npu2.10.0.post7-910b-ubuntu22.04-py3.12
 
-   - <term>Atlas A2 training products</term>: `v26.2.0-cann9.2.0-torch_npu2.10.0.post7-910b-openeuler24.03-py3.12`
+   - <term>Atlas A2 training products</term>: v26.2.0-cann9.2.0-torch_npu2.10.0.post7-910b-openeuler24.03-py3.12
    <!-- end id3 -->
 
    Select the corresponding image tag based on the machine model, and replace the placeholders in the following command with the officially released image repository address and tag:
@@ -186,14 +187,28 @@ Follow the steps below to obtain the source code and install the related depende
    To install the matching version of Triton-Ascend, see the [Triton-Ascend Installation Guide](https://triton-ascend.readthedocs.io/zh-cn/latest/installation_guide.html#id1) for the installation commands of the matching version. An example installation command is as follows:
 
    ```shell
-   pip install triton-ascend==3.2.2 --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
+   pip install triton-ascend==3.6.0 --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
    ```
 
    > [!NOTE]
    >
    > For Triton-Ascend 3.2.0 and earlier versions, Triton-Ascend and Triton cannot coexist. You must uninstall the community Triton first, and then install Triton-Ascend.
 
-5. Install FSDPTurbo.
+5. Install torchao-ascend.
+
+   To use quantization training (MXFP8/W8A16/W4A16/W4A8), install torchao and the torchao-ascend nightly package:
+
+   ```shell
+   pip3 install torchao==0.18.0
+   pip3 install --no-deps https://ascend.devcloud.huaweicloud.com/pypi/nightly/torchao-ascend/torchao_ascend-0.18.0.dev20261129160855-py3-none-any.whl
+   ```
+
+   > [!NOTE]
+   >
+   > - The latest nightly package version can be queried in the [nightly index](https://ascend.devcloud.huaweicloud.com/pypi/nightly/torchao-ascend/). After replacement, you need to verify the compatibility yourself.
+   > - The nightly package metadata declares `torch>=2.11.0`, but the PyTorch/TorchNPU interfaces it actually depends on are all provided in PyTorch 2.10. Therefore, use `--no-deps` for installation to keep the installed PyTorch version unchanged.
+
+6. Install FSDPTurbo.
 
    ```shell
    git clone https://gitcode.com/Ascend/FSDPTurbo.git
@@ -201,22 +216,24 @@ Follow the steps below to obtain the source code and install the related depende
    pip3 install -e .
    ```
 
-   Basic dependencies (torch, torchvision, transformers, datasets, triton, and so on) are installed automatically with the above command. To use the following extended capabilities, install the corresponding optional dependencies:
+   Basic dependencies (torch, torchvision, transformers, datasets, Triton, and so on) are installed automatically with the above command. To use the following extended capabilities, install the corresponding optional dependencies:
 
    ```shell
-   # Install linear-attention-related dependencies such as fla-core and flash-linear-attention (required when training models with linear attention architectures, such as Kimi K3)
+   # Install the fixed-version dependencies required by linear attention models such as Qwen3.8
+   pip3 install fla-core==0.5.2 flash-linear-attention==0.5.2
+   # Install other NPU optional dependencies
    pip3 install -e ".[npu]"
    ```
 
    > [!NOTE]
    >
-   > - The `[npu]` optional dependency includes torch_npu. If you installed the matching version of TorchNPU in step 3, pip will skip the already-satisfied dependencies and will not reinstall them or change their versions.
+   > - The `[npu]` optional dependency includes TorchNPU and torchao-ascend. If you have installed the matching TorchNPU version in step 3 and the torchao-ascend nightly package in step 5, pip will skip the already-satisfied dependencies and will not reinstall them or change their versions.
    > - torchvision is a basic dependency installed automatically and is needed only for multimodal (image-text) training: it is not used for pure-text training. If it is not needed after installation, you can remove it with `pip uninstall torchvision`.
    > - If PyTorch is already installed in the environment, choose a torchvision version that matches that PyTorch (for example, `torch==2.10.0` corresponds to `torchvision==0.25.0`); otherwise, pip may change the installed PyTorch version during dependency resolution.
 
 ## Building a Docker Image Locally
 
-The build files in the [Docker Image Overview](../../../docker/OVERVIEW.md) also install FSDPTurbo from source inside a container. This workflow defaults to the pinned `v26.2.0` commit and its matching software stack, and includes the source and examples. Model weights and datasets are provided through host mounts. See the overview for build parameters and runtime commands; the candidate build matrix does not announce publicly available images.
+You can also use the build files provided by the [Docker Image Overview](../../../docker/OVERVIEW.md) to complete the source installation inside a container. This entry point builds the pinned `v26.2.0` commit and its matching software stack by default, including the source code and examples; model weights and datasets are provided through host mounts. For build parameters and runtime commands, see the document above. The candidate build matrix does not mean that the corresponding public image has been released.
 
 ## Verifying the Installation
 
@@ -229,9 +246,9 @@ python -c "import fsdp_turbo; print(fsdp_turbo.__file__)"
 You can further confirm the status of the NPU and TorchNPU:
 
 ```bash
-# Check whether the NPU is working properly
+# Verify that the NPU is working properly
 npu-smi info
-# Check whether torch_npu is available; True means it is working properly
+# Verify that torch_npu is available; True means it is working properly
 python -c "import torch; import torch_npu; print(torch.npu.is_available())"
 ```
 

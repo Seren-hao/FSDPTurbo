@@ -38,6 +38,7 @@ docs/en/
 │   ├── chunk_loss.md         # Chunk loss computation
 │   ├── swap_activation.md    # Activation swapping
 │   ├── swap_optimizer.md     # Optimizer state swapping
+│   ├── memfabric_remote_pool.md # Remote memory pool offloading
 │   ├── checkpoint_resume.md  # Checkpoint-based resumable training
 │   └── environment_variable.md # Environment variable descriptions
 ├── models/                   # Supported model lists
@@ -86,9 +87,9 @@ Quick jump: [Getting Started](#getting-started) | [Training Solutions](#training
 | Parallelism strategies | [Tensor Parallelism](./features/tensor_parallel.md) | Intra-layer tensor parallelism |
 | Parallelism strategies | [Expert Parallelism](./features/expert_parallel.md) | MoE expert parallelism |
 | Parallelism strategies | [Context Parallelism](./features/context_parallel.md) | Context parallelism for long sequences |
-| Memory and computation optimization | [Activation Recomputation](./features/recompute.md) | Discard and recompute activations to save memory |
+| Memory and computation optimization | [Activation Recomputation](./features/recompute.md) | Discard and recompute activations to save device memory |
 | Memory and computation optimization | [Batch Chunking](./features/chunk_batch.md) | Further chunking of micro-batches |
-| Memory and computation optimization | [Chunk Loss Computation](./features/chunk_loss.md) | Chunk loss computation to reduce peak memory usage |
+| Memory and computation optimization | [Chunk Loss Computation](./features/chunk_loss.md) | Chunk loss computation to reduce peak device memory usage |
 | Memory and computation optimization | [Activation Swapping](./features/swap_activation.md) | Swapping activations with NPU memory |
 | Memory and computation optimization | [Optimizer State Swapping](./features/swap_optimizer.md) | Swapping optimizer states with host memory |
 | Others | [Quantization Training](./features/quantization.md) | Quantization training feature |
@@ -107,7 +108,7 @@ Quick jump: [Getting Started](#getting-started) | [Training Solutions](#training
 | Content | Description |
 | --- | --- |
 | [Performance Data Profiling](./tools/profiling.md) | Collecting profiling data based on Ascend chips |
-| [Model Performance Tuning](./training/tuning/performance_tuning.md) | Performance and memory tuning guide |
+| [Model Performance Tuning](./training/tuning/performance_tuning.md) | Performance and device memory tuning guide |
 
 ### Others
 

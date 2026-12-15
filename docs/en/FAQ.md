@@ -88,7 +88,7 @@ Common causes and solutions:
 
 - **Expert module structure requirement**: EP requires the experts module to hold 3D tensor parameters (`gate_up_proj`/`down_proj`, shape `[num_experts, out_dim, in_dim]`); independent expert submodules in ModuleList form must first be converted to a 3D tensor aggregation structure.
 - **Divisibility constraint**: `expert_parallel_size` must divide the total number of experts per layer.
-- **Dispatcher selection**: prefer `fused` / `mc2`; implement a custom EP forward when the expert computation semantics are non-standard.
+- **Dispatcher selection**: you can use `all2all` (with `use_fused_ops: true`) or `mc2`; implement a custom EP forward when the expert computation semantics are non-standard.
 
 See [Expert Parallelism](./features/expert_parallel.md) for details.
 

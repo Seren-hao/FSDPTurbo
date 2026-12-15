@@ -23,7 +23,7 @@ checkpoint:
 | `output_dir` | Weight saving directory |
 | `save_steps` | Saving interval (steps) |
 | `strict` | Whether to strictly match parameter names when loading weights |
-| `save_optim`/`load_optim` | Whether to save/load the optimizer states |
+| `save_optim` / `load_optim` | Whether to save/load the optimizer states |
 | `resume_from_checkpoint` | Path for resumable training; set it to the corresponding checkpoint directory under `output_dir` to resume training |
 
 ## Save Format
@@ -36,6 +36,11 @@ The saved state includes:
 - Optimizer states (sharded, controlled by `save_optim`)
 - Learning rate scheduler state
 - Training step count (step/epoch)
+- EP shards of the Host Engram tables (not skipped together with the optimizer states; see below)
+
+## Saving Host Engram Tables
+
+Host Engram tables are owned by the optimizer, and their weight keys carry EP shard suffixes (such as `layer_0.ep_shard_00000_of_00008`), so they cannot go through the generic weight conversion. Therefore, after the optimizer states are disabled, the model and the Engram tables are still written and restored by the pure-weight hooks `dcp_model_state_dict`/`load_dcp_model_state_dict` provided by the optimizer, which handle `engram_tables` and `engram_metadata`: `save_optim: false` only skips saving the optimizer states, and `load_optim: false` only skips restoring the optimizer states; in this case the Engram Adam momentum is treated as a cold start.
 
 ## Resumable Training Flow
 

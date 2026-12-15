@@ -84,7 +84,7 @@ Parameters such as the model weight path, dataset path, parallelism scale, and o
 
 - A larger optimizer learning rate (for example, `3.0e-4`)
 - Data uses the plain text format (`text_column`)
-- Enable activation recomputation to reduce memory usage
+- Enable activation recomputation to reduce device memory usage
 
 ```yaml
 model:
@@ -107,7 +107,7 @@ run:
   gradient_accumulation_steps: 1
   logging_steps: 1
   num_train_epochs: 1
-  
+
 data:
   dataset_path: "./dataset/train.json"
   text_column: "text"
@@ -161,7 +161,7 @@ Step 2 | Loss: 1.232217 | Grad Norm: 4.3460 | Step Time: 2.8761s | Memory: 28.30
 Step 3 | Loss: 1.134654 | Grad Norm: 1.5500 | Step Time: 2.7934s | Memory: 28.2988 GB | Peak Memory: 46.8732 GB
 ```
 
-Once the terminal continuously outputs information such as the step number, loss value, gradient norm, per-step time, and memory usage, the training task is running normally.
+Once the terminal continuously outputs information such as the step number, loss value, gradient norm, per-step time, and device memory usage, the training task is running normally.
 
 > [!NOTE]
 >

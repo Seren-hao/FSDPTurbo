@@ -2,6 +2,11 @@
 
 This document describes how to integrate a new Hugging Face Transformers model into FSDPTurbo for distributed training. Refer to the existing examples under `examples/` (e.g. `qwen3_5`).
 
+Built-in models are registered via `fsdp_turbo.models.utils.register_model(...)` and imported by `models/__init__.py`.
+When `fsdp_turbo.models.utils.get_model_by_name` is imported, Python first initializes `fsdp_turbo.models`,
+completes built-in model registration, so the model classes can be queried directly
+without the user importing the model implementation first. For the specific names and import dependencies, see [Automatic Registration of Built-in Models](../features/model_registration.md).
+
 ## Adaptation Workflow Overview
 
 1. Prepare the example directory: `config.yaml` + `train.py` + `run.sh`
@@ -47,6 +52,9 @@ if __name__ == "__main__":
 ```
 
 ## Configuring Parallelism Plans
+
+Model-specific configuration can be written directly in the `model` section; at load time, keys not declared in `ModelConfig` are automatically
+mounted as instance attributes and parsed/validated by the model adaptation code.
 
 ### Determining Module Names
 
@@ -103,8 +111,14 @@ distributed:
 >```yaml
 >module_patches:
 >  - target: transformers.models.xxx.modeling_xxx.XxxModel.forward
->    replacement: fsdp_turbo.models.qwen.qwen3_5.qwen3_5_model_forward
+>   replacement: fsdp_turbo.models.qwen.qwen3_5_moe.qwen3_5.qwen3_5_model_forward
 >```
+
+If the model's CP forward is already built into the modeling class, no replacement is needed:
+
+- Ulysses: explicitly declare `ulysses_function_patches: []` in `cp_plan` (e.g. GLM-5.3-Flash); if the key is omitted entirely and `ulysses_parallel_size > 1`, validation raises an error.
+- KCP: set `kcp_parallel_size > 1` and keep `kcp_function_patches: []` (e.g. GLM-5.3-Flash: MLA/DSA layers use KV-AllGather + matrix absorption, while KDA layers use KCP state parallelism); if the key is omitted entirely and `kcp_parallel_size > 1`, validation raises an error.
+- Native KV-AllGather: set `distributed.kv_allgather_parallel_size > 1` and declare `kv_allgather_native: true` in `cp_plan` (e.g. GLM-5.2); the model completes KV gather inside attention, can be combined with `ulysses_parallel_size > 1`, and requires no `kv_allgather_function_patches`.
 
 ### Expert Parallelism (MoE Models, Optional)
 
@@ -116,7 +130,7 @@ distributed:
   ep_plan:
     apply_modules:
       - model.layers.{*}.mlp.experts
-    dispatcher: "fused"        # eager / fused / mc2 / domino
+    dispatcher: "all2all"      # all2all / allgather / chunkmoe / mc2 / domino
     apply_efsdp_modules:
       - model.layers.{*}.mlp.experts
 ```
@@ -145,7 +159,29 @@ torchrun \
     --config config.yaml
 ```
 
+## Integrating Non-Transformers Models
+
+Diffusion Transformers (DiT) such as FLUX.3 Image Klein are not Hugging Face Transformers models; they cannot be queried via `get_model_by_name` or loaded with `AutoModel`. When integrating them, separate the structural code from the training-framework-side adaptation:
+
+- Place the structural code under the two-level directory `fsdp_turbo/models/<model series>/<model structure>/`; it provides only the network structure, training objective, and scheduler, keeps leaf modules, and does not load weights;
+- The training framework side registers the model name, reads the diffusers-format `config.json`, and loads the weights. `fsdp_training/models/flux3_image_klein` in FSDPTraining inherits this repository's `Flux3ForTraining` via `@model_register.register("flux3_image_klein")`, and weights are streamed from safetensors shards by the framework's HF loader;
+- Training objective switches (`num_sigma_steps`, `enable_bsmntw_weight`, `enable_deterministic_timestep`, `enable_loss_replay_debug`) are passed in through constructor arguments from the user's model configuration, not environment variables.
+
+For a complete example, see `examples/flux3_image_klein` in the FSDPTraining repository; for the model list, see [Supported Models](../models/supported_models.md).
+
 ## Verification Recommendations
 
 - First trim the number of layers with `--num-hidden-layers` (if supported by the model) and verify that forward and backward pass through on a small-scale parallelism configuration.
 - Compare the loss curves of single-card/single-node and multi-node configurations to confirm that parallelism introduces no precision anomalies.
+
+## In-Repository Model Registration
+
+When you need to override a native Transformers implementation, place the model code under `fsdp_turbo/models/<model series>/<model structure>/` and export a registration function in the package's `__init__.py`. For example:
+
+```python
+from fsdp_turbo.models.minimax.minimax_m3_1_flash import register_minimax_m3_1_flash
+
+register_minimax_m3_1_flash()
+```
+
+The training framework keeps only a thin wrapper and training orchestration; it should not duplicate the full modeling implementation.

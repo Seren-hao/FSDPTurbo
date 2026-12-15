@@ -108,7 +108,7 @@ cd ..
 > [!NOTE]
 >
 > - 本地文件支持`.json`、`.jsonl`、`.csv`、`.parquet`、`.txt`等格式，由HuggingFace `datasets`自动识别。HuggingFace Hub上的数据集（`.parquet`等格式）由HuggingFace `datasets`自动识别加载。
-> - 如需进行多模态数据集的下载、格式转换与校验，请参考[geo3k数据集微调实战](./geo3k_finetune_guide.md)。
+> - 如需进行多模态数据集的下载、格式转换与校验，请参考[geo3k数据集微调应用](./geo3k_finetune_guide.md)。
 
 ## 启动预训练
 
@@ -314,5 +314,5 @@ bash run.sh
 
 - 查看更多支持模型：[模型支持列表](../models/supported_models.md)
 - 接入自定义模型：[模型适配指南](../develop/model_adaptation.md)
-- 多模态数据处理与微调：[geo3k数据集微调实战](./geo3k_finetune_guide.md)
+- 多模态数据处理与微调：[geo3k数据集微调应用](./geo3k_finetune_guide.md)
 - 训练性能分析：[性能数据采集](../tools/profiling.md)

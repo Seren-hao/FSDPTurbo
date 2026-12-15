@@ -1,6 +1,6 @@
 # Expert Parallelism
 
-FSDPTurbo provides expert parallelism (EP) for MoE (Mixture of Experts) models, sharding the experts across multiple devices along the expert dimension. Tokens are dispatched through All-to-All communication to the devices holding the corresponding experts for computation.
+FSDPTurbo provides expert parallelism (EP) for MoE (Mixture-of-Experts) models, sharding the experts across multiple devices along the expert dimension, and dispatching tokens via All-to-All communication to the devices holding the corresponding experts for computation.
 
 ## Configuration
 
@@ -13,7 +13,7 @@ distributed:
   ep_plan:
     apply_modules:
       - model.language_model.layers.{*}.mlp.experts
-    dispatcher: "fused"
+    dispatcher: "all2all"
     apply_efsdp_modules:
       - model.language_model.layers.{*}.mlp.experts
 ```
@@ -26,26 +26,34 @@ distributed:
 | `expert_fully_shard_parallel_size` | Expert FSDP2 (EFSDP) parallel degree; further fully shards the expert parameters |
 | `ep_plan.apply_modules` | List of modules to which EP is applied, supporting the `model.language_model.layers.{*}.mlp.experts` wildcard |
 | `ep_plan.dispatcher` | Dispatcher for expert computation; see the table below |
-| `ep_plan.fixed_router` | Whether to use a fixed router |
-| `ep_plan.apply_efsdp_modules` | List of modules to which EFSDP is applied |
+| `ep_plan.fixed_router` | Whether to use a fixed router; a bool, default `false`, effective only when `expert_parallel_size > 1` |
+| `ep_plan.apply_efsdp_modules` | List of modules to which EFSDP is applied; requires `expert_parallel_size > 1`; when not set explicitly, defaults to the entries ending in `.experts` in `apply_modules` |
 | `ep_plan.gradient_divide_factor` | Gradient divide factor for the experts (must be specified manually under special parallelism combinations) |
 | `ep_plan.moonep_config` | Communication, memory, and static-shape tuning for `dispatcher: moonep` (`MoonEPConfig`); see [MoonEP dispatcher](#moonep-dispatcher) |
+| `ep_plan.use_fused_ops` | Enable Ascend fused operators: GEMM, Permute, Unpermute, SwiGLU |
+| `ep_plan.use_swiglu` | Whether the activation function uses SwiGLU |
+| `ep_plan.moe_chunk_size` | When chunkmoe is enabled, the size that tokens are chunked into; mutually exclusive with moe_num_chunks |
+| `ep_plan.moe_num_chunks` | When chunkmoe is enabled, the number of chunks that tokens are split into; mutually exclusive with moe_chunk_size |
+| `ep_plan.chunk_moe_recompute` | When chunkmoe is enabled, whether to recompute the experts part |
+| `ep_plan.enable_ep_balance` | Whether to enable EP load balancing; currently only applies to the all2all and allgather dispatchers |
+| `ep_plan.max_dup_experts_num` | When EP load balancing is enabled, the number of redundant experts on each ep rank |
 
 ## Dispatcher Types
 
 | dispatcher | Description |
 |---|---|
-| `eager` | Per-expert dispatch; has the best generality |
-| `fused` | Grouped GEMM (grouped_matmul); computes in batches after tokens are aggregated, with better performance |
+| `all2all` | Per-expert dispatch; has the best generality |
 | `mc2` | Communication-computation fusion implementation accelerated by Ascend MC2 |
 | `domino` | Domino dispatch implementation |
+| `allgather` | allgather dispatch implementation |
+| `chunkmoe` | chunkmoe dispatch implementation |
 | `custom_ep_forward_eager` | Custom EP forward (eager semantics); the model must implement the `ep_forward_eager` interface |
 | `custom_ep_forward_fused` | Custom EP forward (fused semantics); the model must implement the `ep_forward_fused` interface |
 | `moonep` | Symmetric-memory EP backend (BF16); requires `expert_parallel_size > 1` and `expert_fully_shard_parallel_size: 1`; see [MoonEP dispatcher](#moonep-dispatcher) |
 
 ## Custom EP Forward
 
-When a model's expert computation semantics are non-standard, a custom dispatcher can be used, implemented on the experts module:
+When a model's expert computation semantics are non-standard, a custom dispatcher can be used and implemented on the experts module:
 
 ```python
 def ep_forward_eager(self, hidden_states, top_k_index, top_k_weights, *, ep_group, fixed_router):
@@ -55,7 +63,13 @@ def ep_forward_fused(self, hidden_states, top_k_index, top_k_weights, *, ep_grou
     ...
 ```
 
-MoE models with the standard GLU/SwiGLU structure should prefer the built-in `eager`/`fused`/`mc2`/`domino` dispatchers.
+MoE models with the standard GLU/SwiGLU structure use the built-in `all2all` / `allgather` / `chunkmoe` / `mc2` / `domino` dispatchers.
+The communication dispatch mode and the fused-operator switch are configured separately: `dispatcher` defaults to `all2all`, and `use_fused_ops` defaults to `true`.
+The legacy `dispatcher: eager` corresponds to `dispatcher: all2all` plus `use_fused_ops: false`;
+the legacy `dispatcher: fused` corresponds to `dispatcher: all2all` plus `use_fused_ops: true`.
+Legacy names or other unsupported values raise `ValueError` when `FSDPTurboConfig` is initialized,
+and when the EP forward factory is called directly, unsupported names also raise `RuntimeError` immediately.
+`custom_<method>` and callable dispatchers keep their existing calling conventions.
 
 ## MoonEP dispatcher
 
@@ -88,7 +102,7 @@ MoE models with the standard GLU/SwiGLU structure should prefer the built-in `ea
 | `vmm_probe_enabled` | `false` | On an Ascend VMM allocation failure, sweep sizes in-process to separate a per-mapping cap from a per-process cap |
 | `npu_async_comm` | `false` | Read only on Ascend. When true, the backend reports asynchronous communication and `async_finish` runs on a side stream. Not yet validated on hardware: a desynchronised barrier hangs; set it back to false if a step stops |
 
-Kimi routing diagnostics live on `ep_plan.router_debug` for every EP dispatcher. Leaving the block unset keeps the real router:
+Kimi routing diagnostics live on `ep_plan.router_debug` for every EP dispatcher. Leaving the block unset keeps it disabled:
 
 | Field | Default | Description |
 |---|---|---|
@@ -114,3 +128,40 @@ The EP path of FSDPTurbo requires the experts module to hold **3D tensor paramet
 - **Parallelism combination constraint**: `expert_parallel_size` must evenly divide the total number of experts per layer, and `expert_parallel_size × expert_fully_shard_parallel_size ≤ total number of devices`.
 - **Expert load balancing**: during training, the routing distribution (the frequency with which experts are selected by top-k) can be observed. If severe imbalance occurs, consider adjusting the model-side routing temperature, or use `fixed_router` (a debugging measure: replaces the actual router with a fixed uniform router to avoid the performance and precision issues caused by imbalanced load; it only takes effect when `expert_parallel_size > 1`).
 - **EFSDP**: when the expert parameter count is large, enable `apply_efsdp_modules` to further fully shard the expert parameters with FSDP2, reducing the per-card memory usage.
+- **a2a sync-point caching**: the `all2all` and `mc2` dispatchers cache the a2a split sizes in the forward pass. The replay path of activation recomputation reuses the cache directly (skipping the counting, EP all-gather, and D2H synchronize); the backward weight-gradient GMM of `mc2` reuses the per-expert token counts on the device side as the `group_list` (avoiding the host sum and pageable H2D synchronize). Controlled by `distributed.ep_plan.reuse_dispatch_splits` (disabled by default); see [activation recomputation](recompute.md). When `ep_balance` is enabled, the preprocess of the `all2all` path goes through the load-balancing interface and bypasses this cache.
+
+## Load Balancing Interface
+
+The initialization, routing permutation, redundant-expert weight communication, and gradient accumulation of load balancing are all located in
+`fsdp_turbo/distributed/expert_parallel/ep_balance/`. The configuration is unchanged, and
+`enable_ep_balance` currently supports `all2all` and `allgather`.
+
+- `initialize_ep_balance(module, ep_group, max_dup_experts_num)`: initializes the balance strategy of a module, preserving any existing strategy.
+- `strategy.prepare_all2all(top_k_index)`: returns the permuted routing, permute metadata, and communication splits.
+- `strategy.prepare_allgather(top_k_index)`: returns the gathered routing, the number of local experts (including duplicate slots), and the per-expert token counts.
+- `EPBalanceWeights(strategy, gate_up_weights)`: saves the duplicate-weight buffer for this forward pass and starts the gate/up weight communication.
+  When `strategy=None`, it returns the original weights directly without communication.
+
+Dispatchers only need to receive the variables returned by the interface and never access the planner, executor, or register hooks directly:
+
+```python
+balance = EPBalanceWeights(ep_balance_strategy, gate_up_weights)
+# Existing token dispatch / permute
+# Wait for the gate/up weights while starting the down weight communication
+gate_up_weights = balance.prepare_gate_up(gate_up_weights, down_weights)
+# Existing first GEMM and activation
+down_weights = balance.prepare_down(down_weights)
+# Existing second GEMM
+```
+
+The placement of the weight-preparation calls determines how communication overlaps with computation; they should not be merged into a single synchronous call in advance.
+Duplicate-expert gradients use the existing executor communication and accumulation interfaces and are collected on the temporary weight view of each forward pass,
+then passed to the original parameters; hooks are not repeatedly registered on the persistent parameters. Ranks without tokens also take part in this step.
+When `TrainingContext` is marked as `BACKWARD`, the strategy reuses the balance plan and
+the AllGather routing cached in the forward pass. The current training entry point does not yet set this state automatically, so it cannot be
+concluded that the end-to-end combination of load balancing and recomputation has been verified.
+
+The quantization module installs an independent `experts_forward` on the first `quantize_`.
+`expert_parallel.py::get_experts_forward_fn` only adds the communication wrapper, and
+`dispatcher.py::experts_computation` passes the current weights, activations, and the down weight preparation callback to that method.
+For the exact calls and restrictions, see [calling order with expert parallelism](quantization.md#call-order-with-expert-parallelism).

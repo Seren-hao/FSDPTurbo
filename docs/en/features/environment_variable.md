@@ -25,11 +25,14 @@ NNODES=2 GPUS_PER_NODE=16 MASTER_ADDR=10.0.0.1 MASTER_PORT=29500 bash run.sh
 
 | Environment Variable | Description |
 |---|---|
-| `HCCL_NPU_SOCKET_SOCKET_PORT_RANGE`/`HCCL_NPU_SOCKET_PORT_RANGE` | Port range of the NPU communication socket (set to `auto` in the example script) |
+| `LOCAL_RANK` | Local process index set by torchrun; read at startup by `utils.env.get_local_rank()`; returns -1 when not set |
+| `WORLD_SIZE` | Total number of processes set by torchrun; defaults to 1 when not set. VP derives the V-FSDP size and the default gradient divisor from the total number of processes. If the process group has been initialized, WORLD_SIZE follows the actual size of the default process group instead of the default value of 1 above. |
+| `HCCL_NPU_SOCKET_PORT_RANGE` | Port range of the NPU communication socket (set to `auto` in the example script) |
 | `ASCEND_LAUNCH_BLOCKING` | Switch for synchronous NPU execution (set to `1` in the example script for easier debugging) |
 | `ASCEND_SLOG_PRINT_TO_STDOUT` | Output NPU logs to standard output (for debugging; disabled by default) |
+| `SKIP_MOE_PAD_TOKENS` | Defaults to `0`; when set to `1`, EP skips tokens with `seq_mask == 0`, and the caller must pass `seq_mask`. Read by `fsdp_turbo/utils/env.py` at import time, so it must be set before startup |
 
-Kimi routing diagnostics now live on `ep_plan.router_debug` (`apply_custom_router`, `target_max_vio`, `router_mode`, `record_load_balance`) and are off by default. See [Expert Parallel](./expert_parallel.md).
+Kimi routing diagnostics have been moved to `ep_plan.router_debug` (`apply_custom_router`, `target_max_vio`, `router_mode`, `record_load_balance`) and are off by default. See [Expert Parallel](./expert_parallel.md).
 
 > [!NOTE]
 >
@@ -48,9 +51,8 @@ The following environment variables are used for Ascend NPU training performance
 | `HCCL_CONNECT_TIMEOUT` | `1800` | HCCL communication connection timeout in seconds; increase it for large multi-node clusters |
 | `TASK_QUEUE_ENABLE` | `2` | Task queue mode, improving the overlap efficiency of communication and computation |
 | `CPU_AFFINITY_CONF` | `1` | CPU affinity configuration, reducing process scheduling overhead |
-| `MULTI_STREAM_MEMORY_REUSE` | `2` | Multi-stream memory reuse, reducing memory usage |
-| `PYTORCH_NPU_ALLOC_CONF` | `expandable_segments:True` | NPU memory allocator configuration, reducing memory fragmentation |
-| `CUBLAS_WORKSPACE_CONFIG` | `:4096:8` | Workspace configuration for matrix operations |
+| `MULTI_STREAM_MEMORY_REUSE` | `2` | Multi-stream memory reuse, reducing device memory usage |
+| `PYTORCH_NPU_ALLOC_CONF` | `expandable_segments:True` | NPU device memory allocator configuration, reducing memory fragmentation |
 
 Environment variable configuration in the example `run.sh`:
 
@@ -66,4 +68,4 @@ export ASCEND_LAUNCH_BLOCKING=1
 
 ## MoonEP Debug
 
-`trace_enabled`, `trace_sync_enabled`, `vmm_probe_enabled`, and `npu_async_comm` now live on `ep_plan.moonep_config` and are off by default. See [Expert Parallel](./expert_parallel.md).
+`trace_enabled`, `trace_sync_enabled`, `vmm_probe_enabled`, and `npu_async_comm` have been moved to `ep_plan.moonep_config` and are all off by default. See [Expert Parallel](./expert_parallel.md).

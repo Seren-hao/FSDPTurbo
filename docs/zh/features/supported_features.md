@@ -29,7 +29,7 @@
       <td>Ulysses上下文并行，支持长序列训练</td>
     </tr>
     <tr>
-      <td rowspan="6">内存优化特性</td>
+      <td rowspan="7">内存优化特性</td>
       <td><a href="./recompute.md">激活重计算</a></td>
       <td>选择性激活重计算，降低激活显存占用</td>
     </tr>
@@ -54,14 +54,26 @@
       <td>权重与优化器状态保存/恢复</td>
     </tr>
     <tr>
+      <td><a href="">统一激活值显存管理</a></td>
+      <td>管理模型激活值的统一界面</td>
+    </tr>
+    <tr>
       <td>量化特性</td>
       <td><a href="./quantization.md">量化训练</a></td>
       <td>MXFP8量化（E4M3/E5M2/HIF8格式与分块量化），FSDP2低精度AllGather通信</td>
     </tr>
     <tr>
-      <td rowspan="1">其他</td>
+      <td rowspan="3">其他</td>
       <td><a href="./environment_variable.md">环境变量</a></td>
       <td>集群配置与NPU性能调优环境变量</td>
+    </tr>
+    <tr>
+      <td><a href="./model_registration.md">内置模型自动注册</a></td>
+      <td> </td>
+    </tr>
+    <tr>
+      <td><a href="./model_registration.md">显存快照</a></td>
+      <td>采集分配器历史与快照用于显存分析，YAML配置开启，支持OOM自动落盘</td>
     </tr>
   </tbody>
 </table>

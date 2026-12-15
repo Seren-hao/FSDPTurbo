@@ -68,7 +68,7 @@ Save the following content as `tools/convert_geo3k.py`. The script does two thin
 convert_geo3k.py
 geometry3k parquet -> FSDPTurbo multimodal fine-tuning jsonl
 The output format is isomorphic to the geo3k_sft reference sample:
-{"messages": [{"role": "user", "content": "<image>\\n..."},
+{"messages": [{"role": "user", "content": "<image>\n..."},
                {"role": "assistant", "content": "..."}],
  "images": ["/abs/path/xxx.png"], "id": "geo3k_train_000000"}
 """
@@ -287,7 +287,7 @@ data:
 
 The model weight, distributed, and memory configurations can use the defaults in the Quick Start document. For how to launch training (`run.sh` / `torchrun`) and verify the training logs, see [Quick Start](./quick_start_fsdpturbo.md).
 
-## FAQs
+## FAQ
 
 | Error keyword | Cause | Solution |
 |---|---|---|
@@ -300,7 +300,7 @@ The model weight, distributed, and memory configurations can use the defaults in
 
 ## Appendix: Dataset Size Comparison (Selection Reference)
 
-| Dataset | Download Size | Number of Samples | Image Processing | Suitable Scenarios |
+| Dataset | Download Size | Number of Samples | Image Processing | Applicable Scenarios |
 |---|---|---|---|---|
 | geometry3k (this document) | 41.5 MB | 2,101 | One-time export via script | Quick validation / small-scale experiments |
 | LLaVA-Instruct-150K detail_23k | 20.5 MB + 18 GB (COCO) | 23K | No conversion needed | Larger-scale image-text fine-tuning |

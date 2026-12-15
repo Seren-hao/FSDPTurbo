@@ -16,3 +16,9 @@
 | Chunk Loss | Processes loss computation in a chunked pipeline to avoid fully materializing logits for large-vocabulary scenarios |
 | MXFP8 | Microscaling FP8 quantization format supporting variants such as E4M3/E5M2/HIF8 (hifloat8) |
 | MC2 | Communication-computation fusion acceleration operator library provided by Ascend, used to accelerate expert computation on the EP path |
+| Memfabric | Remote memory pool middleware that connects an independently deployed pure-DRAM pool to the training offload path, providing ralloc allocation and D2G/G2D data transfer capabilities |
+| ralloc | The Memfabric remote memory allocation interface, which can extend remote DRAM on demand and obtain a global virtual address (GVA) |
+| D2G / G2D | Data transfer directions from Device to Global (remote) memory and from Global to Device |
+| GVA | The global virtual address of the remote memory allocated by ralloc |
+| MR | The memory region identifier assigned after a local HBM buffer is registered in ralloc; asynchronous transfers require the endpoint to remain alive until the corresponding stream is drained |
+| DRAM | Device-side host memory, as distinct from HBM (device memory) |

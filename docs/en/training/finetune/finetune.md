@@ -19,7 +19,7 @@ This document describes how to perform full-parameter fine-tuning with FSDPTurbo
 
 ## Environment Setup
 
-Before starting fine-tuning, complete the environment installation by following [Software Installation](../install_guide.md).
+Before starting fine-tuning, complete the environment installation by following [Installing FSDPTurbo](../install_guide.md).
 
 ## Model Weight Preparation
 
@@ -116,7 +116,7 @@ data:
   conversation_column: "messages"
   split: "train"
   batch_size: 1
-  max_seq_length: 4096
+  max_seq_length: 2048
   num_workers: 8
 
 distributed:
@@ -146,8 +146,8 @@ The main parameters in the YAML are described as follows:
 | `conversation_column` | Column name of the conversation-format data. | `messages` |
 | `max_seq_length` | Maximum length of the tokenized training sequence; content beyond this length is truncated. | `4096` |
 | `fully_shard_parallel_size` | FSDP2 fully sharded data parallelism size; should match the number of devices per node. | `1` |
-| `recompute` | Whether to enable activation recomputation, trading compute overhead for memory. | `false` |
-| `lr` | Initial learning rate. | `1e-4` |
+| `recompute` | Whether to enable activation recomputation, trading compute overhead for device memory space. | `false` |
+| `lr` | Initial learning rate. | `3.0e-4` |
 | `max_steps` | Maximum number of training steps; overrides `num_train_epochs` when greater than 0. | `-1` |
 | `save_steps` | Step interval for saving training checkpoints. | `500` |
 
@@ -159,7 +159,7 @@ A single-node 16-device configuration is as follows:
 
 ```bash
 NNODES=1                              # Total number of nodes, set to 1 for single-node
-GPUS_PER_NODE=16                      # Number of GPUs per node
+NPUS_PER_NODE=16                      # Number of NPUs per node
 MASTER_ADDR=127.0.0.1                 # Master node IP, can be set to 127.0.0.1 for single-node
 MASTER_PORT=29500                     # Master node communication port
 ```
@@ -168,8 +168,8 @@ An example multi-node configuration is as follows:
 
 ```bash
 NNODES=2                              # Total number of nodes participating in training
-GPUS_PER_NODE=16                      # Number of GPUs per node
-MASTER_ADDR="<master node IP>"        # All nodes are configured with the master node IP; localhost cannot be used
+GPUS_PER_NODE=16                      # Number of NPUs per node
+MASTER_ADDR="master node IP"        # All nodes are configured with the master node IP; localhost cannot be used
 MASTER_PORT=29500                     # All nodes use the same master node communication port
 ```
 
@@ -209,11 +209,11 @@ Step 2 | Loss: 2.443476 | Grad Norm: 41.9860 | Step Time: 2.8145s | Memory: 28.3
 Step 3 | Loss: 2.669216 | Grad Norm: 45.3350 | Step Time: 2.7691s | Memory: 28.2988 GB | Peak Memory: 46.8732 GB
 ```
 
-Once the terminal continuously outputs information such as the step number, loss value, gradient norm, per-step time, and memory usage, the training task is running normally.
+Once the terminal continuously outputs information such as the step number, loss value, gradient norm, per-step time, and device memory usage, the training task is running normally.
 
 ## Usage Constraints
 
 - This guide applies to FSDPTurbo full-parameter SFT and does not cover other post-training methods such as LoRA or DPO.
 - `model_name_or_path`, the dataset, and the output directory should use valid paths accessible in the training environment.
-- The model size, sequence length, batch size, and parallelism scale need to be adjusted according to the number of devices and the memory capacity.
+- The model size, sequence length, batch size, and parallelism scale need to be adjusted according to the number of devices and the device memory capacity.
 - For multi-node training, ensure that all nodes can correctly access the model and dataset paths.

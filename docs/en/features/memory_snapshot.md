@@ -1,6 +1,6 @@
 # Memory Snapshot
 
-Memory snapshot collects the allocation history and the snapshot pickle of the device allocator (`torch.npu.memory` for NPU/`torch.cuda.memory` for CUDA). It is used for memory usage analysis and OOM localization. For offline analysis, use `tools/analyze_memory_snapshot.py` to inspect the active blocks, the largest allocation stacks, and more for each device.
+Memory snapshot collects the allocation history and the snapshot pickle of the device allocator (`torch.npu.memory` for NPU/`torch.cuda.memory` for CUDA). It is used for device memory usage analysis and OOM localization. For offline analysis, use `tools/analyze_memory_snapshot.py` to inspect the active blocks, the largest allocation stacks, and more for each device.
 
 This capability resides in the trainer layer and **applies to all models** (all examples in the framework go through the same set of training loop hooks, so the configuration is written in the same way); the example block on this page has also been provided to the example configuration of each model.
 
@@ -30,7 +30,7 @@ run:
 | `dump_ranks` | List of global ranks to record and dump; when `null` (default), all ranks. An explicit empty list means no dump. Ranks not selected incur no collection overhead |
 | `stacks` | Scope of allocation stack recording: `all` or `python` |
 | `max_entries` | Upper limit on the number of allocator history entries; `null` means unlimited. For long runs, it is recommended to combine it with a collection window or set it to a smaller explicit value |
-| `mem_info` | Print one line of memory statistics per step (current/this-step peak/cumulative peak allocated and reserved, in GiB; the peak statistics are reset at the beginning of each step). It is independent of `enable` and can be used for statistics only without enabling snapshots |
+| `mem_info` | Print one line of device memory statistics per step (current/this-step peak/cumulative peak allocated and reserved, in GiB; the peak statistics are reset at the beginning of each step). It is independent of `enable` and can be used for statistics only without enabling snapshots |
 
 For example, with `start_step: 1, end_step: 2`: the allocator history of steps 1~2 is recorded, and after **one** snapshot is dumped on the ranks specified by `dump_ranks` at the end of step 2, recording stops.
 
@@ -69,7 +69,7 @@ OOM scenes are **handled entirely by this trap**: YAML collection (`memory_snaps
 
 ## Notes
 
-- Snapshot collection (history recording and per-step dumping) has extra overhead; enable it only when debugging memory. The per-step statistics of `mem_info` have a relatively small overhead.
+- Snapshot collection (history recording and per-step dumping) has extra overhead; enable it only when debugging device memory. The per-step statistics of `mem_info` have a relatively small overhead.
 - Collection is an explicitly enabled capability: on backends where collection is not possible (such as CPU-only, or environments lacking memory statistics/dump interfaces), training **raises an error directly (fail fast)** at startup instead of silently degrading — in these environments, disable `memory_snapshot.enable` and remove `OOM_SNAPSHOT_ENABLE`.
 - The snapshot directory is shared by all collecting ranks, and each rank writes its own files; it is recommended to point it to a shared disk or a node-local disk as needed.
 - OOM often occurs on individual ranks; if such a rank is not included in `dump_ranks`, no snapshot is left. When unsure, keep the default of collecting on all ranks.

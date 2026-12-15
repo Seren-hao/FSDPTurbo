@@ -44,6 +44,7 @@
 >
 > - 使用镜像前，请先确认机器型号和系统架构，并选择对应的镜像标签。
 > - 最新镜像已预装CANN 9.2.0、PyTorch 2.10.0、TorchNPU 26.2.0、Triton-Ascend 3.6.0、FSDPTurbo 26.2.0及相关源码依赖。
+> - 26.3.0分支后续会更新新的镜像，如果需要自定义构建镜像请参见[镜像概述](../../../docker/OVERVIEW.zh.md)。
 > - 若当前环境与提供的镜像不兼容，请选择[方式二：源码安装](#方式二源码安装)。
 > - 如需自定义构建镜像，请参考[Dockerfile](../../../docker/Dockerfile)和[Docker镜像构建说明](../../../docker/OVERVIEW.zh.md)。
 
@@ -186,7 +187,7 @@
    安装配套版本的Triton-Ascend，请参考[Triton-Ascend安装指南](https://triton-ascend.readthedocs.io/zh-cn/latest/installation_guide.html#id1)，获取配套版本的Triton-Ascend安装指令。可参考如下安装命令：
 
    ```shell
-   pip install triton-ascend==3.2.2 --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
+   pip install triton-ascend==3.6.0 --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
    ```
 
    > [!NOTE]
