@@ -135,7 +135,6 @@ stages:
             with:
               token: ${{ secrets.GIT_TOKEN }}
               ref: refs/merge-requests/${{ env.pr_id }}/merge
-              allow-unsafe-pr-checkout: true
           - name: setup-python311
             run: |
               PYTHON_BIN=$(which python3.11 || which python3)
@@ -168,7 +167,6 @@ stages:
             with:
               token: ${{ secrets.GIT_TOKEN }}
               ref: refs/merge-requests/${{ env.pr_id }}/merge
-              allow-unsafe-pr-checkout: true
           - name: Run SCA PR scan
             uses: openlibing/sca-action/sca-pr-action@v1.0.0
             with:
@@ -187,7 +185,6 @@ stages:
             with:
               token: ${{ secrets.GIT_TOKEN }}
               ref: refs/merge-requests/${{ env.pr_id }}/merge
-              allow-unsafe-pr-checkout: true
           - name: Run malicious code scan
             uses: openlibing/malicious-code-scan-action/malicious-code-pr-scan-action@v1.0.0
             with:
@@ -211,7 +208,6 @@ stages:
             uses: checkout
             with:
               token: ${{ secrets.GIT_TOKEN }}
-              allow-unsafe-pr-checkout: true
               ref: refs/merge-requests/${{ env.pr_id }}/merge
               path: CODE
               fetch-depth: 0
