@@ -19,12 +19,6 @@ WORKSPACE=${1:-${WORKSPACE}}
 pr_id=$2
 TARGET_BRANCH=${3:-"main"}
 
-# 检查是否在docker容器中
-if [ ! -f "/.dockerenv" ]; then
-    echo "Not in a docker container."
-    exit 1
-fi
-
 # 运行环境准备
 function setup_running_env() {
     # 安装FSDPTurbo
