@@ -30,7 +30,7 @@ function setup_running_env() {
     # 安装FSDPTurbo
     echo "Installing FSDPTurbo..."
     cd "${WORKSPACE}"/CODE
-    pip install -e . -v --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
+    pip install -e . -v "triton_ascend==3.6.0.post2" --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
 
     echo "Install Complete..."
     pip list
