@@ -133,6 +133,10 @@ files:
     type: upstream
   - path: "./fsdp_turbo/ops/causal_conv1d.py"
     type: upstream
+  - path: "./fsdp_turbo/ops/chunk_gated_delta_rule/chunk_gated_delta_rule_ascendc.py"
+    type: upstream
+  - path: "./fsdp_turbo/ops/chunk_gated_delta_rule/chunk_gated_delta_rule_eager.py"
+    type: upstream
   - path: "./fsdp_turbo/ops/cpu/grouped_matmul.py"
     type: upstream
   - path: "./fsdp_turbo/ops/cpu/mx_quant.py"
@@ -145,11 +149,11 @@ files:
     type: upstream
   - path: "./fsdp_turbo/ops/cuda/permute.py"
     type: upstream
+  - path: "./fsdp_turbo/ops/fused_recurrent_gated_delta_rule/fused_recurrent_gated_delta_rule_eager.py"
+    type: upstream
   - path: "./fsdp_turbo/ops/mhc/mhc_eager.py"
     type: upstream
   - path: "./fsdp_turbo/ops/mx_to_block_mx_quant/mx_to_block_mx_quant_eager.py"
-    type: upstream
-  - path: "./fsdp_turbo/ops/npu/chunk_gdn_ascendc.py"
     type: upstream
   - path: "./fsdp_turbo/ops/npu/chunk_kda_ascendc.py"
     type: upstream
