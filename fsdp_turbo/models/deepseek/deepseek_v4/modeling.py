@@ -649,12 +649,12 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
         position_ids: torch.Tensor,
         attention_mask: torch.Tensor | None,
         past_key_values: object | None = None,
+        cu_seqlens: torch.Tensor | None = None,
         *,
         share_query_rope_coefficients: bool = False,
         **kwargs: object,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Preserve BSND attention and add document-local compression for packed TND."""
-        cu_seqlens = kwargs.pop("cu_seqlens", None)
         needs_loss = (
             self.training
             and torch.is_grad_enabled()
@@ -1075,11 +1075,12 @@ class DeepseekV4DecoderLayer(HFDeepseekV4DecoderLayer):
         self,
         hidden_states: torch.Tensor,
         input_ids: torch.Tensor | None = None,
+        cu_seqlens: torch.Tensor | None = None,
         **kwargs: object,
     ) -> torch.Tensor:
         """Apply current-sublayer mHC and mix residuals through registered post ops."""
         post, comb, collapsed = self.attn_hc(hidden_states)
-        attn_output, _ = self.self_attn(self.input_layernorm(collapsed), **kwargs)
+        attn_output, _ = self.self_attn(self.input_layernorm(collapsed), cu_seqlens=cu_seqlens, **kwargs)
         hidden_states = mhc_post(attn_output, hidden_states, post, comb)
         post, comb, collapsed = self.ffn_hc(hidden_states)
         mlp_output = self.mlp(self.post_attention_layernorm(collapsed), input_ids=input_ids)
@@ -1125,9 +1126,12 @@ class DeepseekV4Model(HFDeepseekV4Model):
         past_key_values: DynamicCache | None = None,
         inputs_embeds: torch.Tensor | None = None,
         use_cache: bool | None = None,
+        cu_seqlens: torch.Tensor | None = None,
         **kwargs: object,
     ) -> MoeModelOutputWithPast:
-        """Use the inherited backbone unless MTP needs its pre-normalization output."""
+        """``cu_seqlens`` contains cumulative token offsets including the leading zero
+        for unpadded documents with context parallelism disabled.
+        """
         reference = input_ids if inputs_embeds is None else inputs_embeds
         sparse_metadata_enabled = (
             self.training
@@ -1137,7 +1141,7 @@ class DeepseekV4Model(HFDeepseekV4Model):
         )
         if (
             sparse_metadata_enabled
-            and kwargs.get("cu_seqlens") is None
+            and cu_seqlens is None
             and past_key_values is None
             and getattr(self, "_fsdp_turbo_context_parallel", None) is None
         ):
@@ -1149,7 +1153,7 @@ class DeepseekV4Model(HFDeepseekV4Model):
             )
         forward = (
             self._forward_with_mtp_hidden
-            if getattr(self.config, "num_nextn_predict_layers", 0) or kwargs.get("cu_seqlens") is not None
+            if getattr(self.config, "num_nextn_predict_layers", 0) or cu_seqlens is not None
             else super().forward
         )
         # This backbone constructs the coefficients from position_ids. The sparse
@@ -1157,7 +1161,7 @@ class DeepseekV4Model(HFDeepseekV4Model):
         if (
             self.training
             and past_key_values is None
-            and kwargs.get("cu_seqlens") is None
+            and cu_seqlens is None
             and getattr(self.config, "use_sparse_flash_attn", False)
             and getattr(self, "_fsdp_turbo_context_parallel", None) is None
         ):
@@ -1169,6 +1173,7 @@ class DeepseekV4Model(HFDeepseekV4Model):
             past_key_values=past_key_values,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
+            cu_seqlens=cu_seqlens,
             **kwargs,
         )
 
@@ -1182,6 +1187,7 @@ class DeepseekV4Model(HFDeepseekV4Model):
         past_key_values: DynamicCache | None = None,
         inputs_embeds: torch.Tensor | None = None,
         use_cache: bool | None = None,
+        cu_seqlens: torch.Tensor | None = None,
         **kwargs: object,
     ) -> DeepseekV4ModelOutput:
         """Keep the HF backbone path and return its pre-normalization MTP input."""
@@ -1196,7 +1202,7 @@ class DeepseekV4Model(HFDeepseekV4Model):
             position_ids = (torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen).unsqueeze(0)
         causal_mask = (
             None
-            if kwargs.get("cu_seqlens") is not None
+            if cu_seqlens is not None
             else (
                 next(iter(attention_mask.values()))
                 if isinstance(attention_mask, dict)
@@ -1222,6 +1228,7 @@ class DeepseekV4Model(HFDeepseekV4Model):
                 attention_mask=causal_mask,
                 input_ids=input_ids,
                 past_key_values=past_key_values,
+                cu_seqlens=cu_seqlens,
                 **kwargs,
             )
         pre_norm_hidden_state = self.hc_head(hidden_states)
@@ -1325,15 +1332,26 @@ class DeepseekV4ForCausalLM(HFDeepseekV4ForCausalLM):
         logits_to_keep: int | torch.Tensor = 0,
         indexer_loss_scale: float | None = None,
         loss_backward_scale: float = 1.0,
+        cu_seqlens: torch.Tensor | None = None,
         **kwargs: object,
     ) -> MoeCausalLMOutputWithPast:
-        """Keep the PR loss path when disabled; return separate LLM MTP objectives when enabled."""
+        """Run causal LM objectives with optional packed boundaries.
+
+        ``cu_seqlens`` contains cumulative token offsets including the leading zero
+        for unpadded documents with context parallelism disabled. The existing
+        ``sfa_layout="TND"`` / ``actual_seq_len`` interface remains supported.
+        With the legacy TND interface, an additional ``cu_seqlens`` must match
+        ``actual_seq_len``; inconsistent boundaries raise ``ValueError``.
+        Packed TND inputs require ``num_nextn_predict_layers=0``.
+        """
         sfa_layout = kwargs.pop("sfa_layout", "BSND")
         actual_seq_len = kwargs.pop("actual_seq_len", None)
         if isinstance(sfa_layout, (list, tuple)) and len(sfa_layout) == 1:
             sfa_layout = sfa_layout[0]
         if sfa_layout not in ("BSND", "TND"):
             raise ValueError("sfa_layout must be BSND or TND")
+        if (sfa_layout == "TND" or cu_seqlens is not None) and self.mtp.layers:
+            raise NotImplementedError("TND MTP is not supported; set num_nextn_predict_layers=0")
         if sfa_layout == "TND":
             if input_ids is None or input_ids.ndim != 2 or input_ids.shape[0] != 1:
                 raise ValueError("TND requires input_ids [1,total_tokens]")
@@ -1348,8 +1366,6 @@ class DeepseekV4ForCausalLM(HFDeepseekV4ForCausalLM):
                 attention_mask.shape != input_ids.shape or not bool(attention_mask.eq(1).all())
             ):
                 raise ValueError("TND input must be unpadded; use actual_seq_len for boundaries")
-            if self.mtp.layers:
-                raise NotImplementedError("TND MTP is not supported; set num_nextn_predict_layers=0")
             if getattr(self.model, "_fsdp_turbo_context_parallel", None) is not None:
                 raise NotImplementedError("V4 TND context parallelism is not supported")
             if self.config.attention_dropout:
@@ -1360,7 +1376,11 @@ class DeepseekV4ForCausalLM(HFDeepseekV4ForCausalLM):
             if position_ids is not None and not torch.equal(position_ids, expected):
                 raise ValueError("TND position_ids must restart at zero in every document")
             position_ids = expected
-            kwargs["cu_seqlens"] = torch.tensor([0] + ends, dtype=torch.int32, device=input_ids.device)
+            boundaries = [0] + ends
+            if cu_seqlens is None:
+                cu_seqlens = torch.tensor(boundaries, dtype=torch.int32, device=input_ids.device)
+            elif cu_seqlens.tolist() != boundaries:
+                raise ValueError("cu_seqlens and actual_seq_len specify different document boundaries")
             attention_mask = None
             if labels is not None:
                 labels = labels.clone()
@@ -1383,6 +1403,7 @@ class DeepseekV4ForCausalLM(HFDeepseekV4ForCausalLM):
                 use_cache=use_cache,
                 output_router_logits=output_router_logits,
                 logits_to_keep=logits_to_keep,
+                cu_seqlens=cu_seqlens,
                 **kwargs,
             )
         fused_loss_context = None
@@ -1413,6 +1434,7 @@ class DeepseekV4ForCausalLM(HFDeepseekV4ForCausalLM):
                 use_cache=use_cache,
                 output_router_logits=output_router_logits,
                 logits_to_keep=logits_to_keep,
+                cu_seqlens=cu_seqlens,
                 **kwargs,
             )
         if outputs.loss is not None and getattr(outputs, "mtp_loss", None):
@@ -1446,6 +1468,7 @@ class DeepseekV4ForCausalLM(HFDeepseekV4ForCausalLM):
         use_cache: bool | None = None,
         output_router_logits: bool | None = None,
         logits_to_keep: int | torch.Tensor = 0,
+        cu_seqlens: torch.Tensor | None = None,
         **kwargs: object,
     ) -> MoeCausalLMOutputWithPast:
         """Keep the PR loss path when disabled; return separate LLM MTP objectives when enabled."""
@@ -1460,6 +1483,7 @@ class DeepseekV4ForCausalLM(HFDeepseekV4ForCausalLM):
                 use_cache=use_cache,
                 output_router_logits=output_router_logits,
                 logits_to_keep=logits_to_keep,
+                cu_seqlens=cu_seqlens,
                 **kwargs,
             )
         if input_ids is None or use_cache or past_key_values is not None:
@@ -1475,6 +1499,7 @@ class DeepseekV4ForCausalLM(HFDeepseekV4ForCausalLM):
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
             output_router_logits=output_router_logits,
+            cu_seqlens=cu_seqlens,
             **kwargs,
         )
         hidden = outputs.last_hidden_state
