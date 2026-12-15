@@ -228,7 +228,7 @@ In this stage, you will fine-tune the model using instruction data based on the 
      lr: 1.0e-5
      weight_decay: 0.01
      warmup_ratio: 0.0
-     lr_scheduler_type: "CosineAnealingLR"
+     lr_scheduler_type: "CosineAnnealingLR"
      min_lr: 1.0e-6
      clip_grad: 1.0
 

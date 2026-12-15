@@ -148,7 +148,7 @@ bash run.sh
 
 ```bash
 NNODES=1                 # 节点数，单机为 1
-NPUS_PER_NODE=16         # 单节点卡数
+GPUS_PER_NODE=16         # 单节点卡数
 MASTER_ADDR=127.0.0.1    # 主节点 IP
 MASTER_PORT=29500        # 主节点端口
 ```

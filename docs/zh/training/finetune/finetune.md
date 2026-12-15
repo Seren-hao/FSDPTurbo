@@ -159,7 +159,7 @@ YAML中的主要参数说明如下：
 
 ```bash
 NNODES=1                              # 节点总数，单机配置为 1
-NPUS_PER_NODE=16                      # 单节点卡数
+GPUS_PER_NODE=16                      # 单节点卡数
 MASTER_ADDR=127.0.0.1                 # 主节点 IP，单机可配置为 127.0.0.1
 MASTER_PORT=29500                     # 主节点通信端口
 ```

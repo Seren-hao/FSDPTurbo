@@ -148,7 +148,7 @@ bash run.sh
 
 ```bash
 NNODES=1                 # Number of nodes, 1 for single-node
-NPUS_PER_NODE=16         # Number of NPUs per node
+GPUS_PER_NODE=16         # Number of NPUs per node
 MASTER_ADDR=127.0.0.1    # Master node IP
 MASTER_PORT=29500        # Master node port
 ```

@@ -112,7 +112,7 @@ bash docker/build.sh \
 Build with the optional linear attention dependencies:
 
 ```bash
-bash docker/build.sh v26.2.0-npu-extras
+bash docker/build.sh --install-npu-extras --image-version v26.2.0-npu-extras
 ```
 
 ### Run the Local Image
