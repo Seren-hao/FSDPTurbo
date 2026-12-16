@@ -103,7 +103,7 @@ JSONL后，用本目录的`examples/deepseek_v41/data_process/pack_deepseek_v41_
 在仓库根目录执行（先安装 FSDPTurbo 依赖）：
 
 ```bash
-python examples/deepseek_v41/data_process/pack_deepseek_v41_tnd.py \
+python examples/deepseek_v41/data_process/generate_mock_data_for_vlmodel.py \
   --tokenizer_path /path/to/DeepSeek-V4.1-Flash \
   --model_name_or_path /path/to/DeepSeek-V4.1-Flash \
   --pic_width 512 --pic_height 512 --num_pics 2 \
