@@ -468,3 +468,39 @@ def test_sparse_flash_mla_native_explicit_backward_preserves_padding_and_teacher
         assert call.kwargs["ori_win_left"] == 127
         assert call.kwargs["cmp_mask_mode"] == 3
     assert backward.call_args.args[3] is lse
+
+
+@pytest.mark.parametrize("backend_config", [{}, {"sparse_flash_mla": "eager"}])
+def test_indexed_attention_cp_suffix_matches_full_forward_and_gradients(backend_config):
+    registry.set_ops_backend_config(backend_config)
+    torch.manual_seed(31)
+    full_query = torch.randn(1, 8, 2, 4, requires_grad=True)
+    raw = torch.randn(1, 8, 4, requires_grad=True)
+    compressed = torch.randn(1, 4, 4, requires_grad=True)
+    sinks = torch.randn(2, requires_grad=True)
+    indices = torch.arange(8).view(1, 8, 1)
+    full = indexed_sparse_attention(
+        full_query,
+        raw,
+        sinks,
+        indices,
+        0.5,
+        compressed_key_value=compressed,
+        compress_ratio=2,
+    )[:, 4:]
+    suffix = indexed_sparse_attention(
+        full_query[:, 4:],
+        raw,
+        sinks,
+        indices[:, 4:],
+        0.5,
+        compressed_key_value=compressed,
+        compress_ratio=2,
+    )
+    torch.testing.assert_close(suffix, full)
+    gradient = torch.randn_like(full)
+    inputs = (full_query, raw, compressed, sinks)
+    expected = torch.autograd.grad(full, inputs, gradient)
+    actual = torch.autograd.grad(suffix, inputs, gradient)
+    for got, reference in zip(actual, expected):
+        torch.testing.assert_close(got, reference)

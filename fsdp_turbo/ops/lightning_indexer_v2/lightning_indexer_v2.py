@@ -15,7 +15,6 @@
 """Backend-dispatched interface for compressed-key Lightning Indexer V2."""
 
 import torch
-
 from fsdp_turbo.ops.registry import dispatch_op
 
 from . import lightning_indexer_v2_eager  # noqa: F401
@@ -34,6 +33,7 @@ def lightning_indexer_v2(
     topk: int,
     compress_ratio: int,
     layout: str = "BSND",
+    kv_sequence_length: int | None = None,
     index_offset: int = 0,
     attention_mask: torch.Tensor | None = None,
     query_start: int | None = None,
@@ -60,11 +60,18 @@ def lightning_indexer_v2(
     reference_decode preserves legacy non-CP eager decode selection semantics.
     reference_segment keeps eager segment TopK ties and visibility filtering
     while retaining the query_start causal offset; it disables score tiling.
+    kv_sequence_length optionally supplies the uncompressed KV prefix length;
+    Q must be its contiguous suffix and query_start, if supplied, must agree.
     """
     if layout != "BSND":
         raise NotImplementedError("Compressed-key selection currently implements only BSND")
     if topk < 0 or compress_ratio < 1:
         raise ValueError("topk must be non-negative and compress_ratio positive")
+    if kv_sequence_length is not None:
+        if kv_sequence_length < query.shape[1] or kv_sequence_length // compress_ratio != compressed_kv.shape[1]:
+            raise ValueError("Compressed keys must cover the KV prefix and Q must be its suffix")
+        if query_start is not None and query_start != kv_sequence_length - query.shape[1]:
+            raise ValueError("query_start must agree with the KV prefix length")
     return dispatch_op(
         "lightning_indexer_v2",
         query,
@@ -73,6 +80,7 @@ def lightning_indexer_v2(
         topk,
         compress_ratio=compress_ratio,
         layout=layout,
+        kv_sequence_length=kv_sequence_length,
         index_offset=index_offset,
         attention_mask=attention_mask,
         query_start=query_start,

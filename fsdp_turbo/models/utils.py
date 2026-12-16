@@ -31,6 +31,7 @@ _MODEL_CLASSES: dict[str, type] = {}
 # models/__init__.py, which resolves a class lazily on attribute access; the
 # model name lets get_model_by_name import the matching module on first lookup.
 _BUILTIN_MODELS: dict[str, tuple[str, str]] = {
+    "DeepseekV4ForCausalLM": (".deepseek.deepseek_v4.modeling", "deepseek_v4"),
     "KimiK3ForConditionalGeneration": (".kimi.kimi_k3.modeling_kimi_k3", "kimi_k3"),
     "Qwen4ExpForConditionalGeneration": (".qwen.modeling_qwen4_exp", "qwen4_exp"),
     "Qwen4MoeForConditionalGeneration": (".qwen.qwen4_moe", "qwen4_moe"),

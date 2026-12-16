@@ -17,13 +17,11 @@
 from functools import lru_cache
 
 import torch
-
 from fsdp_turbo.ops.registry import register_op
 from fsdp_turbo.utils.model import canonical_contiguous
 
-
 try:
-    from cann_ops_transformer import lightning_indexer_metadata, lightning_indexer
+    from cann_ops_transformer import lightning_indexer, lightning_indexer_metadata
 except (ImportError, AttributeError) as error:
     raise ModuleNotFoundError("CANN lightning indexer and metadata are unavailable") from error
 
@@ -94,6 +92,7 @@ def lightning_indexer_v2_ascendc(
     *,
     compress_ratio: int,
     layout: str,
+    kv_sequence_length: int | None = None,
     index_offset: int = 0,
     attention_mask: torch.Tensor | None = None,
     query_start: int | None = None,
@@ -111,6 +110,8 @@ def lightning_indexer_v2_ascendc(
     contract; ordinary BF16 CSA retains its original short-key/empty behavior.
     """
     batch, length, heads, dim = query.shape
+    if kv_sequence_length is not None and kv_sequence_length != length:
+        query_start = kv_sequence_length - length
     legacy_fused = score_dtype is None or candidate_topk_blocks > 0
     if legacy_fused:
         _validate_fused_inputs(query, compressed_kv, topk, compress_ratio, query_start)
@@ -136,7 +137,7 @@ def lightning_indexer_v2_ascendc(
         candidate_block_size,
     )
     candidate_kwargs = (
-        dict(candidate_topk_blocks=candidate_topk_blocks, candidate_block_size=candidate_block_size)
+        {"candidate_topk_blocks": candidate_topk_blocks, "candidate_block_size": candidate_block_size}
         if candidate_topk_blocks > 0
         else {}
     )

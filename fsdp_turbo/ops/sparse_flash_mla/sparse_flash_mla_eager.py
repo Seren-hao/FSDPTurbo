@@ -90,7 +90,9 @@ def _indexed_sparse_attention(
             compressed_length = compressed_key_value.size(1)
             compressed_topk_indices = torch.arange(compressed_length, device=query.device)
             compressed_topk_indices = compressed_topk_indices.view(1, 1, -1).expand(query.size(0), query.size(1), -1)
-            causal_threshold = (torch.arange(query.size(1), device=query.device) + 1) // compress_ratio
+            # Queries are the suffix of the document-local KV prefix under CP.
+            query_offset = key_value.size(1) - query.size(1)
+            causal_threshold = (torch.arange(query.size(1), device=query.device) + query_offset + 1) // compress_ratio
             compressed_topk_indices = compressed_topk_indices.masked_fill(
                 compressed_topk_indices >= causal_threshold.view(1, -1, 1),
                 -1,

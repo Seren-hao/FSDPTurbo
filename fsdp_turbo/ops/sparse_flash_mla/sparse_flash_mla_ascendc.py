@@ -24,6 +24,7 @@ import torch
 from fsdp_turbo.ops.registry import register_op
 from fsdp_turbo.utils.device import set_accelerator_compatible
 from fsdp_turbo.utils.env import sparse_flash_mla_validation_enabled
+from fsdp_turbo.utils.model import canonical_contiguous
 
 from .sparse_flash_mla_eager import _indexed_sparse_attention
 
@@ -784,6 +785,10 @@ def _attention(
         original_kv = original_kv.unsqueeze(2)
     else:
         original_kv = original_kv.unsqueeze(1)
+    # CANN checks singleton-axis strides that Tensor.contiguous() may preserve.
+    original_kv = canonical_contiguous(original_kv)
+    if compressed_kv is not None:
+        compressed_kv = canonical_contiguous(compressed_kv)
     return _SparseFlashMlaFunction.apply(
         query,
         original_kv,

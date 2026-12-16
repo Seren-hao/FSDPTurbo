@@ -15,9 +15,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 
 import torch
+import torch.distributed as dist
+from torch.distributed._functional_collectives import all_gather_tensor_autograd
 import torch.nn.functional as F
 
 
@@ -184,3 +187,119 @@ def expose_deepseek_v4_context_parallel_capability(model: torch.nn.Module) -> No
             continue
         module.context_parallel_attention_class = DeepseekV4Attention
         module.context_parallel_attention_forward = deepseek_v4_cp_attention_forward
+
+
+@dataclass
+class AttentionPreprocess:
+    """One document's local queries and the KV prefix ending at its last query."""
+
+    hidden_states: torch.Tensor
+    q_residual: torch.Tensor
+    position_ids: torch.Tensor
+    query: torch.Tensor
+    key_value: torch.Tensor
+    attention_mask: torch.Tensor | None = None
+    kv_hidden_states: torch.Tensor | None = None
+
+
+def _gather(value, group, dim):
+    if dist.get_world_size(group) == 1:
+        return value
+    return all_gather_tensor_autograd(value.contiguous(), dim, group)
+
+
+def prepare_context_parallel_positions(
+    source: torch.Tensor,
+    position_ids: torch.Tensor | None,
+    attention_mask: torch.Tensor | None,
+    group: dist.ProcessGroup,
+) -> tuple[torch.Tensor, list[list[tuple[int, int]]]]:
+    """Prepare local RoPE positions and global document bounds before the backbone.
+
+    Shards must be equal length and contiguous in group-rank order. Padding is
+    unsupported; position resets delimit independent packed documents.
+    """
+    if attention_mask is not None:
+        raise ValueError("SMLA CP expects unpadded inputs or packed position_ids, not an attention mask.")
+    batch, length = source.shape[:2]
+    rank, world_size = dist.get_rank(group), dist.get_world_size(group)
+    if position_ids is None:
+        positions = torch.arange(rank * length, (rank + 1) * length, device=source.device)[None].expand(batch, -1)
+        return positions, [[(0, world_size * length)] for _ in range(batch)]
+    position_ids = position_ids.expand(batch, -1)
+    if world_size == 1:
+        full_positions = position_ids
+    else:
+        gathered = [torch.empty_like(position_ids) for _ in range(world_size)]
+        dist.all_gather(gathered, position_ids.contiguous(), group=group)
+        full_positions = torch.cat(gathered, dim=1)
+    starts = torch.ones_like(full_positions, dtype=torch.bool)
+    starts[:, 1:] = full_positions[:, 1:] != full_positions[:, :-1] + 1
+    rows, offsets = starts.nonzero(as_tuple=True)
+    metadata = torch.stack((rows, offsets, full_positions[rows, offsets]), dim=-1).cpu().tolist()
+    boundaries = [[] for _ in range(batch)]
+    for row, offset, position in metadata:
+        if position != 0:
+            raise ValueError("Each packed document must start at position zero.")
+        boundaries[row].append(offset)
+    documents = [list(zip(row, row[1:] + [full_positions.size(1)])) for row in boundaries]
+    return position_ids, documents
+
+
+@dataclass
+class ContextParallelPreprocess:
+    """Prepare CP data without performing projections, compression or attention."""
+
+    group: dist.ProcessGroup
+    documents: list[list[tuple[int, int]]]
+    hidden_states: torch.Tensor
+    position_ids: torch.Tensor
+    full_hidden_states: torch.Tensor | None
+    offset: int
+
+    @classmethod
+    def prepare(
+        cls,
+        hidden_states: torch.Tensor,
+        position_ids: torch.Tensor,
+        documents: list[list[tuple[int, int]]] | None,
+        group: dist.ProcessGroup,
+        needs_compression: bool,
+    ) -> ContextParallelPreprocess:
+        """Gather compression inputs before the shared attention forward computes Q/KV."""
+        if documents is None:
+            raise ValueError("SMLA CP requires document boundaries from DeepseekV4Model.")
+        full_hidden = _gather(hidden_states, group, 1) if needs_compression else None
+        offset = dist.get_rank(group) * hidden_states.size(1)
+        return cls(group, documents, hidden_states, position_ids, full_hidden, offset)
+
+    def split(
+        self, query: torch.Tensor, key_value: torch.Tensor, q_residual: torch.Tensor
+    ) -> Iterator[AttentionPreprocess]:
+        """Gather projected KV and expose document-local query/prefix views."""
+        full_kv = _gather(key_value, self.group, 2)
+        length = self.hidden_states.size(1)
+        for batch, documents in enumerate(self.documents):
+            row = slice(batch, batch + 1)
+            for begin, end in documents:
+                first, last = max(begin, self.offset), min(end, self.offset + length)
+                if first >= last:
+                    continue
+                local = slice(first - self.offset, last - self.offset)
+                yield AttentionPreprocess(
+                    self.hidden_states[row, local],
+                    q_residual[row, local],
+                    self.position_ids[row, local],
+                    query[row, :, local],
+                    full_kv[row, :, begin:last],
+                    kv_hidden_states=(
+                        None if self.full_hidden_states is None else self.full_hidden_states[row, begin:last]
+                    ),
+                )
+
+    def restore(self, outputs: list[torch.Tensor]) -> torch.Tensor:
+        """Restore local batch order and retain collective backward on empty compression windows."""
+        output = torch.cat(outputs, dim=1).reshape(*self.hidden_states.shape[:2], *outputs[0].shape[2:])
+        if self.full_hidden_states is not None:
+            output = output + self.full_hidden_states.reshape(-1)[0] * 0
+        return output

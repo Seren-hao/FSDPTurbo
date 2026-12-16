@@ -15,7 +15,6 @@
 """Portable reference for dense compressed-KV index selection."""
 
 import torch
-
 from fsdp_turbo.ops.registry import register_op
 
 
@@ -28,6 +27,7 @@ def lightning_indexer_v2_eager(
     *,
     compress_ratio: int,
     layout: str,
+    kv_sequence_length: int | None = None,
     index_offset: int = 0,
     attention_mask: torch.Tensor | None = None,
     query_start: int | None = None,
@@ -40,6 +40,9 @@ def lightning_indexer_v2_eager(
     sort_by_position: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Select compressed keys and optionally publish candidate block IDs."""
+    prefix_query = kv_sequence_length is not None and query_start is None
+    if prefix_query:
+        query_start = kv_sequence_length - query.shape[1]
     if selection_tiles is None and score_dtype is not None and not sort_by_position:
         key_tile = max(1, compressed_kv.shape[1])
         if candidate_topk_blocks > 0:
@@ -61,6 +64,7 @@ def lightning_indexer_v2_eager(
         score_dtype=score_dtype,
         selection_tiles=selection_tiles,
         sort_by_position=sort_by_position,
+        stable=False if prefix_query else None,
     )
     return result if candidate_topk_blocks > 0 else result[0]
 
