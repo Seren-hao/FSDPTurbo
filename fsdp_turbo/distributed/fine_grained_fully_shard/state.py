@@ -20,15 +20,14 @@ import torch
 from torch import nn
 from torch.distributed._composable_state import _insert_module_state
 from torch.distributed.device_mesh import _get_device_handle
+from torch.distributed.fsdp._fully_shard import _fsdp_common
 from torch.distributed.fsdp._fully_shard._fsdp_common import (
     TrainingState,
-    compiled_autograd_enabled,
     _cast_fp_tensor,
 )
 from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPCommContext
 from torch.distributed.fsdp._fully_shard._fsdp_state import (
     FSDPState as PyTorchFSDPState,
-    disable_if_config_true,
     logger,
     _register_group_forward_hooks,
 )
@@ -36,7 +35,22 @@ from torch.distributed.fsdp._fully_shard._fsdp_api import MixedPrecisionPolicy
 from torch.distributed.fsdp._fully_shard._fsdp_collectives import AllGatherResult
 from torch.utils._pytree import tree_map
 
+# PyTorch 2.15 replaced the 2.10/2.11 decorator with _dynamo_disable.
+# Drop the legacy import once all supported versions use _dynamo_disable.
+try:
+    from torch.distributed.fsdp._fully_shard._fsdp_state import disable_if_config_true
+except ImportError:
+    from torch.distributed.fsdp._fully_shard._fsdp_common import _dynamo_disable as disable_if_config_true
+
 from fsdp_turbo.distributed.fine_grained_fully_shard.utils import copy_fsdp_comm_ctx
+
+
+def should_log_fsdp_backward() -> bool:
+    """Keep the legacy FSDP guard and skip logging in traced backward hooks."""
+    compiled_autograd_enabled = getattr(_fsdp_common, "compiled_autograd_enabled", None)
+    if compiled_autograd_enabled is not None:
+        return not compiled_autograd_enabled()
+    return not torch.compiler.is_compiling()
 
 
 class AllGatherState(NamedTuple):
@@ -196,7 +210,7 @@ class FSDPState(PyTorchFSDPState):
         This is crucial for correctness when using multiple streams.
         """
 
-        if not compiled_autograd_enabled():
+        if should_log_fsdp_backward():
             logger.debug("FSDP::root_post_backward")
         with torch.profiler.record_function("FSDP::root_post_backward_callback"):
             for state in self._state_ctx.all_states:

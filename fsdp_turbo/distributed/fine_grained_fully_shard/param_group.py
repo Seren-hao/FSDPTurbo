@@ -24,7 +24,6 @@ import torch
 from torch.profiler import record_function
 from torch.distributed.fsdp._fully_shard._fsdp_common import (
     TrainingState,
-    compiled_autograd_enabled,
     _from_local_no_grad,
 )
 from torch.distributed.fsdp._fully_shard._fsdp_collectives import (
@@ -41,6 +40,7 @@ from torch.distributed.fsdp._fully_shard._fsdp_param_group import (
 from fsdp_turbo.distributed.fine_grained_fully_shard.state import (
     AllGatherState,
     ReduceScatterState,
+    should_log_fsdp_backward,
 )
 from fsdp_turbo.utils.inflight import InflightQueue
 from fsdp_turbo.utils.log import print_rank
@@ -203,7 +203,7 @@ class FSDPParamGroup(PyTorchFSDPParamGroup):
         AllReduce buffer, with reuse ordered after post-reduction processing.
         """
 
-        if not compiled_autograd_enabled():
+        if should_log_fsdp_backward():
             print_rank(logger.debug, self._with_fqn("FSDP::post_backward"))
         self._training_state = TrainingState.POST_BACKWARD
         with record_function(self._with_fqn("FSDP::post_backward_accumulate")):

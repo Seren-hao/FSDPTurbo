@@ -48,6 +48,7 @@ VP使用独立的`vdp/vfsdp/vp` mesh，可与专家并行共存。`FSDPTurbo`在
 - **开启条件**：`vocab_parallel_size > 1`且`vp_plan.apply_modules`非空时启用VP。只设置并行度或只指定模块时，会给出警告并沿用模型和普通FSDP的词表处理方式。
 - **并行度组合约束**：网格中VDP、V-FSDP与VP的乘积等于进程总数。省略V-FSDP时，VDP与VP的乘积必须为正且能整除进程总数。例如12个进程配置VP为4、VDP为2时无法划分，配置VDP为3时可推导出V-FSDP为1。显式设置V-FSDP时，网格按V-FSDP和VP的乘积推导VDP。
 - **与FSDP的关系**：VP模块不能被祖先FSDP单元接管，配置校验会自动处理模块归属，无需手动调整。
+- **分片策略**：V-FSDP沿用`fsdp_plan.fsdp_implementation`选择的实现。在PyTorch 2.15下，已验证的分片路径为默认的原生FSDP（`native`）。
 - **显存估算**：以~51B参数（bf16）的PLE表为例，`vp=8, vfsdp=1`时每卡约12.8GB参数量及对应优化器状态。
 
 VP按DTensor的`Shard(0)`切分词表，末尾分片可能较短或为空。权重与断点均使用原始词表行数，输入ID范围为`[0, num_embeddings)`。
