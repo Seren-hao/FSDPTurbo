@@ -307,12 +307,13 @@ class _NpuProjectionPool(ProjectionPoolResources):
         self.reduce_slots.tensor.zero_()
 
         # One pooled full-home per matrix shape. Every layer refills it from
-        # the FSDP2 parameter; there is no per-layer VMM home.
+        # the live parameter (efsdp>1 unsharded FSDP weight or efsdp=1 FP32
+        # master weight); there is no per-layer VMM home.
         self.gathered_home = None
         self.gathered_full_weight = None
         self.gathered_mapping = None
         self.gathered_gemm_weight = None
-        if runtime.fsdp_owned_weights:
+        if getattr(runtime, "uses_pooled_home", runtime.fsdp_owned_weights):
             self.gathered_home = _NpuChunk(
                 imports, [epn, out_features, in_features], torch.bfloat16, device, "gathered home"
             )
@@ -397,9 +398,9 @@ class _NpuProjection(ProjectionResources):
         self.pool = pool
         self._owns_home = True
         self.mapping = None
-        if runtime.fsdp_owned_weights:
+        if getattr(runtime, "uses_pooled_home", runtime.fsdp_owned_weights):
             if pool.gathered_home is None:
-                raise RuntimeError("MoonEP fsdp_owned_weights requires a pooled full-home buffer.")
+                raise RuntimeError("MoonEP pooled-home mirror requires a pooled full-home buffer.")
             # Alias the single pooled home. close() must not free it.
             self._owns_home = False
             self.home = None

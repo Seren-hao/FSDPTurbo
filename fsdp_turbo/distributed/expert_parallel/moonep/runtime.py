@@ -158,6 +158,24 @@ class MoonEPSymmetricProjection:
         epn = runtime.experts_per_rank
         start = runtime.rank * epn
         local_source = source.to_local() if isinstance(source, DTensor) else source[start : start + epn]
+        if getattr(runtime, "uses_pooled_home", False):
+            # efsdp=1 with FP32 master weights (e.g. model.dtype=auto): keep the
+            # expert parameter in FP32 on the accelerator so the optimizer updates
+            # FP32 masters while each layer refills the shared pooled BF16 VMM home.
+            target_device = self.resources.home_weight.device
+            if local_source.device.type == "meta":
+                master_local = torch.empty(local_source.shape, dtype=local_source.dtype, device=target_device)
+            elif local_source.device == target_device and local_source.is_contiguous():
+                master_local = local_source.detach()
+            else:
+                master_local = local_source.detach().to(device=target_device).contiguous()
+            if ep_mesh is not None:
+                local_dtensor = DTensor.from_local(master_local, ep_mesh, (Shard(0),), run_check=False)
+                self.parameter = torch.nn.Parameter(local_dtensor, requires_grad=source.requires_grad)
+            else:
+                self.parameter = torch.nn.Parameter(master_local, requires_grad=source.requires_grad)
+            return
+
         if local_source.device.type != "meta":
             self.resources.home_weight.copy_(local_source.detach())
             dist.barrier(group=runtime.group)
@@ -254,12 +272,22 @@ class MoonEPSymmetricProjection:
             home_grad = sync(home_grad)
         # The FP32 buffers are pooled across every layer with this matrix shape,
         # so the result has to be copied out before the next layer overwrites
-        # them. The cast to the parameter dtype does exactly that.
+        # them. Preserve FP32 master parameter dtype when mirroring FP32 weights;
+        # otherwise cast to the staged BF16 dtype.
         # Stays a plain local-shaped tensor on purpose. It is returned as the
         # gradient of ``parameter.to_local()``, whose own backward restores the
         # parameter's placements; handing back a DTensor here would instead be
         # checked against the local shape and rejected for being global-sized.
-        local_grad = home_grad.to(dtype=self._staged_dtype)
+        target_dtype = self._staged_dtype
+        if getattr(self.runtime, "uses_pooled_home", False):
+            param = self.module_parameter()
+            local = param.to_local() if isinstance(param, DTensor) else param
+            target_dtype = local.dtype
+        if home_grad.dtype != target_dtype:
+            local_grad = home_grad.to(dtype=target_dtype)
+        else:
+            local_grad = torch.empty(home_grad.shape, dtype=home_grad.dtype, device=home_grad.device)
+            local_grad.copy_(home_grad)
         factor = self.runtime.gradient_divide_factor
         if factor != 1.0:
             # After the cast rather than before it: the FP32 buffer is the wide
@@ -397,6 +425,7 @@ class MoonEPRuntime:
         gradient_divide_factor: float | None = None,
         edp_group=None,
         fsdp_owned_weights: bool = False,
+        pooled_home_weights: bool = False,
     ):
         # ``get_accelerator_name`` is FSDPTurbo's canonical detection and reports
         # "npu" for torch_npu builds, which ``torch.accelerator`` may surface as
@@ -412,8 +441,11 @@ class MoonEPRuntime:
         # ``None`` or size 1 leaves the already-verified ``edp==1`` path unchanged.
         self.edp_group = edp_group
         # efsdp>1: FSDP2 owns Parameter shards; MoonEP mirrors one pooled full-home.
-        # efsdp=1: per-layer VMM homes are the parameter payload.
+        # efsdp=1 + FP32 master weights (model.dtype=auto): parameters stay FP32
+        # and MoonEP mirrors them into one pooled BF16 VMM full-home per shape.
+        # efsdp=1 + BF16: per-layer VMM homes are the parameter payload.
         self.fsdp_owned_weights = bool(fsdp_owned_weights)
+        self.uses_pooled_home = bool(fsdp_owned_weights or pooled_home_weights)
         self.rank = dist.get_rank(group=group)
         self.size = dist.get_world_size(group=group)
         self.num_experts = int(num_experts)
@@ -467,6 +499,12 @@ class MoonEPRuntime:
                 "MoonEP FSDP2-mirror (efsdp>1): one pooled VMM full-home per matrix shape; "
                 "FSDP2 owns the parameter shards."
             )
+        elif self.uses_pooled_home:
+            logger.info(
+                "MoonEP FP32-master mirror (efsdp=1): one pooled BF16 VMM full-home per matrix shape; "
+                "module parameters stay FP32."
+            )
+            _install_vmm_home_to_empty_hook()
         else:
             logger.info("MoonEP efsdp=1: per-layer VMM homes are the parameter payload.")
             _install_vmm_home_to_empty_hook()
@@ -494,18 +532,28 @@ class MoonEPRuntime:
         dist.all_reduce(home_grad, op=dist.ReduceOp.SUM, group=group)
         return home_grad
 
-    def begin_expert_layer(self, gate_up: MoonEPSymmetricProjection, down: MoonEPSymmetricProjection) -> None:
+    def begin_expert_layer(
+        self,
+        gate_up: MoonEPSymmetricProjection,
+        down: MoonEPSymmetricProjection,
+        buffer=None,
+    ) -> None:
         """Refill this layer's homes before GEMM or SHMEM prefetch.
 
-        efsdp>1 copies the FSDP-unsharded parameter into the pooled home.
-        efsdp=1 does not copy: the parameter storage is the VMM home, and
-        ``to_empty`` is skipped for that storage so ``init_weights`` writes it
-        directly. Forward and backward share this path.
+        Pooled-home paths (efsdp>1 or efsdp=1 with FP32 master weights) copy the
+        live parameter (cast to BF16 if needed) into the pooled home, then issue a
+        cross-rank rendezvous when ``buffer`` is supplied so peers cannot prefetch
+        a rank's home before its refill completes.
+        efsdp=1 with BF16 weights does not copy: the parameter storage is the VMM
+        home, and ``to_empty`` is skipped for that storage so ``init_weights``
+        writes it directly. Forward and backward share this path.
         """
-        if not self.fsdp_owned_weights:
+        if not (self.fsdp_owned_weights or getattr(self, "uses_pooled_home", False)):
             return
         gate_up.refill_home_from_parameter()
         down.refill_home_from_parameter()
+        if buffer is not None:
+            self.backend.rendezvous_before_reduce(self, buffer)
 
     def register_hidden_size(self, hidden_size: int) -> None:
         hidden_size = int(hidden_size)
@@ -563,7 +611,7 @@ class MoonEPRuntime:
             source,
             self.size,
             self.backend.device_type,
-            allow_fp32=self.fsdp_owned_weights,
+            allow_fp32=self.uses_pooled_home,
         )
         projection = MoonEPSymmetricProjection(self, role, source, ep_mesh, transposed)
         self._projections.append(projection)
@@ -702,8 +750,9 @@ def _validate_projection_source(
 ) -> None:
     """Reject expert weights MoonEP's kernels cannot consume.
 
-    ``allow_fp32`` is the efsdp>1 path: FSDP may still hold an FP32 master while
-    the BF16 VMM mirror is filled by ``refill_home_from_parameter``.
+    ``allow_fp32`` is enabled on pooled-home mirror paths (efsdp>1 or efsdp=1
+    with FP32 master weights, e.g. ``model.dtype=auto``): the parameter stays in
+    FP32 while the BF16 VMM mirror is filled by ``refill_home_from_parameter``.
     """
     payload = tensor.to_local() if isinstance(tensor, DTensor) else tensor
     if payload.device.type == "meta":

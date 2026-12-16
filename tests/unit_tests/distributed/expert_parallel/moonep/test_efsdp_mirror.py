@@ -225,3 +225,133 @@ def test_fsdp_mirror_keeps_the_module_parameters():
     assert module.down_proj is down_param
     assert bound == [("gate_up", module, "gate_up_proj"), ("down", module, "down_proj")]
     assert module._moonep_gate_up.parameter is gate_up_param
+
+
+def test_efsdp1_fp32_master_keeps_fp32_parameter_and_materializes_meta():
+    home = torch.zeros(2, 128, 128, dtype=torch.bfloat16)
+    runtime = SimpleNamespace(
+        fsdp_owned_weights=False,
+        uses_pooled_home=True,
+        experts_per_rank=2,
+        rank=0,
+        group=None,
+        get_projection_pool=lambda *_args: object(),
+        backend=SimpleNamespace(create_projection=lambda *_args: SimpleNamespace(home_weight=home)),
+    )
+    meta_source = torch.nn.Parameter(torch.empty(4, 128, 128, dtype=torch.float32, device="meta"))
+    proj_meta = MoonEPSymmetricProjection(runtime, "down", meta_source, ep_mesh=None)
+    assert proj_meta.parameter.dtype == torch.float32
+    assert proj_meta.parameter.device == home.device
+    assert proj_meta.parameter.shape == (2, 128, 128)
+    assert proj_meta.parameter.data_ptr() != home.data_ptr()
+
+    cpu_source = torch.nn.Parameter(torch.full((4, 128, 128), 2.5, dtype=torch.float32))
+    proj_cpu = MoonEPSymmetricProjection(runtime, "down", cpu_source, ep_mesh=None)
+    assert proj_cpu.parameter.dtype == torch.float32
+    torch.testing.assert_close(proj_cpu.parameter.detach(), cpu_source[:2].detach())
+    proj_cpu.refill_home_from_parameter()
+    torch.testing.assert_close(home.float(), torch.full_like(home, 2.5, dtype=torch.float32))
+
+
+def test_efsdp1_fp32_master_finish_gradient_syncs_keeps_fp32_and_divides():
+    projection, home_grad, _, synced = _projection(False, param_dtype=torch.float32, factor=8.0)
+    projection.runtime.uses_pooled_home = True
+    result = projection.finish_gradient(buffer=None, plan=None)
+    assert len(synced) == 1
+    assert result.dtype == torch.float32
+    assert result.data_ptr() != home_grad.data_ptr()
+    torch.testing.assert_close(result, home_grad / 8.0)
+
+
+def test_begin_expert_layer_refills_and_rendezvouses_when_buffer_is_given():
+    events = []
+    runtime = MoonEPRuntime.__new__(MoonEPRuntime)
+    runtime.fsdp_owned_weights = False
+    runtime.uses_pooled_home = True
+    runtime.backend = SimpleNamespace(
+        rendezvous_before_reduce=lambda rt, buf: events.append(("rendezvous", rt is runtime, buf))
+    )
+    gate_up = SimpleNamespace(role="gate_up", refill_home_from_parameter=lambda: events.append("gate_up"))
+    down = SimpleNamespace(role="down", refill_home_from_parameter=lambda: events.append("down"))
+    sentinel_buf = object()
+
+    MoonEPRuntime.begin_expert_layer(runtime, gate_up, down, buffer=sentinel_buf)
+    assert events == ["gate_up", "down", ("rendezvous", True, sentinel_buf)]
+
+    events.clear()
+    MoonEPRuntime.begin_expert_layer(runtime, gate_up, down)
+    assert events == ["gate_up", "down"]
+
+
+def test_efsdp1_pooled_mirror_binds_module_parameters():
+    module = torch.nn.Module()
+    module.gate_up_proj = torch.nn.Parameter(torch.zeros(4, 512, 512, dtype=torch.float32))
+    module.down_proj = torch.nn.Parameter(torch.zeros(4, 512, 256, dtype=torch.float32))
+    module.hidden_dim = 512
+    module.num_global_experts = 4
+    module.act_fn = torch.nn.SiLU()
+    bound = []
+
+    def distribute(role, source, _mesh, _transposed):
+        replacement = torch.nn.Parameter(torch.zeros_like(source[:2]))
+        return SimpleNamespace(
+            role=role,
+            parameter=replacement,
+            bind_module_parameter=lambda owner, name, role=role: bound.append((role, owner, name)),
+        )
+
+    runtime = SimpleNamespace(
+        fsdp_owned_weights=False,
+        uses_pooled_home=True,
+        register_hidden_size=lambda _hidden: None,
+        distribute_projection=distribute,
+    )
+    parallelize_moonep_module(module, runtime, ep_mesh=None)
+    assert bound == [("gate_up", module, "gate_up_proj"), ("down", module, "down_proj")]
+    assert module.gate_up_proj.dtype == torch.float32
+    assert module.down_proj.dtype == torch.float32
+
+
+def test_cuda_backend_rejects_efsdp1_fp32_pooled_mirror():
+    runtime = SimpleNamespace(fsdp_owned_weights=False, uses_pooled_home=True)
+    with pytest.raises(RuntimeError, match="Ascend backend only"):
+        _CudaProjection(None, runtime, None, 128, 128)
+
+
+@pytest.mark.parametrize("weight_dtype,expected_pooled", [(torch.bfloat16, False), (torch.float32, True)])
+def test_parallelize_moonep_model_enables_pooled_home_for_fp32_efsdp1(monkeypatch, weight_dtype, expected_pooled):
+    import fsdp_turbo.distributed.expert_parallel.moonep.dispatcher as dispatcher_mod
+    import fsdp_turbo.distributed.expert_parallel.moonep.gate_debug as gate_debug_mod
+
+    captured = {}
+
+    class _FakeRuntime:
+        def __init__(self, *args, **kwargs):
+            captured.update(kwargs)
+            self.num_experts = args[2]
+            self.fsdp_owned_weights = kwargs["fsdp_owned_weights"]
+            self.uses_pooled_home = kwargs["pooled_home_weights"]
+
+        def finalize(self):
+            captured["finalized"] = True
+
+    monkeypatch.setattr(dispatcher_mod, "MoonEPRuntime", _FakeRuntime)
+    monkeypatch.setattr(dispatcher_mod, "parallelize_moonep_module", lambda *_a, **_kw: None)
+    monkeypatch.setattr(gate_debug_mod, "attach_gate_debug", lambda *_a, **_kw: None)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 4)
+
+    module = torch.nn.Module()
+    module.gate_up_proj = torch.nn.Parameter(torch.zeros(4, 256, 128, dtype=weight_dtype))
+    module.down_proj = torch.nn.Parameter(torch.zeros(4, 128, 128, dtype=weight_dtype))
+    module.num_global_experts = 4
+    root = torch.nn.Module()
+    root.experts = module
+
+    fake_mesh = SimpleNamespace(get_group=lambda: object())
+    plan = SimpleNamespace(fixed_router=False, gradient_divide_factor=4.0, moonep_config=None)
+    dispatcher_mod.parallelize_moonep_model(root, [module], fake_mesh, plan, edp_mesh=None)
+
+    assert captured["fsdp_owned_weights"] is False
+    assert captured["pooled_home_weights"] is expected_pooled
+    assert captured["gradient_divide_factor"] == 4.0
+    assert captured["finalized"] is True

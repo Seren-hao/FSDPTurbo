@@ -225,7 +225,7 @@ class _MoonEPDownAndCombine(torch.autograd.Function):
         # Refill this layer's pooled VMM home before the backward reads it.
         # The next layer overwrote the single shared home during the forward.
         trace(state.runtime, "combine.backward enter")
-        state.runtime.begin_expert_layer(ctx.peer_projection, ctx.projection)
+        state.runtime.begin_expert_layer(ctx.peer_projection, ctx.projection, buffer=state.buffer)
         weight = ctx.projection.gemm_weight
 
         # Queued early so the gate_up copy overlaps this GEMM.

@@ -24,6 +24,7 @@ from __future__ import annotations
 import types
 
 import torch
+from torch.distributed.tensor import DTensor
 
 from fsdp_turbo.distributed.expert_parallel.moonep.autograd import (
     moonep_dispatch,
@@ -149,6 +150,9 @@ def parallelize_moonep_module(module, runtime: MoonEPRuntime, ep_mesh, fixed_rou
     else:
         module.register_parameter("gate_up_proj", gate_up.parameter)
         module.register_parameter("down_proj", down.parameter)
+        if getattr(runtime, "uses_pooled_home", False):
+            gate_up.bind_module_parameter(module, "gate_up_proj")
+            down.bind_module_parameter(module, "down_proj")
     # Resource holders are deliberately neither modules nor buffers, so they do
     # not alter state_dict content or optimizer parameter discovery.
     object.__setattr__(module, "_moonep_runtime", runtime)
@@ -247,8 +251,9 @@ def get_moonep_experts_forward_fn(runtime: MoonEPRuntime, fixed_router=False):
         )
         # Both prefetches are queued behind the dispatch on the communication
         # stream; only the gate_up copy is waited on before the first GEMM.
-        # efsdp>1 refills the pooled VMM home from the unsharded FSDP parameter.
-        runtime.begin_expert_layer(self._moonep_gate_up, self._moonep_down)
+        # Pooled-home modes (efsdp>1 or efsdp=1 FP32 masters) refill the BF16
+        # VMM home from the live parameter and rendezvous before peer prefetch.
+        runtime.begin_expert_layer(self._moonep_gate_up, self._moonep_down, buffer=call.buffer)
         call.start_prefetch(self._moonep_gate_up)
         call.start_prefetch(self._moonep_down)
 
@@ -286,6 +291,18 @@ def parallelize_moonep_model(modules, ep_modules, ep_mesh, plan, edp_mesh=None):
     ep_size = dist.get_world_size(ep_mesh.get_group())
     edp_size = dist.get_world_size(edp_mesh.get_group()) if edp_mesh is not None else 1
     fsdp_owned_weights = dist.get_world_size() // (ep_size * edp_size) > 1
+    has_fp32_weights = False
+    for module in ep_modules:
+        for attr in ("gate_up_proj", "down_proj"):
+            param = getattr(module, attr, None)
+            if isinstance(param, torch.Tensor):
+                payload = param.to_local() if isinstance(param, DTensor) else param
+                if payload.dtype == torch.float32:
+                    has_fp32_weights = True
+                    break
+        if has_fp32_weights:
+            break
+    pooled_home_weights = fsdp_owned_weights or has_fp32_weights
     attach_gate_debug(modules, ep_modules, ep_mesh.get_group(), plan)
     runtime = None
     for module in ep_modules:
@@ -309,6 +326,7 @@ def parallelize_moonep_model(modules, ep_modules, ep_mesh, plan, edp_mesh=None):
                 gradient_divide_factor=divide,
                 edp_group=edp_group,
                 fsdp_owned_weights=fsdp_owned_weights,
+                pooled_home_weights=pooled_home_weights,
             )
             object.__setattr__(modules, "_moonep_runtime", runtime)
         elif runtime.num_experts != module.num_global_experts:
