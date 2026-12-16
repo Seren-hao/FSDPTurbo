@@ -11,6 +11,7 @@ from transformers import PreTrainedTokenizerFast
 
 from fsdp_turbo.models.deepseek.deepseek_v41 import (
     DeepSeekV41Processor,
+    OversizedDocumentError,
     build_deepseek_v41_model_args,
     prepare_deepseek_v41_tokenizer,
 )
@@ -113,18 +114,18 @@ def main():
         for line_number, document in iter_documents(input_path):
             try:
                 length = expanded_aligned_length(document, processor, alignment, args.max_seq_length)
-            except ValueError as error:
-                if args.oversized_document_policy != "skip" or "exceeds max_seq_length" not in str(error):
+                if length > args.max_seq_length:
+                    raise OversizedDocumentError(
+                        f"Document from line {line_number} expands to {length} tokens, "
+                        f"exceeding max_seq_length={args.max_seq_length}."
+                    )
+            except OversizedDocumentError as error:
+                if args.oversized_document_policy != "skip":
                     raise
                 skipped_oversized_documents += 1
                 if skipped_oversized_documents <= 10:
                     print(f"[WARN] skip oversized document from line {line_number}: {error}")
                 continue
-            if length > args.max_seq_length:
-                raise ValueError(
-                    f"Document from line {line_number} expands to {length} tokens, "
-                    f"exceeding max_seq_length={args.max_seq_length}."
-                )
             reached_document_limit = (
                 args.max_documents_per_pack > 0 and len(current_documents) >= args.max_documents_per_pack
             )

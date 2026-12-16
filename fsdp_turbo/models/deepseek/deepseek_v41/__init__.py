@@ -24,7 +24,7 @@ from .adapter import (
 )
 from .experts import DeepSeekV41Experts
 from .mhc import MHCPost, MHCPre
-from .processor import DeepSeekV41Processor, prepare_deepseek_v41_tokenizer
+from .processor import DeepSeekV41Processor, OversizedDocumentError, prepare_deepseek_v41_tokenizer
 from .image_processor import ImageInput
 from .state_dict_adapter import (
     DeepSeekV41StateDictAdapter,
@@ -40,6 +40,7 @@ __all__ = [
     "DeepSeekV41Processor",
     "DeepSeekV41StateDictAdapter",
     "ImageInput",
+    "OversizedDocumentError",
     "build_deepseek_v41_model",
     "build_deepseek_v41_model_args",
     "initialize_deepseek_v41_model",

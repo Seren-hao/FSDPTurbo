@@ -101,6 +101,10 @@ def _response_start(prompt, tokens, image_inputs, tokenizer):
     )
 
 
+class OversizedDocumentError(ValueError):
+    """A document exceeds the token budget after multimodal processing or alignment."""
+
+
 def _truncate_vl_example(prompt, tokens, token_types, image_inputs, tokenizer, max_seq_length):
     """Apply the SFT token budget without splitting a DeepSeek image span."""
     if max_seq_length <= 0:
@@ -126,7 +130,7 @@ def _truncate_vl_example(prompt, tokens, token_types, image_inputs, tokenizer, m
 
     minimum_target = int(target_len > 0)
     if len(protected) + minimum_target > max_seq_length:
-        raise ValueError(
+        raise OversizedDocumentError(
             "DeepSeek-V4.1 image spans and chat delimiters exceed max_seq_length; "
             "reduce the number or size of images, or increase max_seq_length."
         )
