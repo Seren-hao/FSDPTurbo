@@ -14,12 +14,12 @@
 """Centralized environment access used by distributed startup and feature flags."""
 
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import torch.distributed as dist
 
 _TRUE = frozenset({"1", "true", "yes", "on"})
-
-SKIP_MOE_PAD_TOKENS = os.environ.get("SKIP_MOE_PAD_TOKENS", "0") == "1"
 
 
 def get_local_rank() -> int:
@@ -51,4 +51,39 @@ def env_flag(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in _TRUE
 
 
-__all__ = ["env_flag", "get_local_rank", "get_world_size", "sparse_flash_mla_validation_enabled"]
+__all__ = [
+    "deepep_shmem_endpoint",
+    "env_flag",
+    "get_local_rank",
+    "get_master_addr",
+    "get_skip_moe_pad_tokens",
+    "get_world_size",
+    "sparse_flash_mla_validation_enabled",
+]
+
+
+def get_master_addr() -> str | None:
+    """Read the existing torchrun master address, or None outside that launcher."""
+    return os.environ.get("MASTER_ADDR")
+
+
+@contextmanager
+def deepep_shmem_endpoint(endpoint: str) -> Iterator[None]:
+    """Expose the resolved endpoint during DeepEP construction and restore it on exit."""
+    key = "DEEPEP_SHMEM_ENDPOINT"
+    previous = os.environ.get(key)
+    if previous is not None and previous != endpoint:
+        raise ValueError("DEEPEP_SHMEM_ENDPOINT conflicts with mega_moe_endpoint.")
+    os.environ[key] = endpoint
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = previous
+
+
+def get_skip_moe_pad_tokens() -> bool:
+    """Read the existing EP padding-skip switch without backend imports."""
+    return os.environ.get("SKIP_MOE_PAD_TOKENS", "0") == "1"

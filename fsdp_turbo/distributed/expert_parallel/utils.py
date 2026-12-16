@@ -156,29 +156,34 @@ def pop_dispatch_splits(
     return cache.pop()
 
 
-def normalize_expert_args(top_k_index, top_k_weights):
-    """
-    Ensure top_k_index is integer tensor (indices) and top_k_weights is float tensor (weights).
-    Swap if necessary and adjust dimensions if needed.
+def normalize_expert_args(
+    top_k_index: torch.Tensor, top_k_weights: torch.Tensor, *, num_tokens: int | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return indices and selected weights, accepting either argument order.
 
-    Args:
-        top_k_index: Tensor that could be either indices or weights
-        top_k_weights: Tensor that could be either weights or indices
-
-    Returns:
-        (correct_top_k_index, correct_top_k_weights)
+    Pass num_tokens to align batched routes with flattened hidden states before
+    fixed routing. Without it, preserve the input layout.
     """
-    # Swap if top_k_index is floating point (actually weights)
     if torch.is_floating_point(top_k_index):
         top_k_index, top_k_weights = top_k_weights, top_k_index
 
-    # Ensure weights have the same shape as indices
+    if num_tokens is not None:
+        top_k_index = _as_token_rows(top_k_index, num_tokens)
+        top_k_weights = _as_token_rows(top_k_weights, num_tokens)
+
     if top_k_weights.size() != top_k_index.size():
-        # Gather weights using indices (assume top_k_weights has shape [batch_size, num_experts])
-        # and top_k_index has shape [batch_size, top_k]
         top_k_weights = top_k_weights.gather(1, top_k_index)
 
     return top_k_index, top_k_weights
+
+
+def _as_token_rows(routes, num_tokens):
+    if routes.ndim == 2 and routes.shape[0] == num_tokens:
+        return routes
+    if num_tokens == 0:
+        # Empty ranks cannot infer top-k from reshape(0, -1).
+        return routes.unsqueeze(-1) if routes.ndim == 1 else routes.flatten(0, -2)
+    return routes.reshape(num_tokens, -1)
 
 
 def fixed_router_for_debug(top_k_index: torch.Tensor, top_k_weights: torch.Tensor, num_global_experts: int):

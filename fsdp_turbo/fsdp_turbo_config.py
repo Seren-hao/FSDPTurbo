@@ -34,6 +34,11 @@ from fsdp_turbo.memory.op_replay.op_replay import OpReplayScopeConfig
 from fsdp_turbo.memory.swap.swap_manager import SwapPlanConfig
 from fsdp_turbo.memory.swap.quantizer import QUANTIZERS, Fp8BlockwiseQuantizer
 from fsdp_turbo.ops.quantize import fp8_payload_quant_supported
+from fsdp_turbo.distributed.expert_parallel.mega_moe.dispatcher import (
+    validate_mega_moe_endpoint,
+    validate_mega_moe_ep_size,
+)
+from fsdp_turbo.utils.env import get_skip_moe_pad_tokens
 from fsdp_turbo.ops.registry import BACKEND_PRIORITY
 from fsdp_turbo.ops.config import OpsConfig, OpsPolicyConfig
 
@@ -488,10 +493,14 @@ class EPPlanConfig:
     """Configuration for Expert Parallelism (EP) plan for MoE models."""
 
     apply_modules: List[str] = field(default_factory=list)
-    dispatcher: Union[Literal["all2all", "allgather", "mc2", "domino", "chunkmoe", "moonep"], Callable, str] = "all2all"
+    dispatcher: Union[
+        Literal["all2all", "allgather", "mc2", "domino", "chunkmoe", "moonep", "mega_moe"], Callable, str
+    ] = "all2all"
     fixed_router: bool = False
     apply_efsdp_modules: List[str] = field(default_factory=list)
     enable_efsdp_prefetch: bool = True
+    mega_moe_redispatch: bool = False
+    mega_moe_endpoint: Optional[str] = None
     moonep_config: Optional[MoonEPConfig] = None
     router_debug: Optional[KimiRouterDebugConfig] = None
     # Gradient divide factor for expert HSDP. When unset (None) it is
@@ -1395,6 +1404,18 @@ class FSDPTurboConfig:
                 if size != 1:
                     raise ValueError(f"KDA state context parallelism requires {requirement}; got {size}.")
 
+    def validate_mega_moe_config(self) -> None:
+        """Validate BF16 dispatcher bounds before model construction."""
+        plan = self.distributed.ep_plan
+        if get_skip_moe_pad_tokens():
+            raise ValueError('MegaMOE does not support SKIP_MOE_PAD_TOKENS.')
+        if not plan.apply_modules:
+            raise ValueError('MegaMOE requires explicit expert modules.')
+        validate_mega_moe_ep_size(self.distributed.expert_parallel_size)
+        if plan.mega_moe_endpoint is None:
+            plan.mega_moe_endpoint = 'tcp://auto:29742'
+        validate_mega_moe_endpoint(plan.mega_moe_endpoint)
+
     def validate_ep_config(self) -> None:
         """expert parallelize plan
 
@@ -1402,7 +1423,7 @@ class FSDPTurboConfig:
             distributed=DistributedConfig(
                 ep_plan=EPPlanConfig(
                     apply_modules: ['*mlp.experts*'],
-                    dispatcher: 'all2all', 'mc2', 'domino', 'allgather', 'chunkmoe', 'moonep',
+                    dispatcher: 'all2all', 'mc2', 'domino', 'allgather', 'chunkmoe', 'moonep', 'mega_moe',
                                 'custom_ep_forward_eager', 'custom_ep_forward_fused'
                 )
             )
@@ -1418,15 +1439,21 @@ class FSDPTurboConfig:
         if not isinstance(enable_efsdp_prefetch, bool):
             raise ValueError("distributed.ep_plan.enable_efsdp_prefetch must be boolean.")
         dispatcher = self.distributed.ep_plan.dispatcher
+        if not isinstance(self.distributed.ep_plan.mega_moe_redispatch, bool):
+            raise ValueError("mega_moe_redispatch must be boolean.")
+        if self.distributed.ep_plan.mega_moe_redispatch and dispatcher != "mega_moe":
+            raise ValueError("mega_moe_redispatch requires dispatcher=mega_moe.")
         if not (
             callable(dispatcher)
             or isinstance(dispatcher, str)
             and (
-                dispatcher in ("all2all", "allgather", "chunkmoe", "mc2", "domino", "moonep")
+                dispatcher in ("all2all", "allgather", "chunkmoe", "mc2", "domino", "moonep", "mega_moe")
                 or dispatcher.startswith("custom_")
             )
         ):
             raise ValueError(f"Unsupported distributed.ep_plan.dispatcher: {dispatcher}")
+        if dispatcher == "mega_moe":
+            self.validate_mega_moe_config()
         if self.distributed.ep_plan.gradient_divide_factor is None:
             # Divide across all expert mesh dims (edp * efsdp * ep). torchrun
             # sets WORLD_SIZE; fall back to 1 for non-distributed runs.

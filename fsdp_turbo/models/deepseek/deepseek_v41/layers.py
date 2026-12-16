@@ -15,6 +15,7 @@
 """Base layers, MoE and hyper-connection decoder layers for DeepSeek-V4.1."""
 
 import math
+from collections.abc import Callable, Iterator
 from functools import lru_cache
 
 import torch
@@ -297,53 +298,66 @@ class MoE(nn.Module):
         shape = x.size()
         x = x.view(-1, self.dim)
         weights, indices = self.gate(x, None if image_mask is None else image_mask.flatten())
-        routed_output = self.experts(x, indices, weights)
-        # Match the reference accumulation: routed experts are accumulated in
-        # FP32, the shared expert is added in FP32, and only the complete MoE
-        # result is converted back to the residual-stream dtype.
-        if shared_expert_chunk_size and x.shape[0] > shared_expert_chunk_size:
-            # ChunkMoE covers routed experts only; recompute shared SwiGLU tiles in backward.
-            output_chunks = []
-            for start in range(0, x.shape[0], shared_expert_chunk_size):
-                end = start + shared_expert_chunk_size
-                shared_output = checkpoint(
-                    self.shared_experts,
-                    x[start:end],
-                    use_reentrant=False,
-                    preserve_rng_state=False,
-                )
-                output_chunks.append((routed_output[start:end].float() + shared_output.float()).to(x.dtype))
-            return torch.cat(output_chunks, dim=0).view(shape)
-        output = routed_output.float() + self.shared_experts(x).float()
-        return output.type_as(x).view(shape)
+        return self._run_experts(x, indices, weights, shared_expert_chunk_size).view(shape)
+
+    def _run_experts(
+        self, x: torch.Tensor, indices: torch.Tensor, weights: torch.Tensor, chunk_size: int
+    ) -> torch.Tensor:
+        routed = self.experts(x, indices, weights)
+        if chunk_size and x.shape[0] > chunk_size:
+            # Accumulate each tile separately to avoid a full-size FP32 temporary.
+            shared = _shared_chunks(self.shared_experts, x, chunk_size)
+            return torch.cat(
+                [
+                    (route.float() + tile.float()).to(x.dtype)
+                    for route, tile in zip(routed.split(chunk_size), shared, strict=True)
+                ]
+            )
+        return (routed.float() + self.shared_experts(x).float()).to(x.dtype)
+
+
+def _shared_chunks(expert: Expert, x: torch.Tensor, chunk_size: int) -> Iterator[torch.Tensor]:
+    for chunk in x.split(chunk_size):
+        yield checkpoint(expert, chunk, use_reentrant=False, preserve_rng_state=False)
+
+
+class _SharedExpertOverlap:
+    """One forward's shared expert, scheduled as a full call or two projections."""
+
+    def __init__(self, expert: Expert, x: torch.Tensor, chunk_size: int) -> None:
+        self.expert = expert
+        self.x = x
+        self.chunk_size = chunk_size
+        self.output: torch.Tensor
+        self._inputs: tuple[torch.Tensor, torch.Tensor]
+
+    def __call__(self, input_transform: Callable[[torch.Tensor], torch.Tensor] | None = None) -> torch.Tensor:
+        x = self.x if input_transform is None else input_transform(self.x)
+        if self.chunk_size and x.shape[0] > self.chunk_size:
+            self.output = torch.cat(list(_shared_chunks(self.expert, x, self.chunk_size)))
+        else:
+            self.output = self.expert(x)
+        return self.output
+
+    def project(self) -> None:
+        """Run gate and up projections during dispatch."""
+        self._inputs = self.expert.input_projections(self.x)
+
+    def finish(self) -> None:
+        """Run activation and the down projection during combine."""
+        self.output = self.expert.output_projection(*self._inputs, self.x.dtype)
+        del self._inputs
 
 
 class SharedExpertOverlapMoE(MoE):
-    """Overlap shared computation with ChunkMoE dispatch and combine."""
+    """Let the expert dispatcher schedule the shared branch."""
 
-    def forward(
-        self, x: torch.Tensor, image_mask: torch.Tensor | None = None, *, shared_expert_chunk_size: int = 0
+    def _run_experts(
+        self, x: torch.Tensor, indices: torch.Tensor, weights: torch.Tensor, chunk_size: int
     ) -> torch.Tensor:
-        """Merge routed and shared outputs without explicit dtype conversions."""
-        shape = x.size()
-        x = x.view(-1, self.dim)
-        weights, indices = self.gate(x, None if image_mask is None else image_mask.flatten())
-        shared_inputs = (None, None)
-        shared_output = None
-
-        def project_shared():
-            nonlocal shared_inputs
-            shared_inputs = self.shared_experts.input_projections(x)
-
-        def finish_shared():
-            nonlocal shared_inputs, shared_output
-            shared_output = self.shared_experts.output_projection(*shared_inputs, x.dtype)
-            shared_inputs = (None, None)
-
-        routed_output = self.experts(
-            x, indices, weights, dispatch_overlap=project_shared, combine_overlap=finish_shared
-        )
-        return (routed_output + shared_output).view(shape)
+        shared = _SharedExpertOverlap(self.shared_experts, x, chunk_size)
+        routed = self.experts(x, indices, weights, shared_expert=shared)
+        return (routed + shared.output).to(x.dtype)
 
 
 class Block(nn.Module):

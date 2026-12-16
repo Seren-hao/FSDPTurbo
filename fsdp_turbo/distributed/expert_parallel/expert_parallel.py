@@ -11,10 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from __future__ import annotations
+
 import logging
 import types
 from functools import partial
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 import torch
 from torch.distributed import DeviceMesh
@@ -33,6 +35,11 @@ from fsdp_turbo.distributed.expert_parallel.dispatcher_mc2 import mc2_experts_fo
 from fsdp_turbo.distributed.expert_parallel.domino_dispatcher import get_domino_experts_forward_fn
 from fsdp_turbo.distributed.expert_parallel.dispatcher_chunkmoe import chunkmoe_experts_forward_fn
 from fsdp_turbo.distributed.expert_parallel.dispatcher_all_gather import all_gather_experts_forward_fn
+from fsdp_turbo.distributed.expert_parallel.mega_moe.dispatcher import (
+    init_mega_moe_layer,
+    mega_moe_experts_forward_fn,
+    prepare_mega_moe,
+)
 from fsdp_turbo.distributed.expert_parallel.utils import (
     DISPATCH_SPLIT_POLICY_ATTR,
     DispatchSplitPolicy,
@@ -40,10 +47,13 @@ from fsdp_turbo.distributed.expert_parallel.utils import (
     normalize_expert_args,
     record_last_expert_a2a_event,
 )
-from fsdp_turbo.fsdp_turbo_config import EPPlanConfig
 from fsdp_turbo.utils.log import print_rank
 from fsdp_turbo.utils.str_match import module_name_match
-from fsdp_turbo.utils.env import SKIP_MOE_PAD_TOKENS
+from fsdp_turbo.utils.env import get_skip_moe_pad_tokens
+
+if TYPE_CHECKING:
+    from fsdp_turbo.distributed.expert_parallel.mega_moe.runtime import SharedExpertCallback
+    from fsdp_turbo.fsdp_turbo_config import EPPlanConfig
 
 logger = logging.getLogger(__name__)
 
@@ -57,76 +67,76 @@ def expert_parallelize_modules(
     *,
     quantization_options: dict[str, object] | None = None,
 ) -> torch.nn.Module:
-    """Shard experts and install EP transport, using the plan's split-cache settings by default."""
+    """Shard experts and bind their EP forward methods in place.
+
+    All EP ranks must initialize the same layers in the same order.
+    """
     ep_modules = get_ep_modules(modules, plan)
-
-    if dispatch_split_policy is None:
-        dispatch_split_policy = DispatchSplitPolicy(
-            enabled=plan.reuse_dispatch_splits,
-            cache_cap=getattr(plan, "dispatch_split_cache_cap", 8),
-        )
-
     ep_group = ep_mesh.get_group()
-    ep_rank = torch.distributed.get_rank(ep_group)
-    ep_size = torch.distributed.get_world_size(ep_group)
-
-    for module in ep_modules:
-        quant_config = getattr(module, "_quant_config", None)
-        if quant_config is not None:
-            inject_quant_ep_callbacks(
-                quant_config,
-                quantization_options,
-                dispatch_preprocess,
-                alltoall_dispatch,
-                alltoall_combine,
-                fixed_router_for_debug,
+    use_mega_moe = plan.dispatcher == "mega_moe"
+    if use_mega_moe:
+        prepare_mega_moe(modules, ep_modules, ep_group, plan, device_type=ep_mesh.device_type)
+    else:
+        ep_rank = torch.distributed.get_rank(ep_group)
+        ep_size = torch.distributed.get_world_size(ep_group)
+        if dispatch_split_policy is None:
+            dispatch_split_policy = DispatchSplitPolicy(
+                enabled=plan.reuse_dispatch_splits,
+                cache_cap=getattr(plan, "dispatch_split_cache_cap", 8),
             )
-        # calculate local experts id
-        module.num_global_experts = len(module) if not hasattr(module, 'num_experts') else module.num_experts
-        if module.num_global_experts % ep_size != 0:
-            raise AssertionError(
-                f'Number of experts({module.num_global_experts}) is not divisible by ep size({ep_size}).'
-            )
-        module.num_local_experts = module.num_global_experts // ep_size
-        local_expert_indices_offset = ep_rank * module.num_local_experts
-        module.local_expert_indices = [local_expert_indices_offset + i for i in range(module.num_local_experts)]
-        module.expert_ids_per_ep_rank = torch.arange(
-            module.num_global_experts,
-            dtype=torch.int32,
-            device=ep_mesh.device_type,
-        ).remainder(module.num_local_experts)
 
-        setattr(module, DISPATCH_SPLIT_POLICY_ATTR, dispatch_split_policy)
+    for layer, module in enumerate(ep_modules):
+        if use_mega_moe:
+            init_mega_moe_layer(modules, module, layer)
+        else:
+            _init_quant_callbacks(module, quantization_options)
+            _init_expert_ids(module, ep_rank, ep_size, ep_mesh.device_type, dispatch_split_policy)
 
         if plan.enable_ep_balance:
             initialize_ep_balance(module, ep_group, plan.max_dup_experts_num)
 
-    if plan.dispatcher == "moonep":
-        from fsdp_turbo.distributed.expert_parallel.moonep import parallelize_moonep_model
-
-        for module in ep_modules:
-            distribute_experts_module(module, ep_mesh)
-        parallelize_moonep_model(
-            modules,
-            ep_modules,
-            ep_mesh,
-            plan,
-            edp_mesh=edp_mesh,
-        )
-        return modules
-
+    use_moonep = plan.dispatcher == "moonep"
     for module in ep_modules:
         distribute_experts_module(module, ep_mesh)
-        # Select the complete EP forward explicitly through the dispatcher plan.
-        # replace forward with ep forward
-        experts_forward_fn = get_experts_forward_fn(
-            ep_group=ep_group, ep_plan=plan, dispatcher=plan.dispatcher, module=module
-        )
-        module.forward = types.MethodType(experts_forward_fn, module)
+        if not use_moonep:
+            forward = get_experts_forward_fn(ep_group, plan, dispatcher=plan.dispatcher, module=module)
+            module.forward = types.MethodType(forward, module)
+
+    if use_moonep:
+        from fsdp_turbo.distributed.expert_parallel.moonep import parallelize_moonep_model
+
+        parallelize_moonep_model(modules, ep_modules, ep_mesh, plan, edp_mesh=edp_mesh)
     return modules
 
 
-def get_ep_modules(modules: torch.nn.Module, plan: EPPlanConfig):
+def _init_quant_callbacks(module, quantization_options):
+    quant_config = getattr(module, "_quant_config", None)
+    if quant_config is not None:
+        inject_quant_ep_callbacks(
+            quant_config,
+            quantization_options,
+            dispatch_preprocess,
+            alltoall_dispatch,
+            alltoall_combine,
+            fixed_router_for_debug,
+        )
+
+
+def _init_expert_ids(module, ep_rank, ep_size, device_type, dispatch_split_policy):
+    module.num_global_experts = module.num_experts if hasattr(module, 'num_experts') else len(module)
+    if module.num_global_experts % ep_size != 0:
+        raise AssertionError(f'Number of experts({module.num_global_experts}) is not divisible by ep size({ep_size}).')
+    module.num_local_experts = module.num_global_experts // ep_size
+    offset = ep_rank * module.num_local_experts
+    module.local_expert_indices = list(range(offset, offset + module.num_local_experts))
+    module.expert_ids_per_ep_rank = torch.arange(
+        module.num_global_experts, dtype=torch.int32, device=device_type
+    ).remainder(module.num_local_experts)
+    setattr(module, DISPATCH_SPLIT_POLICY_ATTR, dispatch_split_policy)
+
+
+def get_ep_modules(modules: torch.nn.Module, plan: EPPlanConfig) -> list[torch.nn.Module]:
+    """Collect unique expert modules in plan order, raising if no pattern matches."""
     ep_modules = []
     for plan_name in plan.apply_modules:
         for name, module in modules.named_modules():
@@ -181,12 +191,20 @@ def get_experts_forward_fn(
     dispatcher: str = "all2all",
     module: torch.nn.Module | None = None,
 ) -> Callable:
-    """Wrap the initially converted expert compute method with the selected EP transport."""
+    """Wrap expert computation with EP transport.
+
+    ChunkMoE runs the argument-free project and finish hooks during
+    dispatch and combine. MegaMoE calls the entire shared expert once.
+    Its callback accepts an optional input transform and returns a tensor.
+    """
     if module is not None and getattr(module, "_quant_config", None) is not None:
         if not callable(getattr(module, "experts_forward", None)):
             raise RuntimeError("Quantized experts must provide experts_forward before EP setup.")
         if dispatcher == "mc2":
             raise ValueError("MC2 fused GEMMs do not support quantized experts; use all2all, allgather or chunkmoe.")
+
+    skip_pad_tokens = get_skip_moe_pad_tokens()
+    supports_shared_expert = dispatcher in ("chunkmoe", "mega_moe")
 
     def experts_forward(
         self,
@@ -195,15 +213,22 @@ def get_experts_forward_fn(
         top_k_weights: torch.Tensor,
         dispatch_fn: Callable = None,
         use_swiglu: bool = True,
-        dispatch_overlap: Callable[[], None] | None = None,
+        dispatch_overlap: Callable[[], None] | SharedExpertCallback | None = None,
         combine_overlap: Callable[[], None] | None = None,
-        **kwargs,
-    ):
-        top_k_index, top_k_weights = normalize_expert_args(top_k_index, top_k_weights)
+        **kwargs: object,
+    ) -> torch.Tensor:
+        """Run EP on token rows and restore the input shape after combining experts."""
+        shared_expert = kwargs.pop("shared_expert", None)
+        if shared_expert is not None and not supports_shared_expert:
+            raise ValueError("Shared expert overlap requires chunkmoe or mega_moe.")
+
         hidden_states_shape = hidden_states.shape
         hidden_dim = getattr(self, "hidden_dim", None)
         hidden_dim = hidden_states.shape[-1] if hidden_dim is None else hidden_dim
         hidden_states = hidden_states.reshape(-1, hidden_dim)
+        top_k_index, top_k_weights = normalize_expert_args(
+            top_k_index, top_k_weights, num_tokens=hidden_states.shape[0]
+        )
 
         if ep_plan.fixed_router:
             top_k_index, top_k_weights = fixed_router_for_debug(top_k_index, top_k_weights, self.num_global_experts)
@@ -218,7 +243,7 @@ def get_experts_forward_fn(
         quant_config = getattr(self, '_quant_config', None)
 
         seq_mask = kwargs.get('seq_mask', None)
-        if SKIP_MOE_PAD_TOKENS:
+        if skip_pad_tokens:
             if seq_mask is None:
                 raise ValueError("seq_mask must be provided when skip_moe_pad_tokens is enabled.")
             seq_mask = seq_mask.view(-1)
@@ -248,9 +273,11 @@ def get_experts_forward_fn(
             ep_plan=ep_plan,
             dispatch_overlap=dispatch_overlap,
             combine_overlap=combine_overlap,
+            shared_expert=shared_expert,
+            forward_kwargs=kwargs,
         )
 
-        if SKIP_MOE_PAD_TOKENS:
+        if skip_pad_tokens:
             result = torch.zeros_like(original_hidden_states)
             result[nonpad_indices, :] = hidden_states
             result[pad_indices, :] = pad_hidden_states
@@ -306,6 +333,8 @@ def get_experts_forward_fn(
             dispatch_fn = chunkmoe_experts_forward_fn
         elif dispatcher == 'allgather':
             dispatch_fn = all_gather_experts_forward_fn
+        elif dispatcher == 'mega_moe':
+            dispatch_fn = mega_moe_experts_forward_fn
         if dispatch_fn is not None:
             forward_fn = get_dispatch_experts_forward_fn(dispatch_fn)
 

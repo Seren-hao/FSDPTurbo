@@ -19,7 +19,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .activation import limited_swiglu
+from .activation import limited_swiglu, silu_mul
 
 
 def _uses_mxfp8_layout(module: nn.Module) -> bool:
@@ -174,7 +174,10 @@ class DeepSeekV41Experts(nn.Module):
         )
 
     def apply_expert_activation(self, gate_up: torch.Tensor) -> torch.Tensor:
-        """Use the same clipped backend in native and EP expert computation."""
+        """Apply SwiGLU with optional clipping in native and EP expert computation."""
+        if self.limit is None:
+            gate, up = gate_up.chunk(2, dim=-1)
+            return silu_mul(gate, up)
         return limited_swiglu(gate_up, self.limit)
 
     def forward(

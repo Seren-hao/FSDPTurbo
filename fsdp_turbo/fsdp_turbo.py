@@ -381,7 +381,8 @@ class FSDPTurbo(torch.nn.Module):
     def forward(self, *args, **kwargs):
         return self.model(*args, **kwargs)
 
-    def close(self):
-        runtime = getattr(self.model, "_moonep_runtime", None)
+    def close(self) -> None:
+        """Close the active EP runtime on all ranks after backward and before group teardown."""
+        runtime = getattr(self.model, "_moonep_runtime", None) or getattr(self.model, "_mega_moe_runtime", None)
         if runtime is not None:
             runtime.close()

@@ -258,9 +258,13 @@ def chunkmoe_experts_forward_fn(
     All-empty batches still execute one chunk to preserve the autograd graph.
     Overlap callbacks run once after the first pair's dispatch launches and
     after the last pair's combine launches, before their respective waits.
+    When supplied, shared_expert provides both hooks via project() and finish().
     Callback state belongs to the caller's forward; inner pair checkpointing
     is unsupported. An outer FFN checkpoint rebuilds that state on replay.
     """
+    shared_expert = kwargs.get("shared_expert")
+    if shared_expert is not None:
+        dispatch_overlap, combine_overlap = shared_expert.project, shared_expert.finish
     if ep_plan.chunk_moe_recompute and (dispatch_overlap is not None or combine_overlap is not None):
         raise ValueError("ChunkMoE overlap callbacks require chunk_moe_recompute=False; use outer FFN recompute.")
     num_tokens = hidden_states.shape[0]

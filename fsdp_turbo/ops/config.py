@@ -43,6 +43,7 @@ class OpsConfig:
     lightning_indexer: Backend | None = None
     lightning_indexer_kl_loss: Backend | None = None
     lightning_indexer_v2: Backend | None = None
+    mega_moe: Backend | None = None
     mhc_post: Backend | None = None
     mhc_pre_sinkhorn: Backend | None = None
     mhc_pre_sinkhorn_premix: Backend | None = None

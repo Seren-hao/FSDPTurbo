@@ -50,6 +50,7 @@ distributed:
 | `custom_ep_forward_eager` | 自定义EP forward（eager语义），模型需实现`ep_forward_eager`接口 |
 | `custom_ep_forward_fused` | 自定义EP forward（fused语义），模型需实现`ep_forward_fused`接口 |
 | `moonep` | 基于对称内存的EP后端（BF16），要求`expert_parallel_size > 1`且`expert_fully_shard_parallel_size: 1`，详见 [MoonEP dispatcher](#moonep-dispatcher) |
+| `mega_moe` | 基于DeepEP的MegaMoE BF16融合专家训练后端（未融合MoonEP），配置及约束见[MegaMoE](#megamoe) |
 
 ## 自定义EP forward
 
@@ -123,6 +124,8 @@ FSDPTurbo的EP路径要求experts模块持有**3D张量参数**，而非ModuleLi
 - 2D堆叠格式的参数`[num_experts * out_dim, in_dim]`需通过`view(num_experts, -1, in_dim)`重塑为3D后才能用于grouped_matmul。
 - **ModuleList形式专家不被支持**：逐个专家的Linear子模块无法直接参与EP的All-to-All分发与分组GEMM，需先转换为3D张量聚合结构。
 
+`all2all`、`mc2`、`chunkmoe`、`allgather`和`mega_moe`共用的EP前向会在固定路由前将专家索引和权重从`[B,S,K]`展平为`[B*S,K]`。其中`K`为每个token选择的专家数。若传入全部`E`个专家的分数`[B,S,E]`且`E>K`，框架会按专家索引提取对应权重。
+
 ## 注意事项
 
 - **并行度组合约束**：`expert_parallel_size`需能整除每层专家总数，且`expert_parallel_size × expert_fully_shard_parallel_size ≤ 总设备数`。
@@ -165,3 +168,88 @@ AllGather 路由。当前训练入口尚未自动设置此状态，不能据此�
 `expert_parallel.py::get_experts_forward_fn` 只添加通信包装，
 `dispatcher.py::experts_computation` 向该方法传入当前权重、激活和 down 权重准备回调。
 具体调用和限制见[量化与专家并行的调用顺序](quantization.md#与专家并行的调用顺序)。
+
+## MegaMoE
+
+`dispatcher: mega_moe`通过[lueelu/DeepEP](https://github.com/lueelu/DeepEP)提供的`SymmBuffer`和`bf16_mega_moe`接口融合路由专家通信与BF16计算，支持FSDP训练。适用于<term>Ascend 950PR&950DT系列产品</term>。
+
+通过训练YAML的顶层`ops.mega_moe`指定算子后端。省略时，NPU默认使用`ascendc`，CPU使用`eager`。EP初始化和`dispatch_op`读取同一份已注册的算子配置。初始化时根据设备和显式的`eager`配置准备通信资源，执行时由`dispatch_op`分发算子。参考路径使用普通集合通信收集输入和归约输出，不创建DeepEP通信窗口。融合训练请安装匹配的DeepEP组件，初始化后保持算子配置不变。
+
+DeepSeek-V4.1示例在构建模型时调用`set_ops_backend_config`。通过FSDPTurbo组装模型时，各层共享同一运行时，训练结束后由`FSDPTurbo.close()`统一释放资源。
+
+二次集成时，从`fsdp_turbo.distributed.expert_parallel.mega_moe`导入层描述、`create_mega_moe_runtime`和`run_mega_moe`。若模型尚未注册算子配置，需在创建运行时前调用`set_ops_backend_config(config.ops)`。仅加载YAML不会更新注册表。各rank应在反向结束后、销毁进程组前调用`runtime.close()`。
+
+**依赖安装**：在已配置好CANN、PyTorch和Torch-NPU的训练环境中，构建并安装DeepEP的MegaMoE组件：
+
+```bash
+source /path/to/cann/set_env.sh
+git clone https://github.com/lueelu/DeepEP.git
+cd DeepEP
+export DEEPEP_NPU_ARCH=Ascend950 DEEPEP_BUILD_MEGAMOE=ON
+export DEEPEP_MEGAMOE_TIMER=OFF
+PYTHON="$(command -v python)" bash experiments/megamoe/scripts/build.sh
+```
+
+脚本自动准备锁定版本的SHMEM/CATLASS，构建并安装wheel；也可通过`SHMEM_ROOT`和`CATLASS_ROOT`指定匹配的已有依赖。运行前按脚本输出设置`LD_LIBRARY_PATH`。环境与依赖要求见[DeepEP构建说明](https://github.com/lueelu/DeepEP/blob/main/docs/build.md)和[MegaMoE安装说明](https://github.com/lueelu/DeepEP/blob/main/experiments/megamoe/README.md#2-编译安装)。
+
+多机训练时，各节点安装同一wheel并提供匹配的SHMEM运行库。已有启用MegaMoE的wheel时可直接安装，无需在每个节点拉取源码：
+
+```bash
+python -m pip install --force-reinstall --no-deps /path/to/ascend_deepep-*.whl
+```
+
+以下以8卡EP组和DeepSeek-V4.1为例。`distributed.expert_parallel_size`设置EP组的rank数，按计划使用的专家并行规模选择；`apply_modules`填写实际模型的专家模块路径：
+
+```yaml
+distributed:
+  expert_parallel_size: 8
+  ep_plan:
+    apply_modules:
+      - model.layers.{*}.ffn.experts
+    dispatcher: mega_moe
+    mega_moe_endpoint: tcp://auto:29742
+    mega_moe_redispatch: false
+    fixed_router: false
+```
+
+**MegaMoE配置项**：以下字段均位于`distributed.ep_plan`。
+
+| 字段 | 默认值 | 说明 |
+|--|--|--|
+| `apply_modules` | `[]` | 按实际模型填写要替换的专家模块路径；接入不同模型时调整示例中的路径 |
+| `dispatcher` | `all2all` | 需要融合专家通信与计算的BF16训练时设为`mega_moe`；分阶段执行基线可选`all2all` |
+| `mega_moe_endpoint` | `tcp://auto:29742` | `auto`自动解析EP根rank地址，通常保留默认；端口冲突时可改为`tcp://auto:29842`；单EP组需固定地址时使用`tcp://<EP根rank的IPv4>:29742` |
+| `mega_moe_redispatch` | `false` | 显存紧张时设为`true`，以额外反向通信和局部GMM1重算换取激活显存余量；显存充足时可保持默认，并对比目标配置的训练耗时 |
+| `fixed_router` | `false` | 真实路由训练保持默认；调试或固定负载性能对照时设为`true`，使用固定轮询路由；开启Redispatch时复用其元数据 |
+
+**使用约束：**
+
+- EP规模为`2..1024`，专家总数能被EP规模整除；每rank本地专家数不超过32，总专家数不超过2048，top-k不超过32及总专家数。
+- 专家采用SiLU/SwiGLU结构，权重为`gate_up_proj: [E,2I,H]`和`down_proj: [E,H,I]`；各层专家布局一致，`H`和`I`为256的倍数，范围为`256..131072`。
+- 各EP rank的每次输入token数相同且为`1..16384`，连续调用间保持固定长度；分块执行时应在路由前补齐或丢弃不足一块的尾部输入。通信窗口按实际输入形状自动分配。
+- 专家量化和`enable_ep_balance`保持关闭，`SKIP_MOE_PAD_TOKENS=0`。
+- 使用`memory.recompute_plan`自行选择重计算范围，开启Redispatch不会改写该配置。可以选择注意力、共享专家或不调用路由专家的方法。需要重计算整个MoE层时，请关闭`mega_moe_redispatch`。如果反向重放实际进入开启Redispatch的融合专家，框架会在再次发起专家通信前报错。
+- 各EP成员应使用一致的梯度模式。在`torch.no_grad()`下跳过Redispatch元数据通信和输入快照。
+
+**数值验证**
+
+在已安装算子且设备空闲的环境中，使用以下命令分别检查EP开关组合和FSDP重新分片后的权重快照。EP矩阵至少需要2卡。FSDP验证需要至少4张卡且卡数为偶数，每组配置单独启动，原生FSDP使用`--fsdp native`。
+
+```bash
+torchrun --standalone --nproc-per-node=8 tests/system_tests/mega_moe_npu.py --matrix --routing both --output ep.json
+torchrun --standalone --nproc-per-node=8 tests/system_tests/mega_moe_npu.py --fsdp custom --redispatch --shared-overlap --routing fixed --output fsdp.json
+```
+
+**共享专家重叠**
+
+DeepSeek-V4.1的模型参数`enable_shared_expert_overlap`默认关闭。设为`true`后，MegaMoE在独立流上调用完整的共享专家，开启Redispatch时还可提前发起反向输入重建通信。启用共享专家分块时，`shared_expert_chunk_size`只控制共享分支的计算和重计算，路由分支仍须满足固定长度约束。
+
+模型通过`shared_expert`传入共享专家。MegaMoE调用一次完整的共享分支，ChunkMoE分别在分发和合并阶段调用`project()`和`finish()`。使用ChunkMoE重叠时需设置`distributed.ep_plan.chunk_moe_recompute: false`。
+
+使用本仓`examples/deepseek_v41/train.py`时，在`model.config_path`指定的模型JSON中加入或修改以下字段；未指定该路径时使用`model.model_name_or_path`目录下的`config.json`：
+
+```json
+{
+  "enable_shared_expert_overlap": true
+}
+```
