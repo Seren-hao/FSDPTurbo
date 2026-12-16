@@ -592,6 +592,7 @@ class QuantizeConfig:
     quant_gmm: bool = False
     gemm_gradient_accumulation_fusion: bool = False
     extra_args: Dict[str, Any] = field(default_factory=dict)  # for future extensibility
+    w4a8_lp_ag_format: str | None = None
 
 
 @dataclass
@@ -1810,7 +1811,30 @@ class FSDPTurboConfig:
         uses_mx = plan.quant_recipe is not None and (
             plan.quant_recipe == "mxfp8" or any(name.endswith(".mx") for name in converters)
         )
-        if not uses_mx:
+        extra_args = plan.extra_args or {}
+        legacy_format = extra_args.get("w4a8_lp_ag_format")
+        if plan.w4a8_lp_ag_format is None:
+            plan.w4a8_lp_ag_format = legacy_format
+        elif legacy_format is not None and legacy_format != plan.w4a8_lp_ag_format:
+            raise ValueError("Conflicting w4a8_lp_ag_format values in quantization_plan and extra_args.")
+        w4a8_lp_ag_format = plan.w4a8_lp_ag_format
+        if w4a8_lp_ag_format is not None:
+            if w4a8_lp_ag_format not in ("mxfp4", "mxfp8"):
+                raise ValueError("w4a8_lp_ag_format must be 'mxfp4' or 'mxfp8'.")
+            if plan.quant_recipe is None or "quantize.moe.w4a8" not in converters:
+                raise ValueError("w4a8_lp_ag_format requires the quantize.moe.w4a8 training converter.")
+            distributed = self.distributed
+            if plan.enable_fsdp_low_precision_all_gather and (
+                extra_args.get("w4a8_step", "prepare") != "prepare"
+                or min(distributed.expert_parallel_size, distributed.expert_fully_shard_parallel_size) <= 1
+                or getattr(distributed.fsdp_plan, "fsdp_implementation", "native") != "native"
+                or getattr(distributed.ep_plan, "enable_ep_balance", False)
+            ):
+                raise ValueError(
+                    "W4A8 low-precision all-gather requires prepare mode, EP and expert FSDP degrees "
+                    "greater than one, native FSDP, and EP balance disabled."
+                )
+        if not uses_mx and w4a8_lp_ag_format is None:
             plan.enable_fsdp_low_precision_all_gather = False
         if any(name.endswith(".w4a16") for name in converters):
             if plan.block_size != 32:
@@ -1819,7 +1843,7 @@ class FSDPTurboConfig:
                 raise ValueError("W4A16 weight_layout must be auto, in_first, or out_first.")
         plan._recompute_aware = (
             self.memory.recompute
-            and uses_mx
+            and (uses_mx or w4a8_lp_ag_format == "mxfp8")
             and plan.enable_fsdp_low_precision_all_gather
             and plan.fsdp_low_precision_all_gather_mode == "on-demand"
         )

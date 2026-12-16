@@ -145,9 +145,9 @@ W4A8 导出步骤，与其他配置通过 `quantize_` 转换模块不是同一�
 
 `fsdp_turbo_config.py::validate_quantization_config` 在配置初始化时计算
 `_recompute_aware` 并校验 W4A16 块大小、布局和 EP 组合。
-低精度 all-gather 仅用于 MX 计算路径，不用于纯 W4A16/W8A16/W4A8 QAT。
-专家FSDP分片数不大于1时，MoE的LP-AG权重对无法经hook填充，MoE转换在
-运行期回退JIT量化；普通Linear的LP-AG不受影响。
+MX计算路径支持低精度all-gather。专家FSDP分片数不大于1时，MXFP8 MoE的LP-AG权重对
+无法经hook填充，运行时回退到JIT量化。普通Linear按自身配置启用LP-AG。
+W4A8 QAT须显式选择专家权重通信格式，启用条件见下文。纯W4A16和W8A16 QAT收集高精度权重。
 
 ## 与专家并行的调用顺序
 
@@ -188,16 +188,34 @@ MC2 的融合 GMM 不能替换为这些量化计算，量化 MoE 与 MC2 的组�
 MXFP8 的 LP-AG 权重包装目前不能参与 EP balance 的普通权重拼接。
 验证负载均衡时应使用 JIT 量化，不能把此组合视为已支持。
 
-W4A8 的 `enable_lp_all_gather`、`fsdp_world_size`、
-`fsdp_low_precision_all_gather_mode`、`weight_quant_fn` 仅作为兼容字段保存。
-`FSDPTurbo.apply_ep_modules` 将这些值交给
-`expert_parallel.py::expert_parallelize_modules`，由后者连同通信回调一起赋值给
-`W4A8QATConfig`。`quantization/__init__.py` 不再导入 `distributed`。
-这些字段不代表本次实现了 W4A8 LP-AG。
+### W4A8专家权重低精度all-gather
 
-W4A8 的 prepare 必须在 EP 包装前完成。重复 prepare 不覆盖已安装的通信 forward。
-convert 应在 EP 包装前或独立导出模型上执行；本次不支持在已经包装的训练模型上
-直接 convert 后继续 EP 训练。
+开启W4A8 QAT的`prepare`模式后，在`quantization_plan`中添加以下配置。
+
+```yaml
+enable_fsdp_low_precision_all_gather: true
+w4a8_lp_ag_format: mxfp4
+```
+
+需要支持该格式的torchao-ascend和原生FSDP，EP与E-FSDP并行度均须大于1，
+且须关闭EP balance。所有已应用W4A8的专家都须由E-FSDP分片。
+格式设为`mxfp8`时发送预转换的MXFP8权重。
+省略格式或关闭开关时，W4A8收集高精度权重并在计算前量化。
+此前写在`extra_args.w4a8_lp_ag_format`的配置仍可读取。两处同时设置时，取值须一致。
+
+`mxfp4`在各E-FSDP rank上发送打包的MXFP4权重和对应的scale。
+接收后转换为一份块级MXFP8权重和两组方向相关的scale。
+专家GMM前向和输入梯度计算共享这份权重。
+权重的K、N维均为64的倍数时，每个权重元素的通信量（含scale）为17/32字节，
+MXFP8的`on-demand`模式为33/32字节。
+
+开启低精度通信时，W4A8在EP切分前的`prepare`阶段包装专家权重。
+量化选中的专家模块必须同时匹配EP和E-FSDP的模块列表。每层全局专家数须能被
+`expert_parallel_size × expert_fully_shard_parallel_size`整除，权重矩阵的K、N维须为32的倍数。
+例如16个专家、EP=4、E-FSDP=2时，每个rank持有2个专家的权重，在2个rank之间执行all-gather。
+普通FSDP并行度不参与该校验。
+
+`convert`可在EP包装前或独立导出模型上执行。
 
 ## W4A16 缓存
 

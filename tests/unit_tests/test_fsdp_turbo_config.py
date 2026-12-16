@@ -7,6 +7,7 @@ owns, or a MoE quantization converter replacing the expert GEMM MoonEP
 provides, would have produced wrong training rather than an error.
 """
 
+from dataclasses import asdict
 import logging
 import textwrap
 
@@ -195,6 +196,44 @@ def test_other_dispatchers_keep_moe_quantization():
         )
         is not None
     )
+
+
+@pytest.mark.parametrize(
+    ("format_options", "expected"),
+    [
+        ({}, None),
+        ({"w4a8_lp_ag_format": "mxfp4"}, "mxfp4"),
+        ({"extra_args": {"w4a8_lp_ag_format": "mxfp8"}}, "mxfp8"),
+        ({"w4a8_lp_ag_format": "mxfp4", "extra_args": {"w4a8_lp_ag_format": "mxfp4"}}, "mxfp4"),
+    ],
+)
+def test_w4a8_all_gather_format_is_normalized(format_options: dict, expected: str | None) -> None:
+    plan = QuantizeConfig(quant_recipe="w4a8", converters=["quantize.moe.w4a8"], **format_options)
+    config = build(dispatcher="all2all", expert_fully_shard_parallel_size=2, quantization_plan=plan)
+    plan = config.quantization.quantization_plan
+
+    assert plan.w4a8_lp_ag_format == expected
+    assert asdict(plan)["w4a8_lp_ag_format"] == expected
+    assert plan.enable_fsdp_low_precision_all_gather == (expected is not None)
+
+
+@pytest.mark.parametrize(
+    ("format_options", "error"),
+    [
+        ({"w4a8_lp_ag_format": "bf16"}, "must be 'mxfp4' or 'mxfp8'"),
+        ({"w4a8_lp_ag_format": "mxfp4", "extra_args": {"w4a8_lp_ag_format": "mxfp8"}}, "Conflicting"),
+    ],
+)
+def test_invalid_w4a8_all_gather_format_raises(format_options: dict, error: str) -> None:
+    plan = QuantizeConfig(quant_recipe="w4a8", converters=["quantize.moe.w4a8"], **format_options)
+    with pytest.raises(ValueError, match=error):
+        build(dispatcher="all2all", expert_fully_shard_parallel_size=2, quantization_plan=plan)
+
+
+def test_w4a8_all_gather_format_requires_expert_fsdp() -> None:
+    plan = QuantizeConfig(quant_recipe="w4a8", converters=["quantize.moe.w4a8"], w4a8_lp_ag_format="mxfp4")
+    with pytest.raises(ValueError, match="expert FSDP degrees greater than one"):
+        build(dispatcher="all2all", quantization_plan=plan)
 
 
 def test_ulysses_is_not_rejected_alongside_moonep():

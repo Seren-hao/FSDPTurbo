@@ -33,7 +33,7 @@ torchao import below is guarded and the quantization entry points raise a
 clear RuntimeError if a quantized plan is applied without the stack.
 """
 
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 import torch
 from torch import nn
@@ -65,7 +65,7 @@ try:
         w4a16_moe_filter_fn,
     )
 
-    from torchao.w4a8 import W4A8QATConfig, w4a8_moe_filter
+    from torchao.w4a8 import W4A8QATConfig
 
     from torchao.core.config import AOBaseConfig
 
@@ -82,7 +82,6 @@ except ImportError:  # pragma: no cover - exercised only without torchao
     mxfp8_linear_qat_filter_fn = None
     mxfp8_gmm_qat_filter_fn = None
     W4A8QATConfig = None
-    w4a8_moe_filter = None
     W4A16LinearConfig = None
     W4A16GMMConfig = None
     w4a16_module_filter_fn = None
@@ -107,6 +106,9 @@ except ImportError:
 
 from fsdp_turbo.fsdp_turbo_config import QuantizeConfig
 from fsdp_turbo.quantization.cache import cached_weight_quant, clear_weight_cache, hook_optimizer_step
+
+if TYPE_CHECKING:
+    from fsdp_turbo.fsdp_turbo_config import EPPlanConfig
 
 
 class ModelConvertersContainer:
@@ -304,11 +306,19 @@ def get_mxfp8linear_config(plan: QuantizeConfig) -> MXFP8LinearConfig:
     return config
 
 
-def apply_quantization_plan(model: nn.Module, plan: QuantizeConfig, *, efsdp_size: int = 1) -> None:
+def apply_quantization_plan(
+    model: nn.Module,
+    plan: QuantizeConfig,
+    *,
+    ep_plan: Optional["EPPlanConfig"] = None,
+    ep_size: int = 1,
+    efsdp_size: int = 1,
+) -> None:
     """Apply the YAML quantization plan: converter name -> torchao quantize_.
 
-    ``efsdp_size`` is the expert-FSDP parallel size; MoE LP-AG falls back to
-    jit_quant when it is <= 1 because the LP-AG weight pair stays empty.
+    MXFP8 MoE falls back to jit_quant for a single expert FSDP rank.
+    W4A8 low-precision all-gather requires the EP plan and both expert
+    parallel degrees to validate the unsharded weights before wrapping.
     """
     # A present-but-null recipe means training stays bf16; honor the legacy
     # contract where converters are ignored in that case.
@@ -367,30 +377,8 @@ def apply_quantization_plan(model: nn.Module, plan: QuantizeConfig, *, efsdp_siz
                 filter_fn = w4a16_module_filter_fn(config)
             quantize_(model, config, filter_fn=filter_fn)
         elif name == "quantize.moe.w4a8":
-            extra = plan.extra_args or {}
-            patterns = [p.replace("{*}", "*") for p in (plan.quant_apply_modules or [])]
-            w4a8_config = W4A8QATConfig(
-                block_size=plan.block_size,
-                quantize_weights=extra.get("quantize_weights", True),
-                step=extra.get("w4a8_step", "prepare"),
-            )
-            w4a8_config._recompute_aware = plan._recompute_aware
-            # Count filter matches so a no-op prepare fails loudly; the
-            # prepare handler patches every module the filter selects.
-            matched = 0
-            w4a8_filter = w4a8_moe_filter(*patterns)
+            from .w4a8 import apply_w4a8_plan
 
-            def counting_filter(module, fqn, w4a8_filter=w4a8_filter):
-                nonlocal matched
-                hit = w4a8_filter(module, fqn)
-                matched += hit
-                return hit
-
-            quantize_(model, w4a8_config, filter_fn=counting_filter)
-            if w4a8_config.step == "prepare" and matched == 0:
-                raise RuntimeError(
-                    "quantize.moe.w4a8 patched 0 modules; check quant_apply_modules "
-                    "patterns and the fused gate_up_proj/down_proj layout."
-                )
+            apply_w4a8_plan(model, plan, ep_plan=ep_plan, ep_size=ep_size, efsdp_size=efsdp_size)
         else:
             raise ValueError(f"Unknown quantization converter: {name}")

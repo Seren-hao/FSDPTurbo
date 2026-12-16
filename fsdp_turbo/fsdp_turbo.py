@@ -190,7 +190,7 @@ class FSDPTurbo(torch.nn.Module):
                 edp_mesh=self.parallel_state.get_device_mesh("edp"),
                 quantization_options=dict(
                     enable_lp_all_gather=quant_plan.enable_fsdp_low_precision_all_gather,
-                    fsdp_world_size=quant_plan.fsdp_world_size,
+                    fsdp_world_size=efsdp,
                     fsdp_low_precision_all_gather_mode=quant_plan.fsdp_low_precision_all_gather_mode,
                     weight_quant_fn=cached_weight_quant,
                 ),
@@ -372,7 +372,9 @@ class FSDPTurbo(torch.nn.Module):
 
             apply_quantization_plan(
                 self.model,
-                self.config.quantization.quantization_plan,
+                plan,
+                ep_plan=self.config.distributed.ep_plan,
+                ep_size=self.config.distributed.expert_parallel_size,
                 efsdp_size=self.config.distributed.expert_fully_shard_parallel_size,
             )
         except Exception as e:

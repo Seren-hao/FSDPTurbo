@@ -133,6 +133,9 @@ MiniMax-M3.1-Flash的稀疏注意力与Lightning Indexer调优项通过`model.mi
 `FSDPTurboConfig.validate_quantization_config` 在初始化时完成校验并计算重计算标记。
 模型先量化，再通过 `expert_parallelize_modules` 包装独立的专家计算方法；
 标准 EP 无需二次量化。配置示例和限制见 [量化训练](../features/quantization.md)。
+W4A8专家权重通信由`quantization.quantization_plan.w4a8_lp_ag_format`选择，
+可设为`mxfp4`或`mxfp8`，并须开启`enable_fsdp_low_precision_all_gather`。
+默认省略格式，使用高精度权重通信。见[W4A8专家权重通信](../features/quantization.md#w4a8专家权重低精度all-gather)。
 设置`memory.swap_activation: true`并选择`memory.swap_activation_plan.impl: stash`，可通过`apply_modules`选择激活交换范围。所有可交换张量均进入共享缓存；设置`memory.swap_plan.eviction_policy: size_order`可在容量压力下优先换出大payload，小张量同样受容量管理。该策略与`fifo`（默认）、`belady`并列，需配合大于0的`keep_rate`保留候选张量以体现选择差异。该模式仅支持`memory.swap_backend: local`，与输入交换、算子重放共享`memory.swap_plan`配置的缓存，并由`FSDPTurbo.on_step_end()`统一结束迭代。详见[激活值交换](../features/swap_activation.md)。
 
 设置`distributed.vocab_parallel_size > 1`并在`distributed.vp_plan.apply_modules`中指定嵌入层后，VP按DTensor的`Shard(0)`切分词表。只满足其中一项时会给出警告并跳过VP。末尾分片可能较短或为空，权重与断点均使用原始词表行数，输入ID范围为`[0, num_embeddings)`。

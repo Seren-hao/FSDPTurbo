@@ -4,22 +4,24 @@ and verify conversion through the framework entry point. Internal compute
 functions, operator arguments, and numerics are covered by torchao-ascend tests.
 """
 
-import torch
-from torch import nn
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
+import torch
+from torch import nn
 
 pytest.importorskip("torchao_ascend")
 pytest.importorskip("torchao.mxfp8")
 
 from torchao_ascend.features.training.mxfp8 import MXFP8GMMConfig  # noqa: E402
 from torchao.mxfp8_qat import MXFP8GMMQATConfig, MXFP8LinearQAT  # noqa: E402
-from torchao.w4a8 import W4A8QATConfig  # noqa: E402
+from torchao.w4a8 import W4A8QATConfig, is_w4a8_qat_active  # noqa: E402
 
+from fsdp_turbo.fsdp_turbo import FSDPTurbo  # noqa: E402
 from fsdp_turbo.fsdp_turbo_config import EPPlanConfig, QuantizeConfig  # noqa: E402
 from fsdp_turbo.distributed.expert_parallel.expert_parallel import expert_parallelize_modules  # noqa: E402
-from fsdp_turbo.quantization import apply_quantization_plan  # noqa: E402
+from fsdp_turbo.quantization import PreQuantWeight, apply_quantization_plan  # noqa: E402
 
 
 class _FusedExperts(nn.Module):
@@ -76,11 +78,87 @@ def test_w4a8_prepare_patches_matching_module_in_place():
     assert experts.forward is not orig_forward
 
 
-@pytest.mark.xfail(
-    reason="W4A8 EP overlay (module._quant_config / experts_forward) is pending "
-    "upstream torchao-ascend; the W4A8 converter currently patches forward only",
-    strict=False,
+@pytest.mark.parametrize("communication_format", ["mxfp4", "mxfp8"])
+def test_w4a8_prepare_wraps_before_ep_with_expert_shard_size(communication_format: str) -> None:
+    """Four experts can be split over EP=2 and E-FSDP=2 even with dense FSDP=8."""
+    experts = _FusedExperts(num_experts=4)
+    model = _Holder(experts)
+    model.other_experts = _FusedExperts(num_experts=4)
+    plan = _quantize_config(w4a8_lp_ag_format=communication_format, fsdp_world_size=8)
+    ep_plan = EPPlanConfig(apply_modules=["layers.{*}.mlp.experts"], apply_efsdp_modules=["layers.{0-1}.mlp.experts"])
+    turbo = SimpleNamespace(
+        model=model,
+        config=SimpleNamespace(
+            quantization=SimpleNamespace(quantization_plan=plan),
+            distributed=SimpleNamespace(
+                expert_parallel_size=2, expert_fully_shard_parallel_size=2, ep_plan=ep_plan, fsdp_plan=Mock()
+            ),
+        ),
+        parallel_state=Mock(expert_fully_shard_parallel_size=2),
+    )
+    turbo.parallel_state.get_ep_device_mesh.return_value = Mock(device_type="cpu")
+    FSDPTurbo.apply_quantization_modules(turbo)
+    assert isinstance(experts.gate_up_proj, PreQuantWeight)
+    assert isinstance(experts.down_proj, PreQuantWeight)
+    assert not isinstance(model.other_experts.down_proj, PreQuantWeight)
+    assert experts._quant_config.w4a8_lp_ag_format == communication_format
+    assert experts._quant_config.fsdp_world_size == 2
+
+    with (
+        patch("torch.distributed.get_rank", return_value=0),
+        patch("torch.distributed.get_world_size", return_value=2),
+        patch("fsdp_turbo.distributed.expert_parallel.expert_parallel.distribute_experts_module"),
+        patch("fsdp_turbo.fsdp_turbo.expert_fully_shard_modules", return_value=model) as shard,
+    ):
+        FSDPTurbo.apply_ep_modules(turbo)
+    assert experts._quant_config.fsdp_world_size == 2
+    assert plan.fsdp_world_size == 8
+    assert shard.call_args.kwargs["enable_lp_all_gather"]
+
+
+@pytest.mark.parametrize(
+    "ep_target, efsdp_target, count, error",
+    [
+        ("other", "*", 4, "requires EP for layers.0.mlp.experts"),
+        ("*", "other", 4, "requires E-FSDP for layers.0.mlp.experts"),
+        ("*", "*", 6, "6 experts, which must be divisible"),
+    ],
 )
+def test_w4a8_invalid_expert_plan_fails_before_prepare(
+    ep_target: str, efsdp_target: str, count: int, error: str
+) -> None:
+    """A dense FSDP degree of two cannot validate the expert sharding plan."""
+    experts = _FusedExperts(num_experts=count)
+    plan = _quantize_config(w4a8_lp_ag_format="mxfp4", fsdp_world_size=2)
+    ep_plan = EPPlanConfig(apply_modules=[ep_target], apply_efsdp_modules=[efsdp_target])
+    with pytest.raises(ValueError, match=error):
+        apply_quantization_plan(_Holder(experts), plan, ep_plan=ep_plan, ep_size=2, efsdp_size=2)
+    assert not is_w4a8_qat_active(experts)
+
+
+@pytest.mark.parametrize("shape", [(2, 32, 32), (4, 32, 33)])
+def test_w4a8_invalid_down_projection_rejected_before_wrap(shape: tuple[int, int, int]) -> None:
+    """Validate both projections before changing the first parameter."""
+    experts = _FusedExperts(num_experts=4)
+    experts.down_proj = nn.Parameter(torch.randn(shape))
+    plan = _quantize_config(w4a8_lp_ag_format="mxfp4")
+    ep_plan = EPPlanConfig(apply_modules=["*"], apply_efsdp_modules=["*"])
+    with pytest.raises(ValueError, match="down_proj"):
+        apply_quantization_plan(_Holder(experts), plan, ep_plan=ep_plan, ep_size=2, efsdp_size=2)
+    assert not is_w4a8_qat_active(experts)
+
+
+@pytest.mark.parametrize("enabled, communication_format", [(False, "mxfp4"), (True, None)])
+def test_w4a8_online_quantization_keeps_master_weights(enabled: bool, communication_format: str | None) -> None:
+    """Online quantization needs neither expert mesh metadata nor communication wrappers."""
+    experts = _FusedExperts()
+    weights = experts.gate_up_proj, experts.down_proj
+    plan = _quantize_config(w4a8_lp_ag_format=communication_format, enable_fsdp_low_precision_all_gather=enabled)
+    apply_quantization_plan(_Holder(experts), plan)
+    assert is_w4a8_qat_active(experts)
+    assert experts.gate_up_proj is weights[0] and experts.down_proj is weights[1]
+
+
 def test_w4a8_ep_overlay_wiring():
     experts = _FusedExperts()
     model = _Holder(experts)
@@ -97,7 +175,7 @@ def test_w4a8_ep_overlay_wiring():
         fsdp_low_precision_all_gather_mode="persistent",
         weight_quant_fn=Mock(),
     )
-    # These arguments are metadata only; W4A8 does not implement LP-AG yet.
+    # Injecting callback metadata after prepare must not rewrap the weights.
     compatible_config = W4A8QATConfig(**options)
     assert compatible_config.enable_lp_all_gather
     mesh = Mock(device_type="cpu")
@@ -114,6 +192,7 @@ def test_w4a8_ep_overlay_wiring():
         )
     assert experts.experts_forward == compute
     assert experts.forward != compute
+    assert not isinstance(experts.gate_up_proj, PreQuantWeight)
     for name, value in options.items():
         assert getattr(config, name) == value
     for name in ("dispatch_preprocess_fn", "alltoall_dispatch_fn", "alltoall_combine_fn", "fixed_router_fn"):

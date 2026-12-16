@@ -41,7 +41,9 @@ def test_recompute_keeps_requested_on_demand_mode():
 
     assert quant_plan.fsdp_low_precision_all_gather_mode == "on-demand"
     assert quant_plan._recompute_aware is True
-    apply_plan.assert_called_once_with(engine.model, quant_plan, efsdp_size=8)
+    apply_plan.assert_called_once_with(
+        engine.model, quant_plan, ep_plan=engine.config.distributed.ep_plan, ep_size=1, efsdp_size=8
+    )
 
 
 def test_all_mode_does_not_enable_recompute_state_machine():
