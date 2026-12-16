@@ -103,10 +103,11 @@ conversation template and image grid rules of this model to count the sequence l
 Execute in the repository root directory (install FSDPTurbo dependencies first):
 
 ```bash
-python examples/deepseek_v41/generate_mock_data_for_vlmodel.py \
+python examples/deepseek_v41/data_process/generate_mock_data_for_vlmodel.py \
   --tokenizer_path /path/to/DeepSeek-V4.1-Flash \
   --model_name_or_path /path/to/DeepSeek-V4.1-Flash \
   --pic_width 512 --pic_height 512 --num_pics 2 \
+  --config_path examples/deepseek_v41/model_config/config_full_bf16.json \
   --text_length 1024 \
   --num_samples 512 --save_dir ./data/mocked_v41
 ```
@@ -118,6 +119,11 @@ user and assistant repeated text; the generator continues to use the repetition 
 according to the actual tokenization result. The generator does not limit the total length after image-text expansion; when it exceeds `data.max_seq_length` in the training YAML,
 the data loader truncates the text and retains the complete image. If the image and the necessary conversation markers themselves
 exceed the training length, the data loader reports an error. `--output_format json` can be used to output the array format.
+
+Use the same model architecture for data generation and training. For the full BF16 model shown above,
+set `model.config_path` to `./model_config/config_full_bf16.json` in the training YAML used by `run.sh`.
+If you use the reduced model in the default `config_A5.yaml`, change the generator's `--config_path` to
+`examples/deepseek_v41/model_config/config_8p_A5.json`.
 
 Fill the absolute path of the JSONL output by the generator into `data.dataset_path`, keep `data.is_multimodal: true`,
 and then run `bash examples/deepseek_v41/run.sh`. This data consists of repeated text and random images and is used only for
@@ -170,12 +176,16 @@ The fused compressor supports multi-document TND, and compression grouping and p
 
 TND attention only supports the `ops.sparse_flash_mla: ascendc` fusion path and does not provide an eager fallback. The CANN sliding window path only accepts an `attention_mask` that is not passed or is fully valid, and raises `NotImplementedError` when masked tokens are present. BSND with padding should use `eager`, and the mask must cover the complete KV (including compressed KV).
 
+The following example uses the full BF16 model. Set `model.config_path` in `config_tnd.local.yaml` to `./model_config/config_full_bf16.json`.
+If you use a different model architecture, update the packer's `--config-path` to match.
+
 ```bash
 python examples/deepseek_v41/data_process/pack_deepseek_v41_tnd.py \
   --input /path/to/normalized.jsonl \
   --output /path/to/packed.jsonl \
   --tokenizer examples/deepseekv4/tokenizer \
   --model-name-or-path /path/to/DeepSeek-V4.1-Flash \
+  --config-path examples/deepseek_v41/model_config/config_full_bf16.json \
   --max-seq-length 1024
 
 # After preparing config_tnd.local.yaml, override the packed dataset path at launch.

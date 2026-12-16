@@ -107,6 +107,7 @@ python examples/deepseek_v41/data_process/generate_mock_data_for_vlmodel.py \
   --tokenizer_path /path/to/DeepSeek-V4.1-Flash \
   --model_name_or_path /path/to/DeepSeek-V4.1-Flash \
   --pic_width 512 --pic_height 512 --num_pics 2 \
+  --config_path examples/deepseek_v41/model_config/config_full_bf16.json \
   --text_length 1024 \
   --num_samples 512 --save_dir ./data/mocked_v41
 ```
@@ -118,6 +119,11 @@ python examples/deepseek_v41/data_process/generate_mock_data_for_vlmodel.py \
 补足长度。生成器不限制图文展开后的总长度；超出训练 YAML 的 `data.max_seq_length` 时，
 数据加载器会截断文本并保留完整图片。若图片和必要的对话标记本身
 超过训练长度，数据加载器会报错。可用 `--output_format json` 输出数组格式。
+
+生成数据时请使用与训练相同的模型结构。上例使用完整BF16模型，配合`run.sh`训练时，
+请在实际使用的训练YAML中将`model.config_path`设为`./model_config/config_full_bf16.json`。
+若使用`run.sh`默认的`config_A5.yaml`及其裁剪模型，请将生成命令的`--config_path`改为
+`examples/deepseek_v41/model_config/config_8p_A5.json`。
 
 将生成器输出的 JSONL 绝对路径填入 `data.dataset_path`，保持 `data.is_multimodal: true`，
 再运行 `bash examples/deepseek_v41/run.sh`。该数据由重复文本和随机图片组成，仅用于
@@ -170,12 +176,16 @@ fused compressor支持多文档TND，压缩分组和池化按文档独立进行�
 
 TND attention仅支持`ops.sparse_flash_mla: ascendc`融合路径，不提供eager回退。CANN滑窗路径只接受未传入或全有效的`attention_mask`，含屏蔽token时抛出`NotImplementedError`。含padding的BSND应使用`eager`，mask须覆盖完整KV（含压缩KV）。
 
+下例使用完整BF16模型。请在`config_tnd.local.yaml`中将`model.config_path`设为`./model_config/config_full_bf16.json`。
+若使用其他模型结构，请同步调整打包命令的`--config-path`。
+
 ```bash
 python examples/deepseek_v41/data_process/pack_deepseek_v41_tnd.py \
   --input /path/to/normalized.jsonl \
   --output /path/to/packed.jsonl \
   --tokenizer examples/deepseekv4/tokenizer \
   --model-name-or-path /path/to/DeepSeek-V4.1-Flash \
+  --config-path examples/deepseek_v41/model_config/config_full_bf16.json \
   --max-seq-length 1024
 
 # After preparing config_tnd.local.yaml, override the packed dataset path at launch.
