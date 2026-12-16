@@ -23,7 +23,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from fsdp_turbo.ops.flash_attn import flash_attention_forward
+from fsdp_turbo.ops.flash_attention.flash_attention import transformers_flash_attention
 from fsdp_turbo.ops.lightning_indexer import (
     lightning_indexer_kl_loss,
     lightning_indexer,
@@ -185,7 +185,7 @@ class KimiDSAAttention(KimiMLAAttention):
             # The shared flash-attention interface expects matching Q/K/V head
             # widths. Zero padding preserves MLA values; discard it afterward.
             padded_value = F.pad(value, (0, self.q_head_dim - self.v_head_dim))
-            output, _ = flash_attention_forward(
+            output, _ = transformers_flash_attention(
                 self,
                 query,
                 key,

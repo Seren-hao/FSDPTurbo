@@ -109,7 +109,7 @@ def test_native_cp_allows_a5_fused_operators_together():
             "inplace_rope": "eager",
             "partial_rope": "eager",
             "einsum": "eager",
-            "vision_flash_attention": "ascendc",
+            "flash_attention": "ascendc",
         },
         distributed=DistributedConfig(kv_allgather_parallel_size=2),
     )

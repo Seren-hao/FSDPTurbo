@@ -45,12 +45,12 @@ from fsdp_turbo.distributed.context_parallel.sequence_partition import SequenceP
 from fsdp_turbo.distributed.context_parallel.ulysses.utils import ulysses_all_to_all
 
 from fsdp_turbo.ops.add_rms_norm import add_rms_norm
+from fsdp_turbo.ops.flash_attention import flash_attention
 from fsdp_turbo.ops.nz_linear import nz_linear
 from fsdp_turbo.ops.rms_norm import rms_norm
 from fsdp_turbo.ops.moe import grouped_matmul, permute, swiglu, unpermute
 from fsdp_turbo.ops.moe_topk_softmax import moe_topk_softmax
 from fsdp_turbo.ops.sparse_flash_attention import sparse_flash_attention
-from fsdp_turbo.ops.vision_flash_attention import vision_flash_attention
 from fsdp_turbo.utils.log import print_rank
 
 from .configuration_longcat25 import LongCatConfig
@@ -594,6 +594,25 @@ class _VisionRMSNorm(Qwen2_5_VLRMSNorm):
         return rms_norm(hidden_states, self.weight, self.variance_epsilon)
 
 
+def _window_attention(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, window: torch.Tensor
+) -> torch.Tensor:
+    blocked = window[:, None] != window[None, :]
+    if any(tensor.dtype != torch.bfloat16 or tensor.shape[-1] > 512 for tensor in (query, key, value)):
+        return F.scaled_dot_product_attention(
+            query.transpose(0, 1), key.transpose(0, 1), value.transpose(0, 1), attn_mask=~blocked
+        ).transpose(0, 1)
+    return flash_attention(
+        query[None].contiguous(),
+        key[None].contiguous(),
+        value[None].contiguous(),
+        query.shape[1],
+        "BSND",
+        atten_mask=blocked[None, None],
+        scale=query.shape[-1] ** -0.5,
+    )[0].squeeze(0)
+
+
 class _VisionAttention(Qwen2_5_VLVisionAttention):
     """Apply bidirectional attention to isolated windows in the image."""
 
@@ -604,7 +623,7 @@ class _VisionAttention(Qwen2_5_VLVisionAttention):
         q, k = apply_rotary_pos_emb_vision(q, k, *position_embeddings)
         lengths = cu_seqlens.diff()
         window = torch.arange(lengths.numel(), device=q.device).repeat_interleave(lengths.long(), output_size=tokens)
-        output = vision_flash_attention(q[None], k[None], v[None], attention_mask=window[:, None] == window[None, :])
+        output = _window_attention(q, k, v, window)
         return F.linear(output.reshape_as(hidden_states), self.proj.weight) + self.proj.bias
 
 

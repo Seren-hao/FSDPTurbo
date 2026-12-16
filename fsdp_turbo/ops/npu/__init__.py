@@ -42,13 +42,10 @@ from fsdp_turbo.ops.npu.mx_quant import (
     get_e8m0_dtype,
 )
 from fsdp_turbo.ops.npu.permute import permute_npu, unpermute_npu
-from fsdp_turbo.ops.npu.fused_attention import npu_fusion_attention_npu
 from fsdp_turbo.ops.npu.glm_indexer import lightning_indexer_npu, indexer_kl_loss_npu
-from fsdp_turbo.ops.npu.selected_attention import selected_attention_npu
 from fsdp_turbo.ops.npu.qsa import qsa_compress_block_keys_npu, qsa_selected_token_mask_npu
 
 from fsdp_turbo.ops.npu.situ_glu import situ_glu_npu
-from fsdp_turbo.ops.npu.flash_attn import flash_attention_npu
 from fsdp_turbo.ops.npu.sparse_indexer_loss import sparse_indexer_gradient_npu
 
 _logger = logging.getLogger(__name__)
@@ -73,7 +70,6 @@ except ImportError:  # triton is optional; the package must still load without i
 __all__ = [
     'lightning_indexer_npu',
     'indexer_kl_loss_npu',
-    'selected_attention_npu',
     'sparse_indexer_gradient_npu',
     'dequant_fp8_blockwise_npu',
     'dequant_int8_per_row_npu',
@@ -99,7 +95,6 @@ __all__ = [
     'swiglu_npu',
     'permute_npu',
     'unpermute_npu',
-    'npu_fusion_attention_npu',
     'qsa_selected_token_mask_npu',
     'qsa_compress_block_keys_npu',
     'hc_split_sinkhorn_npu',
@@ -108,5 +103,4 @@ __all__ = [
     'get_hifloat8_dtype',
     'get_e8m0_dtype',
     'situ_glu_npu',
-    'flash_attention_npu',
 ]

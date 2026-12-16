@@ -94,7 +94,7 @@ class KimiK31ProTrainingTests(unittest.TestCase):
                 KimiLinearForCausalLM=object,
             ),
             f"{package_name}.moe": SimpleNamespace(FSDPTurboKimiSparseMoeBlock=object),
-            "fsdp_turbo.ops.flash_attn": SimpleNamespace(flash_attention_forward=Mock()),
+            "fsdp_turbo.ops.flash_attention.flash_attention": SimpleNamespace(transformers_flash_attention=Mock()),
             "fsdp_turbo.ops.lightning_indexer": SimpleNamespace(
                 lightning_indexer=topk, lightning_indexer_kl_loss=kl_loss
             ),

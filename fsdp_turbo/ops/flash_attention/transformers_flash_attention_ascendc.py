@@ -11,28 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""NPU flash attention via ``npu_fusion_attention``.
 
-Query/key/value arrive in **BNSD** layout ``[B, H, S, D]``, or **1TND**
-layout ``[1, T, H, D]`` when ``input_layout="1TND"`` is supplied.
-
-The 1TND path follows MindSpeed-MM: single sequences use BSND, while packed
-sequences use TND with cumulative sequence boundaries.
-
-Mask strategy aligns with MindSpeed-MM:
-  - ``is_causal=True``: ``sparse_mode=3`` (built-in causal).  When a 4-D
-    ``attention_mask`` is supplied it is converted to a bool mask and passed
-    alongside ``sparse_mode=3`` so packed-segment boundaries and padding are
-    honoured; otherwise a cached 2-D upper-triangular placeholder is used.
-  - ``is_causal=False`` with ``cu_seq_lens``: split into chunks, each
-    processed with ``sparse_mode=0`` (bidirectional, no mask).
-  - ``is_causal=False`` with a 4-D ``attention_mask``: ``sparse_mode=0`` with
-    the converted bool mask.
-"""
+"""Preserve the original npu Transformers attention behavior."""
 
 import torch
 
 from fsdp_turbo.ops.registry import register_op
+
 
 _ATTEN_MASK_CACHE: dict = {}
 
@@ -89,35 +74,19 @@ def _npu_fa_bnsd(query, key, value, head_num, scaling, dropout, atten_mask, spar
     return _npu_fa_bnsd_raw(query, key, value, head_num, scaling, dropout, atten_mask, sparse_mode).transpose(1, 2)
 
 
-@register_op("causal_flash_attention", "npu")
-def causal_flash_attention_npu(query, key, value, *, scaling=None, dropout=0.0, is_causal=True):
-    """NPU ``npu_fusion_attention`` with the kernel's native causal mode.
-
-    ``sparse_mode=3`` is the kernel's bottom-right causal mode, so a query
-    block against a longer K/V prefix stays correctly aligned without a dense
-    mask. The mask content is ignored under ``sparse_mode=3``, so the cached
-    2048x2048 bool placeholder keeps mask cost independent of the sequence
-    length. Returns the output in BNSD layout.
-    """
-    if scaling is None:
-        scaling = query.shape[-1] ** -0.5
-    atten_mask = _get_attn_mask(query.device) if is_causal else None
-    return _npu_fa_bnsd_raw(query, key, value, query.shape[1], scaling, dropout, atten_mask, 3 if is_causal else 0)
-
-
-@register_op("flash_attention", "npu")
-def flash_attention_npu(
-    module,
-    query,
-    key,
-    value,
-    attention_mask=None,
+@register_op("transformers_flash_attention", "ascendc", devices=("npu",))
+def transformers_flash_attention_ascendc(
+    module: torch.nn.Module,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None = None,
     *,
-    scaling=None,
-    dropout=0.0,
-    is_causal=True,
-    **kwargs,
-):
+    scaling: float | None = None,
+    dropout: float = 0.0,
+    is_causal: bool = True,
+    **kwargs: object,
+) -> tuple[torch.Tensor, None]:
     """NPU ``npu_fusion_attention`` path for BNSD and 1TND inputs.
 
     Returns output in BSHD ``[B, S, H, D]``.
@@ -200,29 +169,3 @@ def flash_attention_npu(
 
     attn_output = _npu_fa_bnsd(query, key, value, head_num, scaling, dropout, atten_mask, sparse_mode)
     return attn_output, None
-
-
-@register_op("vision_attention", "npu")
-def vision_attention_npu(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    query_endpoints: torch.Tensor | tuple[int, ...],
-    key_endpoints: torch.Tensor | tuple[int, ...],
-) -> torch.Tensor:
-    """Preserve K3's native bidirectional TND attention call and autograd."""
-    import torch_npu
-
-    return torch_npu.npu_fusion_attention(
-        query,
-        key,
-        value,
-        head_num=query.shape[1],
-        pse=None,
-        atten_mask=None,
-        scale=query.shape[-1] ** -0.5,
-        keep_prob=1,
-        input_layout="TND",
-        actual_seq_qlen=query_endpoints,
-        actual_seq_kvlen=key_endpoints,
-    )[0]

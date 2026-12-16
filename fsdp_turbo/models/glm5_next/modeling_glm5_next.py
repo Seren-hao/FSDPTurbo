@@ -72,7 +72,7 @@ from fsdp_turbo.models.glm5_next.configuration_glm5_next import (
 )
 from fsdp_turbo.ops.causal_conv1d import causal_conv1d
 from fsdp_turbo.ops.clipped_swiglu import clipped_swiglu
-from fsdp_turbo.ops.fused_attention import npu_fusion_attention
+from fsdp_turbo.ops.flash_attention import flash_attention
 from fsdp_turbo.ops.kda import chunk_kda
 from fsdp_turbo.ops.lightning_indexer import lightning_indexer_score
 from fsdp_turbo.ops.moe import grouped_matmul
@@ -1457,15 +1457,17 @@ def _npu_fusion_attention_forward(
     else:
         atten_mask = None
 
-    attn_output = npu_fusion_attention(
+    attn_output = flash_attention(
         query,
         key_states,
         value_states,
         head_num=query.shape[1],
+        input_layout="BNSD",
         atten_mask=atten_mask,
         scale=scaling,
         keep_prob=1.0 - dropout,
-    )
+        inner_precise=1,
+    )[0]
 
     if d_v < d:
         attn_output = attn_output[..., :d_v]

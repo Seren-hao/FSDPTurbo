@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 def _validate_device(device: torch.device) -> None:
     device_name = torch.accelerator.get_device_name(device)
     if "950" not in device_name:
-        raise RuntimeError(f"TileKernels Engram gate requires Ascend 950, got {device_name}.")
+        raise ModuleNotFoundError(f"TileKernels Engram gate requires Ascend 950, got {device_name}.")
 
 
 @lru_cache(maxsize=1)

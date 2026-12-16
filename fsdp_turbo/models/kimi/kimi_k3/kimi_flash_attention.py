@@ -23,7 +23,7 @@ kernel's native causal mode instead:
   the kernel ignores under ``sparse_mode=3``, so mask cost never grows with S.
 * CUDA/CPU: ``torch.nn.functional.scaled_dot_product_attention(is_causal=True)``.
 
-The backend split lives in ``fsdp_turbo.ops.flash_attn.causal_flash_attention``
+The backend split lives in ``fsdp_turbo.ops.flash_attention.causal_flash_attention``
 behind the operator registry (dev-guide rule 3: the model side only calls the
 semantic op), and the SDPA reference keeps bottom-right causal alignment for a
 query block against a longer K/V prefix.
@@ -40,7 +40,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
-from fsdp_turbo.ops.flash_attn import causal_flash_attention
+from fsdp_turbo.ops.flash_attention import causal_flash_attention
 
 
 CP_EXCHANGED_KWARG = "_fsdp_turbo_cp_exchanged"

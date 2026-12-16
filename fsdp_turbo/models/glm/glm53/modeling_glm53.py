@@ -31,7 +31,27 @@ from fsdp_turbo.ops.glm_indexer import attach_indexer_loss, indexer_kl_loss, lig
 from fsdp_turbo.ops.moe import grouped_matmul
 from fsdp_turbo.ops.rms_norm import rms_norm
 from fsdp_turbo.ops.rope import rotary_mul
-from fsdp_turbo.ops.selected_attention import selected_attention
+from fsdp_turbo.ops.flash_attention import flash_attention
+
+
+def _selected_attention(query, key, value, indices, scale):
+    safe = indices.to(dtype=torch.int64, copy=True)
+    key_length = key.shape[1]
+    safe.masked_fill_((safe < 0) | (safe >= key_length), key_length)
+    mask = torch.ones(*indices.shape[:2], key_length + 1, dtype=torch.bool, device=indices.device)
+    mask.scatter_(-1, safe, False)
+    result = flash_attention(
+        query.contiguous(),
+        key.contiguous(),
+        value.contiguous(),
+        query.shape[2],
+        "BSND",
+        atten_mask=mask[..., :key_length].unsqueeze(1).contiguous(),
+        scale=scale,
+    )
+    maximum, total = (tensor[..., 0].transpose(1, 2).unsqueeze(1).contiguous() for tensor in result[1:3])
+    return result[0].contiguous(), maximum, total
+
 
 LossContext = Callable[[torch.Tensor, torch.Tensor, torch.Tensor | None], torch.Tensor]
 _HFExperts = getattr(hf, "GlmMoeDsaExperts", None) or hf.GlmMoeDsaNaiveMoe
@@ -146,7 +166,7 @@ class Glm53Attention(hf.GlmMoeDsaAttention):
         key_nope, values = projected.split([self.qk_nope_head_dim, self.v_head_dim], -1)
         query = torch.cat((query_nope, query_rope), -1).transpose(1, 2).contiguous()
         key = torch.cat((key_nope, key_rope.transpose(1, 2).expand(-1, -1, self.num_heads, -1)), -1).contiguous()
-        output, maximum, total = selected_attention(query, key, values, indices, self.scaling)
+        output, maximum, total = _selected_attention(query, key, values, indices, self.scaling)
         if train_indexer and self.indexer is not None:
             with torch.no_grad():
                 projection_weight = self.kv_b_proj.weight

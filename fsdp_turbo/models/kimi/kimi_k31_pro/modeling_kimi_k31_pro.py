@@ -75,7 +75,7 @@ else:
     flash_attn_varlen_func = None
 from fsdp_turbo.utils.device import get_accelerator_name
 
-from fsdp_turbo.ops.flash_attn import flash_attention_forward
+from fsdp_turbo.ops.flash_attention.flash_attention import transformers_flash_attention
 from fsdp_turbo.ops.rope import rope
 
 
@@ -130,7 +130,7 @@ def multihead_attention(
         output: shape (batch_size, seqlen, dim) or (tot_seqlens, dim) if packing,
             where dim = num_heads * head_dim
     """
-    attn_out, _ = flash_attention_forward(
+    attn_out, _ = transformers_flash_attention(
         module,
         q.transpose(0, 1).unsqueeze(0),
         k.transpose(0, 1).unsqueeze(0),

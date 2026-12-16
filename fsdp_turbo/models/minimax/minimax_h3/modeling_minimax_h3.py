@@ -31,7 +31,7 @@ from fsdp_turbo.distributed.context_parallel.communication import (
     split_forward_gather_backward,
 )
 from fsdp_turbo.distributed.context_parallel.ulysses.ulysses_attention import ulysses_context_parallel_attention
-from fsdp_turbo.ops.flash_attn import flash_attention_forward
+from fsdp_turbo.ops.flash_attention.flash_attention import transformers_flash_attention
 from fsdp_turbo.ops.moe import swiglu
 from fsdp_turbo.ops.rms_norm import rms_norm
 from fsdp_turbo.ops.rope import rotary_mul
@@ -119,7 +119,7 @@ def _sdpa_varlen_attention(q, k, v, cu_seqlens, softmax_scale, module, total_seq
                     query_segment, key_segment, value_segment, scale=softmax_scale
                 ).transpose(1, 2)
             else:
-                output, _ = flash_attention_forward(
+                output, _ = transformers_flash_attention(
                     module, query_segment, key_segment, value_segment, scaling=softmax_scale, is_causal=False
                 )
             if stop > start > 0:

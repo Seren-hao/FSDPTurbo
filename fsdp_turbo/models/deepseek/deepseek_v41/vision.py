@@ -19,10 +19,54 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from fsdp_turbo.ops.vision_flash_attention import vision_flash_attention
+from fsdp_turbo.ops.flash_attention import flash_attention
 from fsdp_turbo.ops.rope import rope
 from fsdp_turbo.ops.rms_norm import rms_norm
 from fsdp_turbo.ops.quantize import swiglu
+
+
+def _vision_attention(query, key, value, sequence_ends=None):
+    if query.shape != key.shape or query.shape != value.shape:
+        raise ValueError("Vision attention requires identical Q/K/V shapes")
+    if sequence_ends is None:
+        if query.ndim != 3 and (query.ndim != 4 or query.shape[0] != 1):
+            raise ValueError("Vision single-image attention expects [S,N,D] or [1,S,N,D] inputs")
+    elif (
+        query.ndim != 3
+        or not sequence_ends
+        or sequence_ends[-1] != query.shape[0]
+        or any(end <= start for start, end in zip((0,) + sequence_ends, sequence_ends))
+    ):
+        raise ValueError("Vision TND attention requires increasing image ends covering all tokens")
+    # Keep the model's existing SDPA policy outside the BF16 fused-kernel range.
+    if query.dtype != torch.bfloat16 or query.shape[-1] > 512:
+        if sequence_ends is None:
+            axis = 0 if query.ndim == 3 else 1
+            return F.scaled_dot_product_attention(
+                query.transpose(axis, axis + 1), key.transpose(axis, axis + 1), value.transpose(axis, axis + 1)
+            ).transpose(axis, axis + 1)
+        return torch.cat(
+            [
+                F.scaled_dot_product_attention(
+                    query[start:end].transpose(0, 1), key[start:end].transpose(0, 1), value[start:end].transpose(0, 1)
+                ).transpose(0, 1)
+                for start, end in zip((0,) + sequence_ends, sequence_ends)
+            ]
+        )
+    unbatched = sequence_ends is None and query.ndim == 3
+    if unbatched:
+        query, key, value = (tensor.unsqueeze(0) for tensor in (query, key, value))
+    output = flash_attention(
+        query.contiguous(),
+        key.contiguous(),
+        value.contiguous(),
+        query.shape[-2],
+        "BSND" if sequence_ends is None else "TND",
+        scale=query.shape[-1] ** -0.5,
+        actual_seq_qlen=sequence_ends,
+        actual_seq_kvlen=sequence_ends,
+    )[0]
+    return output.squeeze(0) if unbatched else output
 
 
 @lru_cache(8)
@@ -93,12 +137,12 @@ class Attention(nn.Module):
         k = apply_rotary(k, cos, sin)
 
         def attend(q_part, k_part, v_part):
-            return vision_flash_attention(q_part, k_part, v_part)
+            return _vision_attention(q_part, k_part, v_part)
 
         if self.use_tnd_vision_flash_attn:
             if sequence_ends is None:
                 sequence_ends = tuple(accumulate(sequence_lengths)) if sequence_lengths is not None else (n,)
-            o = vision_flash_attention(q, k, v, sequence_ends=sequence_ends)
+            o = _vision_attention(q, k, v, sequence_ends=sequence_ends)
         elif sequence_lengths is None:
             o = attend(q, k, v)
         else:

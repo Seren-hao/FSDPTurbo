@@ -51,7 +51,7 @@ from fsdp_turbo.modules.gated_delta_net import GatedDeltaNet, expand_gdn_heads
 from fsdp_turbo.ops.causal_conv1d import causal_conv1d, causal_conv1d_update
 from fsdp_turbo.ops.chunk_gated_delta_rule import chunk_gated_delta_rule
 from fsdp_turbo.ops.fused_recurrent_gated_delta_rule import fused_recurrent_gated_delta_rule
-from fsdp_turbo.ops.flash_attn import flash_attention_forward
+from fsdp_turbo.ops.flash_attention.flash_attention import transformers_flash_attention
 from fsdp_turbo.ops.moe import grouped_matmul, permute, swiglu, unpermute
 from fsdp_turbo.ops.rms_norm import rms_norm
 from fsdp_turbo.ops.rope import rotary_mul
@@ -60,7 +60,7 @@ from ...utils import register_model
 
 def _attention_interface(implementation: str) -> Callable:
     if implementation == "flash_attention_2":
-        return flash_attention_forward
+        return transformers_flash_attention
     return ALL_ATTENTION_FUNCTIONS.get_interface(implementation, hf.eager_attention_forward)
 
 

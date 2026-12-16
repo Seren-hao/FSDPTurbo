@@ -33,11 +33,14 @@ class OpsConfig:
     add_rms_norm: Backend | None = None
     block_sparse_attention: Backend | None = None
     block_sparse_attention_tnd: Backend | None = None
+    causal_flash_attention: Backend | None = None
     clipped_swiglu: Backend | None = None
     compressor: Backend | None = None
     csa_compress_regions: Backend | None = None
     einsum: Backend | None = None
     engram_gate: Backend | None = None
+    flash_attention: Backend | None = None
+    transformers_flash_attention: Backend | None = None
     hf32_linear: Backend | None = None
     inplace_rope: Backend | None = None
     lightning_indexer: Backend | None = None
@@ -63,5 +66,4 @@ class OpsConfig:
     sparse_lightning_indexer_kl_loss_grad: Backend | None = None
     sqrtsoftplus_router: Backend | None = None
     text_gated_residual: Backend | None = None
-    vision_flash_attention: Backend | None = None
     config: OpsPolicyConfig = field(default_factory=OpsPolicyConfig)

@@ -216,7 +216,7 @@ SparseFlashMla路径时，设置`FSDP_TURBO_CMP_MASK_MODE_WITHOUT_KV=3`；<term>
 | Clipped SwiGLU前反向融合 | 可选；设置 `ops.clipped_swiglu: ascendc`，模型的 `swiglu_limit` 必须大于 0 |
 | Inplace-RoPE Triton算子 | 可选；设置 `ops.inplace_rope: triton` |
 | DeepGEMM attention输出投影 | 可选；设置顶层`ops.einsum: deepgemm`，仅优化BF16 NPU的`wo_a` |
-| 视觉 FlashAttentionScore/Grad 融合算子 | 可选；设置 `ops.vision_flash_attention: ascendc`；仅支持 BF16 |
+| 视觉FlashAttentionScore/Grad融合算子 | 可选；设置`ops.flash_attention: ascendc`；仅支持BF16 |
 | CSA2 activation recompute | BSND CP和TND支持Block重计算，跨层状态显式传递 |
 | Engram BF16 训练、哈希表常驻行切分 | 支持（CPU 两进程已验证） |
 | Engram Host BF16 + ActiveRowAdam FP32 moments | 已接入可选后端；ElasticBuffer 需要配套 CANN 算子包 |
@@ -255,7 +255,7 @@ distributed:
 
 TP、Ulysses和KCP均设为1，关闭`memory.chunk_batch`。示例Trainer按CP大小和各层压缩比向右补齐序列，补齐后长度须在`data.max_seq_length`以内。各rank传入完整、未移位的`labels`。
 
-SparseFlashMla通过顶层`ops.sparse_flash_mla: ascendc`选择CANN实现；设为`eager`仅支持BSND的PyTorch参考实现。允许开启`ops.clipped_swiglu: ascendc`和`ops.vision_flash_attention: ascendc`；Compressor通过顶层`ops.compressor: ascendc`选择CANN实现。mHC通过顶层`ops.mhc_pre_sinkhorn_premix: ascendc`和`ops.mhc_post: ascendc`选择AscendC实现。
+SparseFlashMla通过顶层`ops.sparse_flash_mla: ascendc`选择CANN实现；设为`eager`仅支持BSND的PyTorch参考实现。允许开启`ops.clipped_swiglu: ascendc`和`ops.flash_attention: ascendc`；Compressor通过顶层`ops.compressor: ascendc`选择CANN实现。mHC通过顶层`ops.mhc_pre_sinkhorn_premix: ascendc`和`ops.mhc_post: ascendc`选择AscendC实现。
 
 Atlas A3训练系列产品和Atlas A2训练系列产品配置`ops.lightning_indexer_v2`及`ops.sparse_lightning_indexer`；Ascend 950PR&950DT系列产品配置`ops.quant_lightning_indexer_v2`及`ops.quant_sparse_lightning_indexer`。每组必须成对配置，未配置时使用非量化eager参考实现。
 
@@ -576,4 +576,4 @@ packed-TND的runtime由 `tnd.py` 统一装配：CP阶段调用 `install_tnd_cont
 
 本示例从`model.config_path`指向的模型JSON读取长序列分块参数，FSDPTraining则可在YAML的`model`段配置。做整层重计算时，在`recompute_plan`中指定`model.layers.{*}`或具体层，设置`flatten_inputs: true`、`early_stop: false`，以便重放跨层KV和CP/EP通信。[分块参数定义](../../fsdp_turbo/models/deepseek/deepseek_v41/model_args.py)
 
-<term>Ascend 950PR&950DT系列产品</term>的BSND CP还可开启`ops.compressor: ascendc`、`ops.clipped_swiglu: ascendc`和`ops.vision_flash_attention: ascendc`。mHC通过顶层`ops.mhc_pre_sinkhorn_premix: ascendc`和`ops.mhc_post: ascendc`选择Ascend C实现。
+<term>Ascend 950PR&950DT系列产品</term>的BSND CP还可开启`ops.compressor: ascendc`、`ops.clipped_swiglu: ascendc`和`ops.flash_attention: ascendc`。mHC通过顶层`ops.mhc_pre_sinkhorn_premix: ascendc`和`ops.mhc_post: ascendc`选择Ascend C实现。

@@ -31,7 +31,7 @@ ops:
   sparse_lightning_indexer: ascendc
   hf32_linear: ascendc
   einsum: eager
-  vision_flash_attention: ascendc
+  flash_attention: ascendc
   rope: ascendc
   inplace_rope: eager
   partial_rope: eager

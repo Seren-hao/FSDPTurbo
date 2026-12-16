@@ -12,33 +12,41 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Resolve CANN backward exports across supported wheel layouts."""
+"""Check the packaged CANN mHC post interface without a native installation."""
 
-from types import SimpleNamespace
+from pathlib import Path
+import runpy
+import sys
+from unittest.mock import Mock
 
 import pytest
+import torch
 
-from fsdp_turbo.ops.mhc import mhc_ascendc
+from fsdp_turbo.ops import mhc, registry
 
 
-@pytest.mark.parametrize('layout', ['flat', 'nested'])
-def test_backward_registration_without_top_level_exports(monkeypatch, request, layout):
-    namespace = SimpleNamespace()
-    forward, backward = object(), object()
-    symbols = {'mhc_post': forward, 'mhc_post_backward': backward}
-    prefix = 'cann_ops_transformer.ops.' + ('mhc.' if layout == 'nested' else '')
+def test_mhc_post_packaged_exports(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify the CANN argument order and gradient routing through autograd."""
+    cann = Mock(spec=["mhc_post", "mhc_post_backward"])
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", cann)
+    monkeypatch.setattr(registry, "register_op", lambda *args, **kwargs: lambda func: func)
+    adapter = runpy.run_path(str(Path(mhc.__file__).with_name("mhc_ascendc.py")))
 
-    def import_module(name):
-        if name in ('cann_ops_transformer', 'cann_ops_transformer.ops'):
-            return SimpleNamespace()
-        for symbol, function in symbols.items():
-            if name == prefix + symbol:
-                setattr(namespace, symbol, SimpleNamespace(default=function))
-                return SimpleNamespace()
-        raise ModuleNotFoundError(name)
+    inputs = (
+        torch.randn(1, 2, 4, 8, requires_grad=True),
+        torch.randn(1, 2, 4, 4, requires_grad=True),
+        torch.randn(1, 2, 8, requires_grad=True),
+        torch.randn(1, 2, 4, requires_grad=True),
+    )
+    gradients = tuple(torch.randn_like(tensor) for tensor in inputs)
+    cann.mhc_post.return_value = torch.randn_like(inputs[0])
+    cann.mhc_post_backward.return_value = gradients
 
-    monkeypatch.setattr(mhc_ascendc, 'import_module', import_module)
-    monkeypatch.setattr(mhc_ascendc, 'torch', SimpleNamespace(ops=SimpleNamespace(cann_ops_transformer=namespace)))
-    mhc_ascendc._get_mhc_ops.cache_clear()
-    request.addfinalizer(mhc_ascendc._get_mhc_ops.cache_clear)
-    assert mhc_ascendc._get_mhc_ops('mhc_post') == (forward, backward)
+    output = adapter["_MhcPostFunction"].apply(*inputs)
+    cann.mhc_post.assert_called_once_with(*inputs)
+    torch.testing.assert_close(output, cann.mhc_post.return_value)
+    upstream = torch.randn_like(output)
+    output.backward(upstream)
+    cann.mhc_post_backward.assert_called_once_with(upstream, *inputs)
+    for tensor, gradient in zip(inputs, gradients, strict=True):
+        torch.testing.assert_close(tensor.grad, gradient)

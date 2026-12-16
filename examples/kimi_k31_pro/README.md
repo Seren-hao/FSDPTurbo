@@ -66,7 +66,7 @@ CONFIG_FILE=/path/to/config.yaml NUM_HIDDEN_LAYERS=4 bash examples/kimi_k31_pro/
 
 ## 设备适配
 
-示例目录为`examples/kimi_k31_pro`，模型结构目录为`fsdp_turbo/models/kimi/kimi_k31_pro/`，训练接口为`KimiK31ProTrainingModel`。模型注册入口为`register_kimi_k31_pro`，注册类型为`kimi_k31_pro`；使用旧模块路径、类名或注册类型的调用方需要同步更新。视觉注意力通过`flash_attention_forward`根据query张量的设备分发，模型侧不重复传入`device_type`。
+示例目录为`examples/kimi_k31_pro`，模型结构目录为`fsdp_turbo/models/kimi/kimi_k31_pro/`，训练接口为`KimiK31ProTrainingModel`。模型注册入口为`register_kimi_k31_pro`，注册类型为`kimi_k31_pro`；使用旧模块路径、类名或注册类型的调用方需要同步更新。视觉注意力通过`transformers_flash_attention`根据query张量的设备分发，模型侧不重复传入`device_type`。
 
 DSA通过`ops/`语义接口调用稀疏注意力。SFA的`ascendc`实现统一通过TorchNPU的`npu_sparse_flash_attention`和`npu_sparse_flash_attention_grad`执行前向与反向，BSND、TND及softmax统计量路径均不再调用`cann_ops_transformer`的SFA/SFAG接口。缺少任一TorchNPU接口时明确报错；需要通用参考实现时配置`ops.sparse_flash_attention=eager`。BSND统计量归一化为`[B,S,H]`，TND统计量为`[T,H]`，TND索引为文档内局部下标。`npu_sparse_flash_attention_grad`要求候选槽位数为1024至8192之间的1024的整数倍，本例的`index_topk=2048`满足该约束。
 

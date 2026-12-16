@@ -20,9 +20,7 @@ from fsdp_turbo.ops.cpu.payload_quant import (
 )
 from fsdp_turbo.ops.cpu.attn_res import attn_res_cpu
 from fsdp_turbo.ops.cpu.causal_conv1d import causal_conv1d_cpu, causal_conv1d_update_cpu
-from fsdp_turbo.ops.cpu.fused_attention import npu_fusion_attention_cpu
 from fsdp_turbo.ops.cpu.glm_indexer import lightning_indexer_cpu, indexer_kl_loss_cpu
-from fsdp_turbo.ops.cpu.selected_attention import selected_attention_cpu
 from fsdp_turbo.ops.cpu.grouped_matmul import grouped_matmul_cpu, w4a16_grouped_matmul_cpu
 from fsdp_turbo.ops.cpu.grouped_matmul_mc2 import all2all_grouped_matmul_cpu, grouped_matmul_all2all_cpu
 from fsdp_turbo.ops.cpu.lightning_indexer_score import lightning_indexer_score_torch
@@ -42,7 +40,6 @@ from fsdp_turbo.ops.cpu.permute import permute_cpu, unpermute_cpu
 from fsdp_turbo.ops.cpu.qsa import qsa_compress_block_keys_cpu, qsa_reference_mask, qsa_selected_token_mask_cpu
 from fsdp_turbo.ops.cpu.sinkhorn import hc_split_sinkhorn_cpu
 from fsdp_turbo.ops.cpu.situ_glu import situ_glu_cpu
-from fsdp_turbo.ops.cpu.flash_attn import flash_attention_cpu
 
 from fsdp_turbo.ops.cpu.sparse_indexer_loss import sparse_indexer_gradient_torch
 
@@ -50,7 +47,6 @@ from fsdp_turbo.ops.cpu.sparse_indexer_loss import sparse_indexer_gradient_torch
 __all__ = [
     'lightning_indexer_cpu',
     'indexer_kl_loss_cpu',
-    'selected_attention_cpu',
     'sparse_indexer_gradient_torch',
     'dequant_fp8_blockwise_cpu',
     'dequant_int8_per_row_cpu',
@@ -60,7 +56,6 @@ __all__ = [
     'attn_res_cpu',
     'causal_conv1d_cpu',
     'causal_conv1d_update_cpu',
-    'npu_fusion_attention_cpu',
     'grouped_matmul_cpu',
     'w4a16_grouped_matmul_cpu',
     'all2all_grouped_matmul_cpu',
@@ -82,5 +77,4 @@ __all__ = [
     'qsa_compress_block_keys_cpu',
     'hc_split_sinkhorn_cpu',
     'situ_glu_cpu',
-    'flash_attention_cpu',
 ]

@@ -216,7 +216,7 @@ use the default value.
 | Clipped SwiGLU forward and backward fusion | Optional; set `ops.clipped_swiglu: ascendc`, and the model's `swiglu_limit` must be greater than 0 |
 | Inplace-RoPE Triton operator | Optional; set `ops.inplace_rope: triton` |
 | DeepGEMM attention output projection | Optional; set top-level `ops.einsum: deepgemm`, optimizing only `wo_a` for BF16 NPU |
-| Vision FlashAttentionScore/Grad fusion operator | Optional; set `ops.vision_flash_attention: ascendc`; supports only BF16 |
+| Vision FlashAttentionScore/Grad fusion operator | Optional; set `ops.flash_attention: ascendc`; supports only BF16 |
 | CSA2 activation recompute | BSND CP and TND support Block recomputation, with cross-layer state explicitly passed |
 | Engram BF16 training, hash table resident row splitting | Supported (validated on CPU with two processes) |
 | Engram Host BF16 + ActiveRowAdam FP32 moments | Optional backend integrated; ElasticBuffer requires supporting CANN operator package |
@@ -243,7 +243,7 @@ distributed:
 
 TP, Ulysses, and KCP are all set to 1, and `memory.chunk_batch` is disabled. The example Trainer pads the sequence to the right according to the CP size and the compression ratio of each layer, and the padded length must be within `data.max_seq_length`. Each rank passes the complete, unshifted `labels`.
 
-SparseFlashMla selects the CANN implementation through top-level `ops.sparse_flash_mla: ascendc`; setting it to `eager` supports only the BSND PyTorch reference implementation. Enabling `model.use_fused_lightning_indexer`, `ops.clipped_swiglu: ascendc`, and `ops.vision_flash_attention: ascendc` is allowed; Compressor selects the CANN implementation through top-level `ops.compressor: ascendc`. mHC selects the AscendC implementation through top-level `ops.mhc_pre_sinkhorn_premix: ascendc` and `ops.mhc_post: ascendc`.
+SparseFlashMla selects the CANN implementation through top-level `ops.sparse_flash_mla: ascendc`; setting it to `eager` supports only the BSND PyTorch reference implementation. Enabling `model.use_fused_lightning_indexer`, `ops.clipped_swiglu: ascendc`, and `ops.flash_attention: ascendc` is allowed; Compressor selects the CANN implementation through top-level `ops.compressor: ascendc`. mHC selects the AscendC implementation through top-level `ops.mhc_pre_sinkhorn_premix: ascendc` and `ops.mhc_post: ascendc`.
 
 When recomputation is enabled per Block, the cross-layer KV and index states are explicitly passed, and the CP/EP communication is fully replayed.
 

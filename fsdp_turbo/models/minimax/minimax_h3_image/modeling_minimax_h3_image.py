@@ -40,7 +40,7 @@ from fsdp_turbo.distributed.context_parallel.communication import (
 from fsdp_turbo.distributed.context_parallel.ulysses.ulysses_attention import (
     ulysses_context_parallel_attention,
 )
-from fsdp_turbo.ops.flash_attn import flash_attention_forward
+from fsdp_turbo.ops.flash_attention.flash_attention import transformers_flash_attention
 from fsdp_turbo.ops.quantize import swiglu as fused_swiglu
 
 from .constants import (
@@ -216,7 +216,7 @@ class MiniMaxH3ImageAttention(nn.Module):
             if self.config._attn_implementation in ("eager", "sdpa"):
                 out = F.scaled_dot_product_attention(q_bnsd, k_bnsd, v_bnsd, is_causal=False)
                 return out.transpose(1, 2)  # BNSD -> BSND
-            out, _ = flash_attention_forward(
+            out, _ = transformers_flash_attention(
                 self,
                 q_bnsd,
                 k_bnsd,

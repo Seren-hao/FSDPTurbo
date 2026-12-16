@@ -8,7 +8,7 @@ import torch
 from torch.utils.checkpoint import checkpoint
 from einops import rearrange
 
-from fsdp_turbo.ops.vision_flash_attention import vision_flash_attention
+from fsdp_turbo.ops.flash_attention import flash_attention
 
 # pylint: disable=relative-beyond-top-level
 from .ltx2_common import rms_norm, Modality
@@ -522,8 +522,20 @@ class Attention(torch.nn.Module):
         query = q.unflatten(-1, (self.heads, self.dim_head))
         key = k.unflatten(-1, (self.heads, self.dim_head))
         value = v.unflatten(-1, (self.heads, self.dim_head))
-        if mask is None and query.shape[0] == key.shape[0]:
-            out = vision_flash_attention(query, key, value)
+        if (
+            mask is None
+            and query.shape[0] == key.shape[0]
+            and all(tensor.dtype == torch.bfloat16 for tensor in (query, key, value))
+            and self.dim_head <= 512
+        ):
+            out = flash_attention(
+                query.contiguous(),
+                key.contiguous(),
+                value.contiguous(),
+                self.heads,
+                "BSND",
+                scale=1.0 / math.sqrt(self.dim_head),
+            )[0]
         else:
             out = torch.nn.functional.scaled_dot_product_attention(
                 query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2), attn_mask=mask

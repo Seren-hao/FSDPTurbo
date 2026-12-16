@@ -20,7 +20,9 @@ from fsdp_turbo.ops.registry import (
     set_ops_backend_config,
 )
 import fsdp_turbo.ops.cpu
+from fsdp_turbo.ops.flash_attention import transformers_flash_attention
 from fsdp_turbo.ops import (
+    flash_attention,
     block_sparse_attention,
     csa_compress_regions,
     region_attention_logsumexp,
@@ -53,7 +55,6 @@ from fsdp_turbo.ops import (
     sparse_flash_attention,
     sparse_flash_mla,
     sparse_lightning_indexer_kl_loss_grad,
-    vision_flash_attention,
 )
 from fsdp_turbo.utils.device import get_accelerator_name
 
@@ -84,6 +85,8 @@ __all__ = [
     'rms_norm_gated',
     'text_gated_residual',
     'qsa_id2mask',
+    'flash_attention',
+    'transformers_flash_attention',
     'block_sparse_attention',
     'csa_compress_regions',
     'region_attention_logsumexp',
@@ -113,5 +116,4 @@ __all__ = [
     'fused_matmul',
     'hf32_linear',
     'rope',
-    'vision_flash_attention',
 ]

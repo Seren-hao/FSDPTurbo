@@ -2140,7 +2140,7 @@ def load_config_from_yaml(
     if isinstance(model_raw, dict) and removed_ops & model_raw.keys():
         raise ValueError(
             f"Model operator options {sorted(removed_ops & model_raw.keys())} have been removed; "
-            "configure inplace_rope, partial_rope, einsum and vision_flash_attention "
+            "configure inplace_rope, partial_rope, einsum and flash_attention "
             "in top-level ops."
         )
     if isinstance(model_raw, dict) and model_option_migrations:

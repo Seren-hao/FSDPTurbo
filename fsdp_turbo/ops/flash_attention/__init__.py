@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Public vision attention interface."""
+from .flash_attention import causal_flash_attention, flash_attention, transformers_flash_attention
 
-from .vision_flash_attention import vision_flash_attention
-
-__all__ = ["vision_flash_attention"]
+__all__ = ["flash_attention", "transformers_flash_attention", "causal_flash_attention"]

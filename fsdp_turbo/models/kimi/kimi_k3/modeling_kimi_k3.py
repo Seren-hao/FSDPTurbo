@@ -92,7 +92,8 @@ from fsdp_turbo.distributed.context_parallel.kda_hybrid.p2p import (
 from fsdp_turbo.distributed.context_parallel.ulysses.utils import ulysses_all_to_all
 from fsdp_turbo.distributed.context_parallel.kv_allgather.utils import kv_allgather
 from fsdp_turbo.ops.kda_p2p import chunk_kda_p2p
-from fsdp_turbo.ops.flash_attn import flash_attention_forward, vision_attention
+from fsdp_turbo.ops.flash_attention import flash_attention
+from fsdp_turbo.ops.flash_attention.flash_attention import transformers_flash_attention
 from fsdp_turbo.ops.rope import rope
 
 from .kimi_moe_patch import apply_kimi_k3_moe_patch
@@ -127,28 +128,36 @@ def multihead_attention(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
-    q_cu_seqlens: torch.Tensor | None = None,
-    k_cu_seqlens: torch.Tensor | None = None,
+    q_cu_seqlens: torch.Tensor | list[int] | tuple[int, ...] | None = None,
+    k_cu_seqlens: torch.Tensor | list[int] | tuple[int, ...] | None = None,
     max_seqlen_q: int | None = None,
     max_seqlen_k: int | None = None,
     deterministic: bool = False,
-):
+) -> torch.Tensor:
     """Multi-head attention using flash attention 2.
 
     Args:
         q, k, v: tensor of shape (batch_size, seqlen, num_heads, head_dim),
             or (tot_seqlens, num_heads, head_dim) if packing.
-        q_cu_seqlens (torch.Tensor): cumulative sequence lengths of q.
-            The first element should be 0 and the last element should be q.shape[0].
-        k_cu_seqlens (torch.Tensor): cumulative sequence lengths of k.
-            The first element should be 0 and the last element should be k.shape[0].
+        q_cu_seqlens, k_cu_seqlens: cumulative sequence lengths of q and k.
+            NPU uses native cumulative endpoints; other devices require the
+            initial zero expected by flash_attn_varlen_func.
 
     Returns:
         output: shape (batch_size, seqlen, dim) or (tot_seqlens, dim) if packing,
             where dim = num_heads * head_dim
     """
     if get_accelerator_name() == "npu":
-        attn_out = vision_attention(q, k, v, q_cu_seqlens, k_cu_seqlens)
+        attn_out = flash_attention(
+            q,
+            k,
+            v,
+            q.shape[1],
+            "TND",
+            scale=q.shape[-1] ** -0.5,
+            actual_seq_qlen=q_cu_seqlens.tolist() if isinstance(q_cu_seqlens, torch.Tensor) else q_cu_seqlens,
+            actual_seq_kvlen=k_cu_seqlens.tolist() if isinstance(k_cu_seqlens, torch.Tensor) else k_cu_seqlens,
+        )[0]
     else:
         attn_out = flash_attn_varlen_func(
             q,
@@ -1703,7 +1712,7 @@ def build_kimi_k3_hybrid_cp_class(
             original_value_dim = value.shape[-1]
             if value.shape[-1] < query.shape[-1]:
                 value = F.pad(value, (0, query.shape[-1] - value.shape[-1]))
-            output = flash_attention_forward(
+            output = transformers_flash_attention(
                 self,
                 query,
                 key,

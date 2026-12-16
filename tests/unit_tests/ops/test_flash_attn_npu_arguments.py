@@ -24,14 +24,16 @@ def test_packed_attention_preserves_cumulative_boundaries(monkeypatch, boundarie
         return (query,)
 
     monkeypatch.setitem(sys.modules, 'torch_npu', SimpleNamespace(npu_fusion_attention=fake_fusion_attention))
-    monkeypatch.setattr(registry, 'register_op', lambda *args: lambda operator: operator)
-    path = Path(__file__).resolve().parents[3] / 'fsdp_turbo/ops/npu/flash_attn.py'
+    monkeypatch.setattr(registry, 'register_op', lambda *args, **kwargs: lambda operator: operator)
+    path = (
+        Path(__file__).resolve().parents[3] / 'fsdp_turbo/ops/flash_attention/transformers_flash_attention_ascendc.py'
+    )
     spec = importlib.util.spec_from_file_location('test_flash_attn_npu_impl', path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     query = torch.randn(1, 7, 2, 4)
 
-    output, _ = module.flash_attention_npu(
+    output, _ = module.transformers_flash_attention_ascendc(
         None,
         query,
         query,

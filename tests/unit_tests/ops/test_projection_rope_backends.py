@@ -1,7 +1,5 @@
 """Focused regressions for behavior affected by the operator migration."""
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 import torch.nn.functional as F
@@ -9,11 +7,6 @@ import torch.nn.functional as F
 from fsdp_turbo.ops import registry
 from fsdp_turbo.ops.hf32_linear import hf32_linear
 from fsdp_turbo.ops.rope import inplace_rope, partial_rope, rope_ascendc, rope_eager, rope_triton
-from fsdp_turbo.ops.vision_flash_attention import (
-    vision_flash_attention,
-    vision_flash_attention_ascendc,
-    vision_flash_attention_eager,
-)
 
 
 @pytest.fixture(autouse=True)
@@ -83,27 +76,19 @@ def test_partial_rope_missing_triton_raises_without_switching_backend(monkeypatc
 
 
 @pytest.mark.parametrize("layout", ["unbatched", "bsnd", "tnd"])
-def test_vision_cached_backend_keeps_dtype_and_capacity_fallback(monkeypatch, layout):
-    adapter = vision_flash_attention_ascendc
-    eager = vision_flash_attention_eager.vision_flash_attention
-    monkeypatch.setitem(
-        registry._BACKEND_REGISTRY["vision_flash_attention"], "ascendc", {"cpu": adapter.vision_flash_attention}
-    )
-    registry.set_ops_backend_config({"vision_flash_attention": "ascendc"})
-    validate = adapter._validate_kernel_input
-    monkeypatch.setattr(
-        adapter,
-        "_validate_kernel_input",
-        lambda tensor: validate(SimpleNamespace(device=SimpleNamespace(type="npu"), shape=tensor.shape)),
-    )
+def test_vision_model_keeps_dtype_and_capacity_policy(monkeypatch, layout):
+    from fsdp_turbo.models.deepseek.deepseek_v41 import vision
+    from fsdp_turbo.ops.flash_attention import flash_attention
+
+    registry.set_ops_backend_config({"flash_attention": "eager"})
     calls = []
+
+    def record(*args, **kwargs):
+        calls.append(args[0].shape[-1])
+        return flash_attention(*args, **kwargs)
+
+    monkeypatch.setattr(vision, "flash_attention", record)
     ends = (2, 5) if layout == "tnd" else None
-
-    def native_attention(query, key, value, heads, **kwargs):
-        calls.append((query.shape[-1], kwargs["input_layout"], heads, kwargs["actual_seq_qlen"]))
-        return (eager(query, key, value, sequence_ends=kwargs["actual_seq_qlen"]),)
-
-    monkeypatch.setattr(adapter, "_get_fusion_attention", lambda: native_attention)
     for width, dtype in (
         (512, torch.bfloat16),
         (4, torch.float32),
@@ -113,16 +98,29 @@ def test_vision_cached_backend_keeps_dtype_and_capacity_fallback(monkeypatch, la
     ):
         shape = (1, 5, 2, width) if layout == "bsnd" else (5, 2, width)
         tensors = [torch.randn(shape, dtype=dtype, requires_grad=True) for _ in range(3)]
-        actual = vision_flash_attention(*tensors, sequence_ends=ends)
-        expected = eager(*tensors, sequence_ends=ends)
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        actual = vision._vision_attention(*tensors, sequence_ends=ends)
+        axis = 1 if layout == "bsnd" else 0
+        if ends:
+            expected = torch.cat(
+                [
+                    torch.nn.functional.scaled_dot_product_attention(
+                        *(t[start:end].transpose(0, 1) for t in tensors)
+                    ).transpose(0, 1)
+                    for start, end in zip((0,) + ends, ends)
+                ]
+            )
+        else:
+            expected = torch.nn.functional.scaled_dot_product_attention(
+                *(t.transpose(axis, axis + 1) for t in tensors)
+            ).transpose(axis, axis + 1)
+        tolerance = 0.02 if dtype == torch.bfloat16 and width <= 512 else 0
+        torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
         gradient = torch.randn_like(actual)
         for result, reference in zip(
-            torch.autograd.grad(actual, tensors, gradient),
-            torch.autograd.grad(expected, tensors, gradient),
+            torch.autograd.grad(actual, tensors, gradient), torch.autograd.grad(expected, tensors, gradient)
         ):
-            torch.testing.assert_close(result, reference, rtol=0, atol=0)
-    assert calls == [(512, "TND" if layout == "tnd" else "BSND", 2, ends)] * 2
+            torch.testing.assert_close(result, reference, rtol=tolerance, atol=tolerance)
+    assert calls == [512, 512]
 
 
 @pytest.mark.parametrize("key_length", [7, 11])
@@ -143,31 +141,21 @@ def test_bsnd_forward_backward(device, key_length):
     expected = (((query @ key.transpose(-2, -1)) * (64**-0.5)).softmax(-1) @ value).transpose(1, 2)
     expected_grads = torch.autograd.grad(expected, inputs, probe.float())
     tensors = tuple(tensor.detach().to(device).requires_grad_() for tensor in inputs)
-    actual = vision_flash_attention(*tensors)
+    from fsdp_turbo.ops.flash_attention import flash_attention
+
+    actual = flash_attention(*tensors, 2, "BSND", scale=64**-0.5)[0]
     gradients = torch.autograd.grad(actual, tensors, probe.to(device))
     tolerance = 0.02 if device == "npu" else 1e-5
     for result, reference in zip((actual, *gradients), (expected, *expected_grads), strict=True):
         torch.testing.assert_close(result.cpu().float(), reference.float(), rtol=tolerance, atol=tolerance)
 
 
-@pytest.mark.parametrize(
-    "key_shape,value_shape",
-    [
-        ((1, 5, 2, 16), (1, 5, 2, 16)),
-        ((2, 5, 1, 16), (2, 5, 1, 16)),
-        ((2, 5, 2, 8), (2, 5, 2, 8)),
-        ((2, 5, 2, 16), (2, 4, 2, 16)),
-    ],
-)
-def test_bsnd_incompatible_shapes(key_shape, value_shape):
-    with pytest.raises(ValueError, match="BSND"):
-        vision_flash_attention(torch.randn(2, 7, 2, 16), torch.randn(key_shape), torch.randn(value_shape))
-
-
 def test_packed_attention_still_requires_matching_lengths():
     query, key = torch.randn(7, 2, 16), torch.randn(5, 2, 16)
+    from fsdp_turbo.models.deepseek.deepseek_v41.vision import _vision_attention
+
     with pytest.raises(ValueError, match="identical"):
-        vision_flash_attention(query, key, key, sequence_ends=(2, 7))
+        _vision_attention(query, key, key, sequence_ends=(2, 7))
 
 
 @pytest.mark.parametrize(
@@ -182,6 +170,8 @@ def test_packed_attention_still_requires_matching_lengths():
     ],
 )
 def test_invalid_layout_or_sequence_ends(shape, ends):
+    from fsdp_turbo.models.deepseek.deepseek_v41.vision import _vision_attention
+
     tensor = torch.randn(shape)
     with pytest.raises(ValueError):
-        vision_flash_attention(tensor, tensor, tensor, sequence_ends=ends)
+        _vision_attention(tensor, tensor, tensor, sequence_ends=ends)

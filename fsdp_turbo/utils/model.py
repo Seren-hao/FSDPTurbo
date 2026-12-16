@@ -50,7 +50,7 @@ def set_fused_overrides(model_config, config) -> None:
             ``model`` and ``distributed.cp_plan`` fields are read.
     """
     import dataclasses
-    from fsdp_turbo.ops.flash_attn import register_flash_attention
+    from fsdp_turbo.ops.flash_attention.flash_attention import register_flash_attention
 
     register_flash_attention()
 
