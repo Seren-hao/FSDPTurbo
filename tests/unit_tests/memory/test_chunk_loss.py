@@ -181,3 +181,25 @@ def test_merged_tokens_match_dense_loss_and_gradients(dtype, chunk_size, alpha_l
     torch.testing.assert_close(chunk_weight.grad, weight.grad, **tolerance)
     token_count = int(valid.sum()) if alpha_layout == "scalar" else targets.numel()
     assert chunk_lengths == [min(chunk_size, token_count - start) for start in range(0, token_count, chunk_size)]
+
+
+@pytest.mark.parametrize("budget_mb", [None, 48 / 2**20])
+def test_frozen_head_skips_weight_gradient(monkeypatch, budget_mb):
+    torch.manual_seed(7)
+    hidden = torch.randn(1, 7, 4, requires_grad=True)
+    weight = torch.randn(11, 4)
+    labels = torch.tensor([[1, 2, -100, 4, 5, 6, -100]])
+    expected = F.cross_entropy(F.linear(hidden, weight).flatten(0, 1), labels.flatten())
+    (expected_grad,) = torch.autograd.grad(expected * 2, hidden)
+    arguments = [dict(shift_labels=labels, alpha=labels.ne(-100).sum(), reduction="sum")]
+
+    def unexpected_update(*args, **kwargs):
+        pytest.fail("A frozen head must not accumulate a weight gradient")
+
+    monkeypatch.setattr(torch.Tensor, "addmm_", unexpected_update)
+    actual = chunk_loss(hidden, weight, None, calculate_lm_loss, arguments, 3, weight_grad_tile_mb=budget_mb)
+    assert all(tensor is None or tensor.shape != weight.shape for tensor in actual.grad_fn.saved_tensors)
+    torch.testing.assert_close(actual, expected)
+    (actual * 2).backward()
+    torch.testing.assert_close(hidden.grad, expected_grad)
+    assert weight.grad is None

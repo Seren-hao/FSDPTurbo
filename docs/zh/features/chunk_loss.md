@@ -4,7 +4,7 @@
 
 ## 功能原理
 
-大词表模型（如词表150k+）中，`lm_head`的输出logits形状为`[batch, seq_len, vocab_size]`，全量物化会占用大量显存。Chunk Loss将hidden states沿序列维按`chunk_size`切分，逐块通过`lm_head`计算logits与损失，利用`torch.func.grad_and_value`逐块计算梯度并累加，最后聚合为总损失。
+大词表模型中，`lm_head`的完整logits形状为`[batch, seq_len, vocab_size]`。普通`chunk_loss`按`chunk_size`分块计算logits和损失。冻结`lm_head.weight`时（例如仅训练LoRA适配器），每块仍计算传回隐藏层的梯度，但跳过输出层权重梯度的分配和累加。此优化仅适用于普通`chunk_loss`路径。
 
 ## 配置方法
 

@@ -30,7 +30,7 @@ def _weight_grad_tile_rows(grad_weight, budget_mb):
         or (isinstance(budget_mb, float) and not math.isfinite(budget_mb))
     ):
         raise ValueError("weight_grad_tile_mb must be a finite positive number in MiB, or None.")
-    if budget_mb >= grad_weight.nbytes / (1024 * 1024):
+    if grad_weight is None or budget_mb >= grad_weight.nbytes / (1024 * 1024):
         return None
     row_bytes = grad_weight.size(1) * grad_weight.element_size()
     return max(1, int(budget_mb * (1024 * 1024)) // row_bytes)
@@ -119,7 +119,7 @@ class ChunkLoss(torch.autograd.Function):
             if projection_dtype != torch.float64:
                 projection_dtype = torch.get_autocast_dtype(device.type)
             grad_dtype = torch.promote_types(grad_dtype, projection_dtype)
-        grad_weight = torch.zeros_like(head_weight, dtype=grad_dtype)
+        grad_weight = torch.zeros_like(head_weight, dtype=grad_dtype) if ctx.needs_input_grad[1] else None
         tile_rows = _weight_grad_tile_rows(grad_weight, weight_grad_tile_mb)
         projection_weight = head_weight.to(projection_dtype) if weight_grad_tile_mb is not None else None
         forward_weight = (
@@ -134,7 +134,6 @@ class ChunkLoss(torch.autograd.Function):
         for hidden_states_chunk, grad_inputs_chunk, loss_kwargs in zip(
             hidden_states_chunks, grad_inputs_chunks, loss_kwargs_chunks
         ):
-            flat_hidden = hidden_states_chunk.reshape(-1, head_weight.size(1))
             with torch.enable_grad():
                 per_chunk_loss, logits = loss_forward(
                     hidden_states_chunk.detach().requires_grad_(), forward_weight, None, **loss_kwargs
@@ -145,15 +144,15 @@ class ChunkLoss(torch.autograd.Function):
             chunk_grad_input = grad_logits.matmul(
                 projection_weight if projection_weight is not None else head_weight.to(projection_dtype)
             ).reshape_as(hidden_states_chunk)
-            # addmm_ does not autocast: use the rounded projection operands,
-            # then accumulate directly into dW without a per-chunk [vocab, hidden] gradient.
-            if tile_rows is None:
-                grad_weight.addmm_(grad_logits.to(grad_dtype).t(), flat_hidden.to(projection_dtype).to(grad_dtype))
-            else:
-                _accumulate_weight_gradient(
-                    grad_weight, grad_logits, flat_hidden.to(projection_dtype).to(grad_dtype), tile_rows
-                )
-            del logits, grad_logits, flat_hidden
+            if grad_weight is not None:
+                # Match the projection rounding before accumulating in the gradient dtype.
+                flat_hidden = hidden_states_chunk.reshape(-1, head_weight.size(1)).to(projection_dtype).to(grad_dtype)
+                if tile_rows is None:
+                    grad_weight.addmm_(grad_logits.to(grad_dtype).t(), flat_hidden)
+                else:
+                    _accumulate_weight_gradient(grad_weight, grad_logits, flat_hidden, tile_rows)
+                del flat_hidden
+            del logits, grad_logits
 
             # Accumulate loss and gradients
             accumulated_loss.add_(per_chunk_loss)
@@ -161,12 +160,11 @@ class ChunkLoss(torch.autograd.Function):
             del chunk_grad_input, per_chunk_loss
 
         del projection_weight, forward_weight
-        grad_weight = grad_weight.to(head_weight.dtype)
-        # Convert gradient back to DTensor with the original placement so that
-        # head_weight.grad matches the parameter type expected by the optimizer.
-        if is_dtensor:
-            grad_weight = DTensor.from_local(grad_weight, device_mesh, [Replicate()] * len(placements))
-            grad_weight = grad_weight.redistribute(device_mesh, placements)
+        if grad_weight is not None:
+            grad_weight = grad_weight.to(head_weight.dtype)
+            if is_dtensor:
+                grad_weight = DTensor.from_local(grad_weight, device_mesh, [Replicate()] * len(placements))
+                grad_weight = grad_weight.redistribute(device_mesh, placements)
 
         # Save computed gradients for use in backward pass
         ctx.save_for_backward(grad_inputs, grad_weight)
@@ -185,14 +183,15 @@ class ChunkLoss(torch.autograd.Function):
 
         Returns:
             One gradient per supplied input, including None for an explicit tile budget.
-            Only the gradients of hidden_states and head_weight are non-None.
+            The weight gradient is None when the head is frozen.
         """
         grad_input, grad_weight = ctx.saved_tensors
         # Always apply the upstream scalar.  Comparing a device scalar in a
         # Python ``if`` forces an NPU synchronization and can surface an
         # earlier asynchronous HCCL error as an unrelated stream failure.
         grad_input = grad_input * grad_output[0]
-        grad_weight = grad_weight * grad_output[0]
+        if grad_weight is not None:
+            grad_weight = grad_weight * grad_output[0]
 
         return (grad_input, grad_weight) + (None,) * (len(ctx.needs_input_grad) - 2)
 
@@ -353,8 +352,9 @@ def chunk_loss(
     output projection and re-chunk valid tokens across the batch. Boolean
     indexing scatters input gradients back, leaving ignored rows at zero.
     Other reductions and fully valid or fully ignored batches use the dense path.
-    Weight gradients accumulate in place, promoting mixed FP16/BF16 to FP32,
-    and return in the stored weight dtype.
+    Frozen heads skip weight gradient allocation and accumulation while retaining
+    input gradients. Trainable heads accumulate weight gradients in place,
+    promoting mixed FP16/BF16 to FP32, and return them in the stored weight dtype.
 
     Args:
         hidden_states: Input tensor (e.g., from a transformer) to compute loss on.

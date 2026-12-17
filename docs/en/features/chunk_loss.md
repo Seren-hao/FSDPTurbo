@@ -4,7 +4,7 @@ Chunk loss computation (Chunk Loss) processes the loss computation in pipelined 
 
 ## How It Works
 
-In large-vocabulary models (e.g., vocabulary 150k+), the logits output by `lm_head` have the shape `[batch, seq_len, vocab_size]`, and fully materializing them occupies a large amount of device memory. Chunk Loss splits the hidden states along the sequence dimension by `chunk_size`, computes the logits and loss chunk by chunk through `lm_head`, uses `torch.func.grad_and_value` to compute and accumulate gradients chunk by chunk, and finally aggregates them into the total loss.
+For large vocabularies, materializing the full `[batch, seq_len, vocab_size]` logits can consume substantial memory. The standard `chunk_loss` path computes logits and loss in chunks of up to `chunk_size` tokens. When `lm_head.weight` is frozen, as in adapter-only LoRA training, each chunk still propagates gradients to the hidden states but skips allocating and accumulating the output weight gradient. This optimization applies only to the standard `chunk_loss` path.
 
 ## Configuration
 
