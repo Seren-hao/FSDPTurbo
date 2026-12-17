@@ -131,6 +131,8 @@ files:
     type: upstream
   - path: "./fsdp_turbo/modules/short_conv.py"
     type: upstream
+  - path: "./fsdp_turbo/ops/all_to_all_linear/all_to_all_linear_ascendc.py"
+    type: upstream
   - path: "./fsdp_turbo/ops/causal_conv1d.py"
     type: upstream
   - path: "./fsdp_turbo/ops/chunk_gated_delta_rule/chunk_gated_delta_rule_ascendc.py"

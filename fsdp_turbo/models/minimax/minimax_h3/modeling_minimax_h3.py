@@ -27,10 +27,12 @@ from torch import nn
 
 from fsdp_turbo.distributed.context_parallel.batch import cal_split_sizes
 from fsdp_turbo.distributed.context_parallel.communication import (
+    all_to_all,
     gather_forward_split_backward,
     split_forward_gather_backward,
 )
 from fsdp_turbo.distributed.context_parallel.ulysses.ulysses_attention import ulysses_context_parallel_attention
+from fsdp_turbo.ops.all_to_all_linear import all_to_all_linear
 from fsdp_turbo.ops.flash_attention.flash_attention import transformers_flash_attention
 from fsdp_turbo.ops.moe import swiglu
 from fsdp_turbo.ops.rms_norm import rms_norm
@@ -92,15 +94,105 @@ def _apply_rope(x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
     return torch.cat((x_rot, x_pass), dim=-1)
 
 
-def _modulate_scale_shift(x, shift, scale, indices):
-    return (x * (1.0 + scale.float().index_select(0, indices)) + shift.float().index_select(0, indices)).to(x.dtype)
+def _modulate_scale_shift(x, shift, scale, indices, cast_before_modulation):
+    # FP32 indexing preserves the accumulation dtype for repeated indices in backward.
+    scale = scale.float().index_select(0, indices)
+    shift = shift.float().index_select(0, indices)
+    if cast_before_modulation:
+        scale, shift = scale.to(x.dtype), shift.to(x.dtype)
+    return (x * (1.0 + scale) + shift).to(x.dtype)
 
 
-def _modulate_gate(x, gate, other, indices):
-    return (x + gate.float().index_select(0, indices) * other).to(x.dtype)
+def _modulate_gate(x, gate, other, indices, cast_before_modulation):
+    gate = gate.float().index_select(0, indices)
+    if cast_before_modulation:
+        gate = gate.to(x.dtype)
+    return (x + gate * other).to(x.dtype)
 
 
-def _sdpa_varlen_attention(q, k, v, cu_seqlens, softmax_scale, module, total_seq_len=None, skip_ulysses=False):
+class _H3AsyncQKVProjection(torch.autograd.Function):
+    """Overlap local projections with the exchange from token to head sharding."""
+
+    @staticmethod
+    def forward(ctx, x, weight, q_norm_weight, k_norm_weight, rope_freqs, eps, num_heads, group):
+        size = dist.get_world_size(group)
+        tokens, hidden = x.shape
+        head_dim = q_norm_weight.numel()
+        projection_weight = weight.view(num_heads, 3, head_dim, hidden)
+        packed = x.new_empty((tokens, num_heads, 3, head_dim))
+        pending = []
+        for index, norm_weight in enumerate((q_norm_weight, k_norm_weight, None)):
+            raw = packed[:, :, index]
+            projected = F.linear(x, projection_weight[:, index].flatten(0, 1))
+            raw.copy_(projected.view_as(raw))
+            part = raw
+            if norm_weight is not None:
+                part = rms_norm(part, norm_weight, eps)
+                if rope_freqs is not None:
+                    part = _apply_rope(part, rope_freqs)
+            sent = part.reshape(tokens, size, num_heads // size, head_dim).transpose(0, 1).contiguous()
+            received = torch.empty_like(sent)
+            work = dist.all_to_all_single(received, sent, group=group, async_op=True)
+            pending.append((work, sent, received))
+
+        qkv = []
+        for work, _, received in pending:
+            work.wait()
+            qkv.append(received.flatten(0, 1))
+        ctx.save_for_backward(x, weight, packed, q_norm_weight, k_norm_weight, rope_freqs)
+        ctx.group = group
+        ctx.eps = eps
+        return tuple(qkv)
+
+    @staticmethod
+    def backward(ctx, dq, dk, dv):
+        x, weight, packed, q_norm_weight, k_norm_weight, rope_freqs = ctx.saved_tensors
+        pending = []
+        if torch.is_grad_enabled():
+            # Keep the differentiable collective when the caller requests a gradient graph.
+            dv, dk, dq = (all_to_all(part, ctx.group, scatter_dim=0, gather_dim=1) for part in (dv, dk, dq))
+        else:
+            size = dist.get_world_size(ctx.group)
+            for grad in (dv, dk, dq):
+                sent = grad.reshape(size, x.shape[0], *grad.shape[1:]).contiguous()
+                received = torch.empty_like(sent)
+                work = dist.all_to_all_single(received, sent, group=ctx.group, async_op=True)
+                pending.append((work, sent, received))
+
+        def finish_exchange(exchange):
+            work, _, received = exchange
+            work.wait()
+            # [rank, local tokens, local heads, dim] -> [local tokens, all heads, dim]
+            return received.transpose(0, 1).contiguous().flatten(1, 2)
+
+        with torch.enable_grad():
+            q = packed[:, :, 0].detach().requires_grad_()
+            k = packed[:, :, 1].detach().requires_grad_()
+            qw = q_norm_weight.detach().requires_grad_()
+            kw = k_norm_weight.detach().requires_grad_()
+            q_norm = rms_norm(q, qw, ctx.eps)
+            k_norm = rms_norm(k, kw, ctx.eps)
+            if rope_freqs is not None:
+                # rope_freqs is rebuilt from position ids without trainable inputs, so it needs no gradient.
+                q_norm = _apply_rope(q_norm, rope_freqs)
+                k_norm = _apply_rope(k_norm, rope_freqs)
+            if pending:
+                dq = finish_exchange(pending.pop())
+                dk = finish_exchange(pending.pop())
+            dq, dk, dqw, dkw = torch.autograd.grad((q_norm, k_norm), (q, k, qw, kw), (dq, dk))
+
+        # The packed GEMMs preserve the accumulation order of Linear backward.
+        if pending:
+            dv = finish_exchange(pending.pop())
+        grad_qkv = torch.stack((dq, dk, dv), dim=2).flatten(1)
+        grad_x = grad_qkv @ weight
+        grad_weight = (x.t() @ grad_qkv).t()
+        return grad_x, grad_weight, dqw, dkw, None, None, None, None
+
+
+def _sdpa_varlen_attention(
+    q, k, v, cu_seqlens, softmax_scale, module, total_seq_len=None, skip_ulysses=False, valid_seq_len=None
+):
     if cu_seqlens.numel() > 3:
         raise ValueError("H3 FL2VA currently supports one sample plus alignment padding.")
 
@@ -108,7 +200,8 @@ def _sdpa_varlen_attention(q, k, v, cu_seqlens, softmax_scale, module, total_seq
         # Isolate valid and alignment-padding segments after the shared CP exchange.
         # Return the full padded BSND output for the inverse all-to-all; calling
         # bare non-causal FA on the full sequence would mix padding into valid tokens.
-        boundaries = cu_seqlens.tolist()
+        # A host bound skips the device read and leaves padding outside attention.
+        boundaries = cu_seqlens.tolist() if valid_seq_len is None else (0, valid_seq_len)
         segments = []
         for start, stop in zip(boundaries[:-1], boundaries[1:]):
             if start == stop:
@@ -125,6 +218,8 @@ def _sdpa_varlen_attention(q, k, v, cu_seqlens, softmax_scale, module, total_seq
             if stop > start > 0:
                 output = torch.zeros_like(output)
             segments.append(output)
+        if valid_seq_len is not None and valid_seq_len < query.shape[2]:
+            segments.append(torch.zeros_like(query[:, :, valid_seq_len:].transpose(1, 2)))
         return torch.cat(segments, dim=1)
 
     query, key, value = [tensor.transpose(0, 1).unsqueeze(0) for tensor in (q, k, v)]
@@ -199,9 +294,18 @@ class MiniMaxH3Attention(nn.Module):
         attention_head_dim: int,
         qk_norm_eps: float,
         attn_implementation: str,
+        *,
+        ulysses_use_host_seq_len: bool = False,
+        ulysses_async_qkv: bool = False,
+        ulysses_mc2: bool = False,
+        ulysses_mc2_comm_mode: str | None = None,
     ) -> None:
-        """Initialize the reference H3 component."""
+        """Initialize attention and its optional Ulysses implementations."""
         super().__init__()
+        self.ulysses_use_host_seq_len = ulysses_use_host_seq_len
+        self.ulysses_async_qkv = ulysses_async_qkv
+        self.ulysses_mc2 = ulysses_mc2
+        self.ulysses_mc2_comm_mode = ulysses_mc2_comm_mode
         self.ulysses_group = None
         self.num_heads = num_attention_heads
         self.head_dim = attention_head_dim
@@ -214,17 +318,7 @@ class MiniMaxH3Attention(nn.Module):
         self.k_norm = _norm(attention_head_dim, eps=qk_norm_eps)
         self.out_proj = nn.Linear(inner_dim, hidden_size, bias=False)
 
-    def forward(
-        self,
-        x: torch.Tensor,
-        *,
-        rope_freqs: torch.Tensor | None,
-        cu_seqlens: torch.Tensor,
-        max_seqlen: int | None = None,
-        total_seq_len: int | None = None,
-        skip_ulysses: bool = False,
-    ) -> torch.Tensor:
-        """Compute the H3 component output with reference tensor layout."""
+    def _project_qkv(self, x, rope_freqs):
         total = x.shape[0]
         qkv = self.qkv_proj(x)
         qkv = qkv.view(total, self.num_heads, 3, self.head_dim)
@@ -236,7 +330,52 @@ class MiniMaxH3Attention(nn.Module):
         if rope_freqs is not None:
             q = _apply_rope(q, rope_freqs)
             k = _apply_rope(k, rope_freqs)
-        out = _sdpa_varlen_attention(
+        return q, k, v
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        rope_freqs: torch.Tensor | None,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int | None = None,
+        total_seq_len: int | None = None,
+        skip_ulysses: bool = False,
+    ) -> torch.Tensor:
+        """Project local tokens and restore their layout after attention."""
+        total = x.shape[0]
+        group = self.ulysses_group if not skip_ulysses else None
+        valid_seq_len = max_seqlen if group is not None and self.ulysses_use_host_seq_len else None
+        async_qkv = output_mc2 = False
+        if group is not None and x.device.type == "npu" and (self.ulysses_async_qkv or self.ulysses_mc2):
+            size = dist.get_world_size(group)
+            equal_splits = total_seq_len == total * size
+            async_qkv = self.ulysses_async_qkv and equal_splits and x.dtype == self.qkv_proj.weight.dtype
+            output_mc2 = (
+                self.ulysses_mc2
+                and equal_splits
+                and size in (2, 4, 8, 16)
+                and x.dtype == self.out_proj.weight.dtype
+                and x.dtype in (torch.bfloat16, torch.float16)
+            )
+
+        if async_qkv:
+            q, k, v = _H3AsyncQKVProjection.apply(
+                x,
+                self.qkv_proj.weight,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                rope_freqs,
+                self.q_norm.eps,
+                self.num_heads,
+                group,
+            )
+        else:
+            q, k, v = self._project_qkv(x, rope_freqs)
+            if output_mc2:
+                q, k, v = (all_to_all(part, group, scatter_dim=1, gather_dim=0) for part in (q, k, v))
+
+        attention = _sdpa_varlen_attention(
             q,
             k,
             v,
@@ -244,25 +383,35 @@ class MiniMaxH3Attention(nn.Module):
             softmax_scale=self.softmax_scale,
             module=self,
             total_seq_len=total_seq_len,
-            skip_ulysses=skip_ulysses,
+            skip_ulysses=skip_ulysses or async_qkv or output_mc2,
+            valid_seq_len=valid_seq_len,
         )
-        out = out.reshape(total, self.num_heads * self.head_dim)
-        return self.out_proj(out)
+        if output_mc2:
+            return all_to_all_linear(
+                attention.flatten(1).contiguous(),
+                self.out_proj.weight,
+                group,
+                comm_mode=self.ulysses_mc2_comm_mode,
+            )
+        if async_qkv:
+            attention = all_to_all(attention, group, scatter_dim=0, gather_dim=1)
+        return self.out_proj(attention.reshape(total, self.num_heads * self.head_dim))
 
 
 class MiniMaxH3MLP(nn.Module):
     """MiniMaxH3MLP: H3 structure preserving reference parameter names."""
 
-    def __init__(self, hidden_size: int, ffn_hidden_size: int) -> None:
-        """Initialize the reference H3 component."""
+    def __init__(self, hidden_size: int, ffn_hidden_size: int, *, enable_fused_swiglu: bool = True) -> None:
+        """Build the H3 FFN with optional NPU SwiGLU fusion."""
         super().__init__()
+        self.enable_fused_swiglu = enable_fused_swiglu
         self.fc1 = nn.Linear(hidden_size, ffn_hidden_size * 2, bias=False)
         self.fc2 = nn.Linear(ffn_hidden_size, hidden_size, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Compute the H3 component output with reference tensor layout."""
         hidden = self.fc1(x)
-        hidden = swiglu(hidden, dim=-1, fused=x.device.type == "npu")
+        hidden = swiglu(hidden, dim=-1, fused=self.enable_fused_swiglu and x.device.type == "npu")
         return self.fc2(hidden)
 
 
@@ -304,15 +453,17 @@ class MiniMaxH3TokenRefinerBlock(nn.Module):
         norm_eps: float,
         qk_norm_eps: float,
         attn_implementation: str,
+        *,
+        enable_fused_swiglu: bool = True,
     ) -> None:
-        """Initialize the reference H3 component."""
+        """Build the token refiner block with optional NPU SwiGLU fusion."""
         super().__init__()
         self.norm1 = _norm(hidden_size, eps=norm_eps)
         self.norm2 = _norm(hidden_size, eps=norm_eps)
         self.attn = MiniMaxH3Attention(
             hidden_size, num_attention_heads, attention_head_dim, qk_norm_eps, attn_implementation
         )
-        self.mlp = MiniMaxH3MLP(hidden_size, ffn_hidden_size)
+        self.mlp = MiniMaxH3MLP(hidden_size, ffn_hidden_size, enable_fused_swiglu=enable_fused_swiglu)
 
     def forward(self, x: torch.Tensor, *, cu_seqlens: torch.Tensor, max_seqlen: int | None) -> torch.Tensor:
         """Compute the H3 component output with reference tensor layout."""
@@ -337,8 +488,10 @@ class MiniMaxH3TokenRefiner(nn.Module):
         qk_norm_eps: float,
         final_norm_eps: float,
         attn_implementation: str,
+        *,
+        enable_fused_swiglu: bool = True,
     ) -> None:
-        """Initialize the reference H3 component."""
+        """Build the token refiner with optional NPU SwiGLU fusion."""
         super().__init__()
         self.blocks = nn.ModuleList(
             [
@@ -350,6 +503,7 @@ class MiniMaxH3TokenRefiner(nn.Module):
                     norm_eps,
                     qk_norm_eps,
                     attn_implementation,
+                    enable_fused_swiglu=enable_fused_swiglu,
                 )
                 for _ in range(num_layers)
             ]
@@ -377,15 +531,31 @@ class MiniMaxH3DiTBlock(nn.Module):
         norm_eps: float,
         qk_norm_eps: float,
         attn_implementation: str,
+        *,
+        adaln_cast_before_modulation: bool = False,
+        ulysses_use_host_seq_len: bool = False,
+        ulysses_async_qkv: bool = False,
+        ulysses_mc2: bool = False,
+        ulysses_mc2_comm_mode: str | None = None,
+        enable_fused_swiglu: bool = True,
     ) -> None:
-        """Initialize the reference H3 component."""
+        """Build the DiT block with optional NPU SwiGLU fusion."""
         super().__init__()
+        self.adaln_cast_before_modulation = adaln_cast_before_modulation
         self.norm1 = _norm(hidden_size, eps=norm_eps)
         self.norm2 = _norm(hidden_size, eps=norm_eps)
         self.attn = MiniMaxH3Attention(
-            hidden_size, num_attention_heads, attention_head_dim, qk_norm_eps, attn_implementation
+            hidden_size,
+            num_attention_heads,
+            attention_head_dim,
+            qk_norm_eps,
+            attn_implementation,
+            ulysses_use_host_seq_len=ulysses_use_host_seq_len,
+            ulysses_async_qkv=ulysses_async_qkv,
+            ulysses_mc2=ulysses_mc2,
+            ulysses_mc2_comm_mode=ulysses_mc2_comm_mode,
         )
-        self.mlp = MiniMaxH3MLP(hidden_size, ffn_hidden_size)
+        self.mlp = MiniMaxH3MLP(hidden_size, ffn_hidden_size, enable_fused_swiglu=enable_fused_swiglu)
         self.adaln_proj = MiniMaxH3AdalnProj(
             hidden_size, time_embed_dim, adaln_out_features, expand_ratio=6, modality_num=MINIMAX_H3_ADALN_MODALITY_NUM
         )
@@ -407,16 +577,16 @@ class MiniMaxH3DiTBlock(nn.Module):
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaln_proj(t_emb)
         residual = x
         h = self.norm1(x)
-        h = _modulate_scale_shift(h, shift_msa, scale_msa, combined_indices)
+        h = _modulate_scale_shift(h, shift_msa, scale_msa, combined_indices, self.adaln_cast_before_modulation)
         h = self.attn(
             h, rope_freqs=rope_freqs, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen, total_seq_len=total_seq_len
         )
-        x = _modulate_gate(residual, gate_msa, h, combined_indices)
+        x = _modulate_gate(residual, gate_msa, h, combined_indices, self.adaln_cast_before_modulation)
         residual = x
         h = self.norm2(x)
-        h = _modulate_scale_shift(h, shift_mlp, scale_mlp, combined_indices)
+        h = _modulate_scale_shift(h, shift_mlp, scale_mlp, combined_indices, self.adaln_cast_before_modulation)
         h = self.mlp(h)
-        return _modulate_gate(residual, gate_mlp, h, combined_indices)
+        return _modulate_gate(residual, gate_mlp, h, combined_indices, self.adaln_cast_before_modulation)
 
 
 class MiniMaxH3FinalLayer(nn.Module):
@@ -431,10 +601,13 @@ class MiniMaxH3FinalLayer(nn.Module):
         audio_latents_dim: int,
         patch_size: int,
         final_norm_eps: float,
+        *,
+        adaln_cast_before_modulation: bool = False,
     ) -> None:
         """Initialize the reference H3 component."""
         super().__init__()
         video_patch_dim = latents_dim * patch_size[0] * patch_size[1] * patch_size[2]
+        self.adaln_cast_before_modulation = adaln_cast_before_modulation
         self.norm = _norm(hidden_size, eps=final_norm_eps)
         self.adaln_proj = MiniMaxH3AdalnProj(
             hidden_size, time_embed_dim, final_adaln_out_features, expand_ratio=2, modality_num=1
@@ -448,7 +621,7 @@ class MiniMaxH3FinalLayer(nn.Module):
         """Compute the H3 component output with reference tensor layout."""
         shift, scale = self.adaln_proj(t_emb)
         h = self.norm(x)
-        h = _modulate_scale_shift(h, shift, scale, inverse_indices)
+        h = _modulate_scale_shift(h, shift, scale, inverse_indices, self.adaln_cast_before_modulation)
         video = self.video_out(h)
         audio = self.audio_out(h)
         return (video, audio)
@@ -504,10 +677,21 @@ class MiniMaxH3DiT(nn.Module):
         qk_norm_eps: float = 1e-05,
         final_norm_eps: float = 1e-05,
         attn_implementation: str = "eager",
+        *,
+        adaln_cast_before_modulation: bool = False,
+        ulysses_use_host_seq_len: bool = False,
+        ulysses_async_qkv: bool = False,
+        ulysses_mc2: bool = False,
+        ulysses_mc2_comm_mode: str | None = None,
+        enable_fused_swiglu: bool = True,
         **kwargs: object,
     ) -> None:
-        """Initialize the reference H3 component."""
+        """Build the H3 transformer with optional NPU SwiGLU fusion in its FFNs."""
         super().__init__()
+        if ulysses_mc2_comm_mode not in (None, "ai_cpu", "ccu"):
+            raise ValueError("ulysses_mc2_comm_mode must be null, ai_cpu, or ccu.")
+        self.ulysses_async_qkv = ulysses_async_qkv
+        self.ulysses_mc2 = ulysses_mc2
         self.hidden_size = hidden_size
         self.num_attention_heads = num_attention_heads
         self.num_channels_latents = latents_dim
@@ -528,6 +712,7 @@ class MiniMaxH3DiT(nn.Module):
             qk_norm_eps,
             final_norm_eps,
             attn_implementation,
+            enable_fused_swiglu=enable_fused_swiglu,
         )
         self.blocks = nn.ModuleList(
             [
@@ -541,6 +726,12 @@ class MiniMaxH3DiT(nn.Module):
                     norm_eps,
                     qk_norm_eps,
                     attn_implementation,
+                    adaln_cast_before_modulation=adaln_cast_before_modulation,
+                    ulysses_use_host_seq_len=ulysses_use_host_seq_len,
+                    ulysses_async_qkv=ulysses_async_qkv,
+                    ulysses_mc2=ulysses_mc2,
+                    ulysses_mc2_comm_mode=ulysses_mc2_comm_mode,
+                    enable_fused_swiglu=enable_fused_swiglu,
                 )
                 for _ in range(num_layers)
             ]
@@ -553,6 +744,7 @@ class MiniMaxH3DiT(nn.Module):
             audio_latents_dim,
             patch_size,
             final_norm_eps,
+            adaln_cast_before_modulation=adaln_cast_before_modulation,
         )
 
     def _embed(
@@ -605,6 +797,9 @@ class MiniMaxH3DiT(nn.Module):
         skip_mask_out_condition: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute the H3 component output with reference tensor layout."""
+        # PEFT wraps the base linear and exposes lora_A; peft_config is absent on the wrapped base model.
+        if (self.ulysses_async_qkv or self.ulysses_mc2) and any(hasattr(module, "lora_A") for module in self.modules()):
+            raise ValueError("MiniMax-H3 LoRA requires disabling ulysses_async_qkv and ulysses_mc2.")
         inverse_indices = inverse_indices.view(-1).to(torch.long)
         token_tags = token_tags.view(-1).to(torch.long)
         text_selected = prompt_embeds
