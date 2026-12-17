@@ -179,6 +179,8 @@ TND attention仅支持`ops.sparse_flash_mla: ascendc`融合路径，不提供eag
 下例使用完整BF16模型。请在`config_tnd.local.yaml`中将`model.config_path`设为`./model_config/config_full_bf16.json`。
 若使用其他模型结构，请同步调整打包命令的`--config-path`。
 
+`--input`和`--output`必须指向不同文件。脚本在输出目录写入临时文件，打包成功后才替换目标文件。打包失败时，已有输出保持不变。
+
 ```bash
 python examples/deepseek_v41/data_process/pack_deepseek_v41_tnd.py \
   --input /path/to/normalized.jsonl \

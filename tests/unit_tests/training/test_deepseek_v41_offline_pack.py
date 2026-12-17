@@ -24,9 +24,9 @@ from examples.deepseek_v41.data_process import pack_deepseek_v41_tnd as pack
 from fsdp_turbo.models.deepseek.deepseek_v41.image_processor import IMAGE_PLACEHOLDER
 
 
-def _run_pack(tmp_path, monkeypatch, documents, policy):
+def _run_pack(tmp_path, monkeypatch, documents, policy, *, same_path=False):
     source = tmp_path / "input.jsonl"
-    output = tmp_path / "output.jsonl"
+    output = source if same_path else tmp_path / "output.jsonl"
     source.write_text("".join(json.dumps(doc) + "\n" for doc in documents), encoding="utf-8")
     config = Path(pack.__file__).parents[1] / "model_config" / "config_full_bf16.json"
     args = pack.build_deepseek_v41_model_args(config_path=config)
@@ -77,3 +77,32 @@ def test_skip_rejects_invalid_image_count(tmp_path, monkeypatch):
     invalid = {"messages": [{"role": "user", "content": "<image>"}], "images": []}
     with pytest.raises(ValueError, match="markers"):
         _run_pack(tmp_path, monkeypatch, [invalid], "skip")
+
+
+@pytest.mark.parametrize("alias", ["same", "symlink", "hardlink"])
+def test_pack_preserves_input_alias(tmp_path, monkeypatch, alias):
+    source = tmp_path / "input.jsonl"
+    output = tmp_path / "output.jsonl"
+    source.touch()
+    if alias == "symlink":
+        output.symlink_to(source)
+    elif alias == "hardlink":
+        output.hardlink_to(source)
+    document = {"messages": [{"role": "assistant", "content": "ok"}]}
+    with pytest.raises(SystemExit, match="2"):
+        _run_pack(tmp_path, monkeypatch, [document], "error", same_path=alias == "same")
+    assert source.read_text(encoding="utf-8") == json.dumps(document) + "\n"
+
+
+def test_pack_replaces_output_only_on_success(tmp_path, monkeypatch):
+    output = tmp_path / "output.jsonl"
+    output.write_text("previous\n", encoding="utf-8")
+    output.chmod(0o600)
+    short = {"messages": [{"role": "assistant", "content": "ok"}]}
+    invalid = {"messages": [{"role": "user", "content": "<image>"}], "images": []}
+    with pytest.raises(ValueError, match="markers"):
+        _run_pack(tmp_path, monkeypatch, [short, short, invalid], "skip")
+    assert output.read_text(encoding="utf-8") == "previous\n"
+    assert set(tmp_path.iterdir()) == {tmp_path / "input.jsonl", output}
+    assert _run_pack(tmp_path, monkeypatch, [short], "error") == [{"documents": [short], "sfa_layout": "TND"}]
+    assert output.stat().st_mode & 0o777 == 0o600

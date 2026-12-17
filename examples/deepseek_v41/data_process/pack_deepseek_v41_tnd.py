@@ -4,7 +4,9 @@
 import argparse
 import json
 import math
+from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from PIL import Image
 from transformers import PreTrainedTokenizerFast
@@ -66,7 +68,19 @@ def write_pack(stream, documents):
     )
 
 
-def main():
+@contextmanager
+def _packed_output(path):
+    with TemporaryDirectory(dir=path.parent) as directory:
+        temporary = Path(directory) / "packed.jsonl"
+        with temporary.open("w", encoding="utf-8") as stream:
+            if path.exists():
+                temporary.chmod(path.stat().st_mode & 0o777)
+            yield stream
+        temporary.replace(path)
+
+
+def main() -> None:
+    """Pack the input JSONL and replace a distinct output file only after success."""
     parser = argparse.ArgumentParser(
         description=("Pack normalized multimodal JSONL by the post-processor token length.")
     )
@@ -93,14 +107,20 @@ def main():
     if args.max_documents_per_pack < 0:
         parser.error("--max-documents-per-pack cannot be negative")
 
+    input_path = Path(args.input)
+    output_path = Path(args.output).resolve()
+    if output_path.exists():
+        if not output_path.is_file():
+            parser.error("--output must be a regular file")
+        if input_path.samefile(output_path):
+            parser.error("--input and --output must refer to different files")
+
     tokenizer = PreTrainedTokenizerFast.from_pretrained(args.tokenizer)
     model_args = build_deepseek_v41_model_args(config_path=args.config_path, model_name_or_path=args.model_name_or_path)
     prepare_deepseek_v41_tokenizer(tokenizer, model_args)
     processor = DeepSeekV41Processor(tokenizer, model_args)
     alignment = math.lcm(*(ratio for ratio in model_args.compress_ratios if ratio > 0))
 
-    input_path = Path(args.input)
-    output_path = Path(args.output)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     current_documents = []
     current_tokens = 0
@@ -110,7 +130,7 @@ def main():
     max_packed_tokens = 0
     skipped_oversized_documents = 0
 
-    with output_path.open("w", encoding="utf-8") as output_stream:
+    with _packed_output(output_path) as output_stream:
         for line_number, document in iter_documents(input_path):
             try:
                 length = expanded_aligned_length(document, processor, alignment, args.max_seq_length)

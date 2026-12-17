@@ -179,6 +179,8 @@ TND attention only supports the `ops.sparse_flash_mla: ascendc` fusion path and 
 The following example uses the full BF16 model. Set `model.config_path` in `config_tnd.local.yaml` to `./model_config/config_full_bf16.json`.
 If you use a different model architecture, update the packer's `--config-path` to match.
 
+`--input` and `--output` must refer to different files. The packer writes a temporary file in the output directory and replaces the destination only after packing succeeds. If packing fails, any previous output remains intact.
+
 ```bash
 python examples/deepseek_v41/data_process/pack_deepseek_v41_tnd.py \
   --input /path/to/normalized.jsonl \
