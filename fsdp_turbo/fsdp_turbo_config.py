@@ -682,6 +682,10 @@ class MemoryConfig:
     splitting the batch dimension into smaller micro batches.
     ``swap_activation`` offloads saved activations to host memory and fetches
     them back during backward, trading PCIe bandwidth for device memory.
+    ``uam`` enables the unified activation memory runtime; ``uam`` and
+    ``uam_plan`` carry the policy document. ``uam`` is mutually exclusive with
+    ``recompute`` and ``swap_activation``. ``uam`` may be omitted: a present
+    ``uam_plan`` enables UAM, while ``uam: false`` explicitly keeps it disabled.
     """
 
     recompute: bool = False
@@ -703,6 +707,8 @@ class MemoryConfig:
     # 'bigmemory' (remote ralloc pool). Connection details live in the top-level
     # ``dram_pool`` section.
     swap_backend: str = "local"
+    uam: Optional[bool] = None
+    uam_plan: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -748,6 +754,7 @@ class FSDPTurboConfig:
         self.validate_engram_config()
         self.validate_chunk_batch_config()
         self.validate_swap_activation_config()
+        self.validate_uam_config()
         self.validate_quantization_config()
         self.validate_moonep_config()
         self.validate_fsdp_config()
@@ -1804,6 +1811,23 @@ class FSDPTurboConfig:
             raise ValueError("swap_activation_plan.impl must be 'legacy' or 'stash'.")
         if activation_plan.impl == "stash" and self.memory.swap_backend != "local":
             raise ValueError("swap_activation_plan.impl='stash' requires memory.swap_backend='local'.")
+
+    def validate_uam_config(self) -> None:
+        """Validate and normalize the UAM switch and its ``uam_plan`` mapping."""
+        if self.memory.uam is not None and not isinstance(self.memory.uam, bool):
+            raise ValueError("memory.uam must be a boolean or null.")
+        has_plan = self.memory.uam_plan is not None
+        if self.memory.uam is None:
+            self.memory.uam = has_plan
+        elif self.memory.uam is False and has_plan:
+            raise ValueError("memory.uam_plan cannot be set when memory.uam is false.")
+        if not self.memory.uam:
+            return
+        for name in ("recompute", "swap_activation"):
+            if getattr(self.memory, name):
+                raise ValueError(f"memory.uam cannot be combined with memory.{name}.")
+        if not isinstance(self.memory.uam_plan, dict):
+            raise ValueError("memory.uam_plan must be a mapping when UAM is enabled.")
 
     def validate_quantization_config(self) -> None:
         """Finalize quantization defaults and supported parallel combinations."""

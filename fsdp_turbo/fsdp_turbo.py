@@ -37,11 +37,16 @@ from fsdp_turbo.distributed.context_parallel.kcp.kcp_context_parallel import (
     kcp_context_parallelize_modules,
 )
 from fsdp_turbo.distributed.context_parallel.patch import apply_cp_loss_patches
-from fsdp_turbo.memory.recompute.recompute import RecomputePlanConfig, recompute_modules
+from fsdp_turbo.memory.recompute.recompute import (
+    RecomputePlanConfig,
+    _replay_context,
+    recompute_modules,
+)
 from fsdp_turbo.memory.swap.swap_manager import SwapManager
 from fsdp_turbo.fsdp_turbo_config import FSDPTurboConfig, uses_hybrid_cp_zigzag_layout
 from fsdp_turbo.distributed.expert_parallel.expert_parallel import (
     expert_parallelize_modules,
+    get_ep_modules,
 )
 from fsdp_turbo.distributed.vocab_parallel.vocab_parallel import (
     vocab_parallelize_modules,
@@ -53,6 +58,7 @@ from fsdp_turbo.utils.patch import apply_module_patches
 
 if TYPE_CHECKING:
     from fsdp_turbo.memory.recompute.recompute import CheckpointInputContextFactory
+    from fsdp_turbo.memory.unified_activation_memory import UnifiedActivationManager
 
 
 class FSDPTurbo(torch.nn.Module):
@@ -63,6 +69,7 @@ class FSDPTurbo(torch.nn.Module):
         self.config = config
         self.model = model
         self.swap_manager: SwapManager | None = None
+        self.uam: UnifiedActivationManager | None = None
 
         self.parallel_state = init_parallel_state(self.config)
         self.apply_quantization_modules()
@@ -77,6 +84,31 @@ class FSDPTurbo(torch.nn.Module):
         self.apply_swap_activation_modules()
         self.apply_chunk_batch_modules()
         self.apply_fsdp_modules()
+        self.apply_uam_modules()
+
+    def apply_uam_modules(self) -> None:
+        """Build the UAM runtime for ``memory.uam`` when enabled."""
+        if not self.config.memory.uam:
+            self.uam = None
+            return
+        from fsdp_turbo.memory.unified_activation_memory import (
+            UnifiedActivationConfig,
+            UnifiedActivationManager,
+        )
+        from fsdp_turbo.utils.str_match import module_name_match
+
+        uam_plan = self.config.memory.uam_plan
+        runtime_config = UnifiedActivationConfig.from_policy_mapping(uam_plan)
+        distributed = self.config.distributed
+        collective_modules = (
+            get_ep_modules(self.model, distributed.ep_plan) if distributed.expert_parallel_size > 1 else ()
+        )
+        self.uam = UnifiedActivationManager(
+            runtime_config,
+            matcher=module_name_match,
+            recompute_context=_replay_context,
+        )
+        self.uam.register_model(self.model, collective_modules=collective_modules)
 
     def apply_fsdp_modules(self):
         # Use 2D (dp, fsdp) mesh so FSDP2 treats dense params as HSDP and

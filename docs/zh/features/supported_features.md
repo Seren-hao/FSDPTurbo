@@ -46,6 +46,10 @@
       <td>激活值异步卸载到CPU内存，YAML配置开启</td>
     </tr>
     <tr>
+      <td><a href="./unified_activation_memory.md">统一激活值显存管理</a></td>
+      <td>管理模型激活值的统一界面</td>
+    </tr>
+    <tr>
       <td><a href="./swap_optimizer.md">优化器状态交换</a></td>
       <td>优化器状态卸载到CPU（<code>optimizer_type: AdamWSwap</code>）</td>
     </tr>
