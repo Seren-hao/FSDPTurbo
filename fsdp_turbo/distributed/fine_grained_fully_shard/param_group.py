@@ -148,7 +148,9 @@ class FSDPParamGroup(PyTorchFSDPParamGroup):
                 if existing is not None:
                     target = existing._local_tensor if fsdp_param.is_dtensor else existing
                     if target.device == self.device:
-                        target.data.copy_(src, non_blocking=True)
+                        # Singleton mesh: skip redundant same-tensor copy when param is already on device.
+                        if target is not src:
+                            target.data.copy_(src, non_blocking=True)
                         continue
                 with torch.no_grad():
                     unsharded_param = src.to(self.device, non_blocking=True)
@@ -238,6 +240,12 @@ class FSDPParamGroup(PyTorchFSDPParamGroup):
         if len(fsdp_params_with_grad) == 0:
             return
         with record_function(self._with_fqn("FSDP::post_backward_reduce")):
+            # Singleton mesh fast path (mesh.size() == 1): reduce/scale grads locally to
+            # skip foreach_reduce's FP32 staging buffers, casts, and cross-stream waits.
+            if self.mesh_info.mesh.size() == 1 and self._try_reduce_grads_locally(
+                fsdp_params_with_grad, unsharded_grads
+            ):
+                return
             if self.comm_ctx.all_reduce_state is not None:
                 # The buffer is allocated on the RS stream and consumed on the
                 # AllReduce stream. Wait through division/dtype conversion
@@ -331,3 +339,69 @@ class FSDPParamGroup(PyTorchFSDPParamGroup):
                 # A per-param-group reference would keep every layer's FP32
                 # buffer alive until finalize_backward. Share one slot instead.
                 self.comm_ctx.all_reduce_state = AllReduceState(all_reduce_input, self._post_reduce_event)
+
+    @torch.no_grad()
+    def _try_reduce_grads_locally(self, params: list[FSDPParam], grads: list[torch.Tensor]) -> bool:
+        """Local gradient scaling/accumulation fast path for singleton meshes (mesh.size() == 1).
+
+        With only one rank in the FSDP group there is no cross-rank reduction, so we bypass
+        foreach_reduce's dual FP32 staging buffers, BF16<->FP32 casts, and cross-stream waits,
+        operating directly in the parameter's original dtype. Returns False to fall back to
+        foreach_reduce for HSDP, compiled autograd, CPU offload, or custom hooks/ops.
+        """
+        if (
+            self._is_hsdp
+            or torch.compiler.is_compiling()
+            or getattr(self, "_all_reduce_hook", None) is not None
+            or getattr(self, "reduce_scatter_reduce_op", None) is not None
+        ):
+            return False
+
+        grad_dtype = grads[0].dtype
+        if any(
+            p.offload_to_cpu or getattr(p.sharded_param, "_post_accumulate_grad_hooks", None) for p in params
+        ) or any(g.__class__ is not torch.Tensor or g.layout != torch.strided or g.dtype != grad_dtype for g in grads):
+            return False
+
+        self._wait_for_post_backward()
+        divisor = getattr(self, "gradient_divide_factor", None)
+        need_div = divisor is not None and divisor != 1.0
+        target_dtype = self._orig_dtype or grad_dtype
+        same_dtype = grad_dtype == target_dtype
+
+        new_params: list[FSDPParam] = []
+        new_grads: list[torch.Tensor] = []
+        acc_dsts: list[torch.Tensor] = []
+        acc_srcs: list[torch.Tensor] = []
+        for fsdp_param, grad in zip(params, grads):
+            if fsdp_param.sharded_param.grad is None:
+                new_params.append(fsdp_param)
+                new_grads.append(grad)
+            else:
+                acc_dsts.append(fsdp_param.sharded_param.grad._local_tensor)
+                acc_srcs.append(grad)
+
+        # First micro-batch: allocate fresh contiguous grads to avoid aliasing raw autograd storage.
+        if new_grads:
+            if same_dtype:
+                out_grads = (
+                    torch._foreach_div(new_grads, divisor)
+                    if need_div
+                    else [g.clone(memory_format=torch.contiguous_format) for g in new_grads]
+                )
+            else:
+                out_grads = [g.to(dtype=target_dtype, memory_format=torch.contiguous_format) for g in new_grads]
+                if need_div:
+                    torch._foreach_div_(out_grads, divisor)
+            for fsdp_param, out_grad in zip(new_params, out_grads):
+                fsdp_param.sharded_param.grad = fsdp_param.to_sharded_dtensor(out_grad.contiguous())
+
+        # Subsequent micro-batches: fuse scaling and accumulation in-place with zero temp allocation.
+        if acc_dsts:
+            scale = 1.0 / divisor if need_div else 1.0
+            if same_dtype:
+                torch._foreach_add_(acc_dsts, acc_srcs, alpha=scale)
+            else:
+                for dst, src in zip(acc_dsts, acc_srcs):
+                    dst.add_(src, alpha=scale)
+        return True
