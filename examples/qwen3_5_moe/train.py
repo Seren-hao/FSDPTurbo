@@ -60,7 +60,10 @@ def main():
     args = parse_args()
 
     config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), args.config)
-    config = load_config_from_yaml(config_path)
+    config = load_config_from_yaml(
+        config_path,
+        model_option_migrations={"gdn_implementation": "ops.chunk_gated_delta_rule"},
+    )
 
     if args.model_name:
         config.model.model_name_or_path = args.model_name

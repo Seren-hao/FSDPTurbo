@@ -139,15 +139,10 @@ _storage_op_names = [
 ]
 
 
-def _resolve_op(name: str):
-    """Resolve a 'aten.op_name.overload' string via attribute lookup (no eval)."""
-    return functools.reduce(getattr, name.split('.'), torch.ops)
-
-
 def _try_resolve_op(name: str):
-    """Like _resolve_op but returns None (with a warning) when the op is missing."""
+    """Look up built-in ops without loading optional backends."""
     try:
-        return _resolve_op(name)
+        return functools.reduce(getattr, name.split("."), torch.ops)
     except Exception as err:
         print_rank(logger.warning, f"Op '{name}' unavailable on this platform or torch version, skipped: {err}")
         return None
@@ -193,16 +188,22 @@ DEFAULT_CACHE_OPS = frozenset(
 )
 
 
-def _parse_op_list(op_names):
+def _parse_op_list(
+    op_names: list[str] | None, *, load_missing: bool = True
+) -> set[torch._ops.OpOverload | torch._ops.OpOverloadPacket] | None:
     """Parse a list of 'aten.op_name.overload' strings into torch op objects."""
     if op_names is None:
         return None
+    from fsdp_turbo.ops.registry import resolve_torch_op
+
     ops = set()
     for name in op_names:
         try:
-            ops.add(_resolve_op(name))
+            op = resolve_torch_op(name, load_missing=load_missing)
+            if op is not None:
+                ops.add(op)
         except Exception as e:
-            raise ValueError(f"Invalid op-replay op name '{name}': {e}")
+            raise ValueError(f"Invalid op-replay op name '{name}': {e}") from e
     return ops
 
 

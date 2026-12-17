@@ -16,7 +16,7 @@
 import logging
 import math
 import os
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from typing import Any, Dict, List, Callable, Literal, Union, Optional, get_args, get_type_hints
 from pathlib import Path
 
@@ -1247,6 +1247,13 @@ class FSDPTurboConfig:
         ulysses_types = {patch["type"] for patch in self.distributed.cp_plan.ulysses_function_patches}
         qwen_embedded_cp = bool(ulysses_types) and ulysses_types <= kv_embedded_types
 
+        if self.distributed.kv_allgather_parallel_size > 1 and "gated_delta_net" in ulysses_types:
+            if self.ops.chunk_gated_delta_rule not in (None, "triton"):
+                raise ValueError("GDN KV-AllGather requires ops.chunk_gated_delta_rule='triton'.")
+            if "chunk_gated_delta_rule" in self.ops.config.enable_fallback:
+                raise ValueError("GDN KV-AllGather does not support fallback for chunk_gated_delta_rule.")
+            self.ops = replace(self.ops, chunk_gated_delta_rule="triton")
+
         self._validate_tnd_cp_config()
 
         # An enabled KV axis without wrappers requires the model's native API.
@@ -1722,7 +1729,7 @@ class FSDPTurboConfig:
                 raise ValueError("Replay scopes require apply_modules and boolean save_rng")
             from fsdp_turbo.memory.op_replay.op_replay import _parse_op_list
 
-            _parse_op_list(scope.cache_ops)
+            _parse_op_list(scope.cache_ops, load_missing=False)
             if scope.quantizer is not None and (
                 not isinstance(scope.quantizer, str) or scope.quantizer not in QUANTIZERS
             ):

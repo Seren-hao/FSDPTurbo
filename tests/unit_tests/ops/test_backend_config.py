@@ -1,5 +1,9 @@
 """Top-level YAML backend configuration and migration contracts."""
 
+from importlib import import_module
+import sys
+from unittest.mock import Mock
+
 import pytest
 
 from fsdp_turbo.fsdp_turbo_config import OpsConfig, OpsPolicyConfig, load_config_from_yaml
@@ -61,6 +65,31 @@ def test_v4_loader_rejects_obsolete_model_options(tmp_path, option, target, valu
         load_config_from_yaml(path, model_option_migrations={option: target})
 
 
+@pytest.mark.parametrize("example, trainer_name", [("qwen3_5", "Qwen35Trainer"), ("qwen3_5_moe", "Qwen35MoeTrainer")])
+def test_qwen35_entry_rejects_legacy_gdn_option(tmp_path, monkeypatch, example, trainer_name):
+    entry = import_module(f"examples.{example}.train")
+    trainer = Mock()
+    monkeypatch.setattr(entry, trainer_name, trainer)
+    path = tmp_path / "config.yaml"
+    monkeypatch.setattr(sys, "argv", ["train.py", "--config", str(path)])
+
+    for extra in ("", "ops:\n  chunk_gated_delta_rule: eager\n"):
+        path.write_text("model:\n  gdn_implementation: ascendc\n" + extra, encoding="utf-8")
+        with pytest.raises(ValueError, match=r"gdn_implementation.*ops\.chunk_gated_delta_rule"):
+            entry.main()
+    trainer.assert_not_called()
+
+    path.write_text("model:\n  use_fused_gdn: true\n", encoding="utf-8")
+    entry.main()
+    config = trainer.call_args.kwargs["config"]
+    assert config.model.use_fused_gdn is True
+    assert config.ops.chunk_gated_delta_rule is None
+
+    path.write_text("ops:\n  chunk_gated_delta_rule: eager\n", encoding="utf-8")
+    entry.main()
+    assert trainer.call_args.kwargs["config"].ops.chunk_gated_delta_rule == "eager"
+
+
 def test_other_models_keep_clipped_swiglu_boolean(tmp_path):
     path = tmp_path / "config.yaml"
     path.write_text("model:\n  use_fused_clipped_swiglu: true\n", encoding="utf-8")
@@ -112,3 +141,17 @@ def test_unconfigured_operator_falls_back_without_allowlist(monkeypatch, ops):
     monkeypatch.setattr(registry, "_CALLABLE_CACHE", {})
     assert registry.dispatch_op("mhc_post") == 7
     assert registry.dispatch_op("mhc_post") == 7
+
+
+def test_trainer_applies_ops_before_model_build(tmp_path, monkeypatch):
+    from fsdp_turbo.training.trainer import BaseTrainer
+
+    path = tmp_path / "config.yaml"
+    path.write_text("ops:\n  chunk_gated_delta_rule: eager\n", encoding="utf-8")
+    trainer = Mock(config=load_config_from_yaml(path))
+    monkeypatch.setattr(registry, "_OPS_BACKEND_CONFIG", None)
+    monkeypatch.setattr(registry, "_CALLABLE_CACHE", {})
+    trainer.build_model.side_effect = registry.get_ops_backend_config
+    BaseTrainer.setup(trainer)
+    assert trainer.model is trainer.config.ops
+    assert trainer.model.chunk_gated_delta_rule == "eager"

@@ -24,7 +24,10 @@ def chunk_gated_delta_rule_triton(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, g: torch.Tensor, beta: torch.Tensor, **kwargs: object
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Call FLA chunk GDN through the active accelerator backend."""
-    from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+    try:
+        from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+    except ImportError as error:
+        raise ModuleNotFoundError("Triton GDN requires fla.ops.gated_delta_rule.chunk_gated_delta_rule.") from error
 
     head_first = kwargs.pop("head_first", False)
     if head_first:

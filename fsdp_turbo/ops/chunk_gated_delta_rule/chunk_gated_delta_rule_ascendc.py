@@ -111,7 +111,7 @@ def _flash_gdn_bwd(
     if dht is not None:
         raise NotImplementedError(
             "The installed AscendC state-backward kernel ignores final-state gradients (dht); "
-            "use implementation='eager' when the final state participates in autograd."
+            "set ops.chunk_gated_delta_rule to 'eager' when the final state participates in autograd."
         )
     dq, dk, dv, db, dg, dh0, _, _ = chunk_gated_delta_rule_bwd(
         q_hat,
@@ -171,11 +171,7 @@ class _ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
         )
         ctx.set_materialize_grads(False)
-        ctx.save_for_backward(q, k, v, g, beta, A)
-        ctx.q_rstd = q_rstd
-        ctx.k_rstd = k_rstd
-        ctx.q_hat = q_hat
-        ctx.k_hat = k_hat
+        ctx.save_for_backward(q, k, v, g, beta, A, q_rstd, k_rstd, q_hat, k_hat)
         ctx.initial_state = initial_state
         ctx.cu_seqlens_list = cu_seqlens_list
         ctx.chunk_indices = chunk_indices
@@ -188,7 +184,7 @@ class _ChunkGatedDeltaRuleFunction(torch.autograd.Function):
     @input_guard
     @autocast_custom_bwd
     def backward(ctx, do, dht):
-        q, k, v, g, beta, A = ctx.saved_tensors
+        q, k, v, g, beta, A, q_rstd, k_rstd, q_hat, k_hat = ctx.saved_tensors
         dq, dk, dv, db, dg, dh0 = _flash_gdn_bwd(
             v=v,
             g=g,
@@ -202,10 +198,10 @@ class _ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             chunk_indices=ctx.chunk_indices,
             chunk_size=ctx.chunk_size,
             use_qk_l2norm_in_kernel=ctx.use_qk_l2norm_in_kernel,
-            q_rstd=ctx.q_rstd,
-            k_rstd=ctx.k_rstd,
-            q_hat=ctx.q_hat,
-            k_hat=ctx.k_hat,
+            q_rstd=q_rstd,
+            k_rstd=k_rstd,
+            q_hat=q_hat,
+            k_hat=k_hat,
         )
         return (
             dq.to(q),
@@ -238,48 +234,27 @@ def chunk_gated_delta_rule_ascendc(
     cu_seqlens: Optional[torch.LongTensor] = None,
     chunk_size: int = 64,
     head_first: bool = False,
-    **kwargs: object,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     r"""AscendC GDN entry point.
 
-    Expects q/k/v in ``[B, T, H, D]`` (time-first) and g/beta in ``[B, T, H]``.
-    Returns ``(o, final_state)`` where o is ``[B, T, H, V]``.
+    Only time-first inputs are supported: q/k/v are BTHD and g/beta are BTH.
+    The output is BTHV. Passing ``head_first=True`` raises NotImplementedError.
     Like the MindSpeed-MM AscendC core, final state uses the initial state's
     dtype when supplied, otherwise FP32.
     The Ascend 950 composite backward requires a BF16 initial state matching q.
     Final-state gradients are rejected:
     the currently supported state-backward kernel ignores its dht argument.
-    The fused ``chunk_gated_delta_rule_fwd``/``chunk_gated_delta_rule_bwd``
-    AscendC composite-core kernels with the ``BSND`` layout are used outside
-    context parallelism; CP calls are forwarded to the FLA Triton backend.
+    KV-AllGather callers must request the FLA Triton backend instead.
     """
-    if kwargs.get("cp_context") is not None:
-        from .chunk_gated_delta_rule_triton import chunk_gated_delta_rule_triton
-
-        return chunk_gated_delta_rule_triton(
-            q,
-            k,
-            v,
-            g,
-            beta,
-            scale=scale,
-            initial_state=initial_state,
-            output_final_state=output_final_state,
-            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
-            cu_seqlens=cu_seqlens,
-            chunk_size=chunk_size,
-            head_first=head_first,
-            **kwargs,
-        )
+    if head_first:
+        raise NotImplementedError("AscendC chunk GDN does not support head_first=True; use time-first (BTHD) inputs.")
     if q.dtype != k.dtype or k.dtype != v.dtype:
         raise ValueError(f"q={q.dtype}, k={k.dtype}, v={v.dtype}; they should be equal")
     if q.dtype == torch.float32:
         raise ValueError("AscendC GDN does not support float32. Please use bfloat16/float16.")
     if beta.ndim != 3:
         raise ValueError("beta must be rank-3 with shape [B, T, H].")
-    if head_first:
-        log_warning_once(logger, "head_first is deprecated. Inputs must be [B, T, H, D].")
-    if not head_first and q.shape[1] < q.shape[2]:
+    if q.shape[1] < q.shape[2]:
         log_warning_once(
             logger,
             f"seq_len ({q.shape[1]}) < num_heads ({q.shape[2]}); "

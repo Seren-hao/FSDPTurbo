@@ -12,20 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Semantic interface for the chunked gated delta rule operator."""
+"""Semantic interface for the chunked gated delta rule."""
+
+from importlib import import_module
 
 import torch
-from fsdp_turbo.ops.registry import dispatch_op
-from . import chunk_gated_delta_rule_eager  # noqa: F401
 
-try:
-    from . import chunk_gated_delta_rule_ascendc  # noqa: F401
-except ImportError:
-    pass
-try:
-    from . import chunk_gated_delta_rule_triton  # noqa: F401
-except ImportError:
-    pass
+from fsdp_turbo.ops.registry import dispatch_op, import_optional_backend
+
+import_module(".chunk_gated_delta_rule_eager", __package__)
+import_optional_backend("chunk_gated_delta_rule", "ascendc")
+import_optional_backend("chunk_gated_delta_rule", "triton")
 
 
 def chunk_gated_delta_rule(
@@ -43,7 +40,7 @@ def chunk_gated_delta_rule(
     head_first: bool = False,
     cp_context: object | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Compute the chunked gated delta rule with backend dispatch."""
+    """Compute chunk GDN using OpsConfig. KV-AllGather requires Triton without fallback."""
     return dispatch_op(
         "chunk_gated_delta_rule",
         q,

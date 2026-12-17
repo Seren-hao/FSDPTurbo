@@ -67,12 +67,9 @@ class Qwen3_5RMSNorm(hf.Qwen3_5RMSNorm):
 class Qwen3_5GatedDeltaNet(hf.Qwen3_5GatedDeltaNet):
     """GDN computation with explicit convolution and recurrent cache state."""
 
-    def __init__(self, config, layer_idx):
+    def __init__(self, config: "hf.Qwen3_5TextConfig", layer_idx: int) -> None:
         super().__init__(config, layer_idx)
         self.norm = Qwen3_5RMSNormGated(self.head_v_dim, eps=self.layer_norm_epsilon)
-        self.gdn_implementation = getattr(
-            config, "gdn_implementation", "auto" if getattr(config, "use_fused_gdn", False) else "eager"
-        )
         self.causal_conv1d_implementation = getattr(
             config,
             "causal_conv1d_implementation",
@@ -84,7 +81,7 @@ class Qwen3_5GatedDeltaNet(hf.Qwen3_5GatedDeltaNet):
         hidden_states: torch.Tensor,
         cache_params: Optional[Cache] = None,
         attention_mask: Optional[torch.Tensor] = None,
-        **kwargs,
+        **kwargs: object,
     ) -> torch.Tensor:
         """Compute one GDN layer, retaining HF Cache continuation semantics."""
         hidden_states = hf.apply_mask_to_padding_states(hidden_states, attention_mask)

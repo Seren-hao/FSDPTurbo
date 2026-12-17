@@ -53,6 +53,7 @@ from fsdp_turbo.ops.chunk_gated_delta_rule import chunk_gated_delta_rule
 from fsdp_turbo.ops.fused_recurrent_gated_delta_rule import fused_recurrent_gated_delta_rule
 from fsdp_turbo.ops.flash_attention.flash_attention import transformers_flash_attention
 from fsdp_turbo.ops.moe import grouped_matmul, permute, swiglu, unpermute
+from fsdp_turbo.ops.registry import get_ops_backend_config
 from fsdp_turbo.ops.rms_norm import rms_norm
 from fsdp_turbo.ops.rope import rotary_mul
 from ...utils import register_model
@@ -95,9 +96,6 @@ class Qwen3_5MoeGatedDeltaNet(hf.Qwen3_5MoeGatedDeltaNet):
         super().__init__(config, layer_idx)
         self.norm = Qwen3_5MoeRMSNormGated(self.head_v_dim, eps=self.layer_norm_epsilon)
         self.cp_group = None
-        self.gdn_implementation = getattr(
-            config, "gdn_implementation", "auto" if getattr(config, "use_fused_gdn", False) else "eager"
-        )
         self.causal_conv1d_implementation = getattr(
             config,
             "causal_conv1d_implementation",
@@ -122,10 +120,6 @@ class Qwen3_5MoeGatedDeltaNet(hf.Qwen3_5MoeGatedDeltaNet):
             implementation=self.causal_conv1d_implementation,
         )
         return output.transpose(1, 2)
-
-    def chunk_gated_delta_rule(self, *args: torch.Tensor, **kwargs: object) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Use the configured GDN backend for the Ulysses path."""
-        return chunk_gated_delta_rule(*args, **kwargs)
 
     def forward(
         self,
@@ -189,8 +183,11 @@ class Qwen3_5MoeGatedDeltaNet(hf.Qwen3_5MoeGatedDeltaNet):
         value = value.reshape(batch_size, sequence_length, self.num_v_heads, self.head_v_dim)
         if self.num_v_heads != self.num_k_heads:
             head_repeats, remainder = divmod(self.num_v_heads, self.num_k_heads)
+            ops = get_ops_backend_config()
             native_grouped_heads = (
-                self.gdn_implementation == "ascendc"
+                ops is not None
+                and ops.chunk_gated_delta_rule == "ascendc"
+                and "chunk_gated_delta_rule" not in ops.config.enable_fallback
                 and cache_params is None
                 and query.dtype == torch.bfloat16
                 and self.head_k_dim == self.head_v_dim == 128

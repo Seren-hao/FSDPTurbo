@@ -22,6 +22,7 @@ import torch
 import torch.distributed as dist
 
 from fsdp_turbo.fsdp_turbo_config import FSDPTurboConfig, uses_hybrid_cp_zigzag_layout
+from fsdp_turbo.ops import set_ops_backend_config
 from fsdp_turbo.ops.indexer_kl_metric import collect_indexer_kl_metrics
 from fsdp_turbo.utils.dtype import get_dtype
 from fsdp_turbo.utils.log import set_log_level, print_rank
@@ -168,9 +169,10 @@ class BaseTrainer:
     # Lifecycle
     # ------------------------------------------------------------------
 
-    def setup(self):
-        """Build all components. Call before train()."""
+    def setup(self) -> None:
+        """Apply process-wide operator settings and build components before training."""
         self._init_distributed()
+        set_ops_backend_config(self.config.ops)
         # bigmemory: reserve the single per-rank remote window *before* model
         # load / optimizer build so the GVA base is stable and GVA is globally
         # visible across the world. This is a collective (ralloc.initialize is

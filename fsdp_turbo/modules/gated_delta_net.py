@@ -166,7 +166,15 @@ def _resolve_gdn_func(self, func_name, module_func_name=None):
     return None
 
 
-def gdn_kv_allgather_scan(query, key, value, g, beta, kv_group, total_seq_len):
+def gdn_kv_allgather_scan(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    kv_group: dist.ProcessGroup,
+    total_seq_len: int,
+) -> torch.Tensor:
     """Chunked GDN scan with FLA's native context parallelism on the KV axis.
 
     Each rank holds one contiguous segment (after the Ulysses head all-to-all)
@@ -401,12 +409,8 @@ class GatedDeltaNet(nn.Module):
                 use_qk_l2norm_in_kernel=True,
             )
         else:
-            chunk_gated_delta_rule = _resolve_gdn_func(self, "chunk_gated_delta_rule", "torch_chunk_gated_delta_rule")
-            if chunk_gated_delta_rule is None:
-                raise RuntimeError(
-                    f"Could not resolve chunk_gated_delta_rule for {type(self).__name__}; "
-                    "no module in its MRO defines 'torch_chunk_gated_delta_rule'."
-                )
+            from fsdp_turbo.ops.chunk_gated_delta_rule import chunk_gated_delta_rule
+
             core_attn_out, last_recurrent_state = chunk_gated_delta_rule(
                 query,
                 key,

@@ -5,6 +5,9 @@ device-backed cache; dispatch modes work on CPU tensors).
 
 import inspect
 import logging
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -53,6 +56,31 @@ class TestOpListParsing:
     def test_invalid_name_raises(self):
         with pytest.raises(ValueError, match="Invalid op-replay op name"):
             _parse_op_list(["aten.no_such_op_xyz.default"])
+
+    def test_fla_op_registers_on_first_lookup(self, monkeypatch):
+        from fsdp_turbo.fsdp_turbo_config import FSDPTurboConfig, MemoryConfig
+
+        namespace = SimpleNamespace()
+        packet = torch.ops.aten.mm
+        load = Mock(side_effect=lambda: setattr(namespace, "npu_chunk_gated_delta_rule_fwd", packet))
+        monkeypatch.setattr(torch.ops, "fla_npu_stable", namespace)
+        monkeypatch.setitem(sys.modules, "fla_npu.ops.ascendc", SimpleNamespace(_stable=SimpleNamespace(load=load)))
+        op_name = "fla_npu_stable.npu_chunk_gated_delta_rule_fwd.default"
+
+        scope = OpReplayScopeConfig(apply_modules=["linear_attn"], cache_ops=[op_name])
+        config = FSDPTurboConfig(memory=MemoryConfig(recompute=True, op_replay_scopes=[scope]))
+        assert _parse_op_list(["aten.mm.default"]) == {packet.default}
+        load.assert_not_called()
+        assert OpReplayScope.from_config(config.memory.op_replay_scopes[0]).cache_ops == {packet.default}
+        assert _parse_op_list([op_name]) == {packet.default}
+        load.assert_called_once_with()
+
+    def test_missing_fla_library_reports_requested_op(self, monkeypatch):
+        monkeypatch.setattr(torch.ops, "fla_npu_stable", SimpleNamespace())
+        monkeypatch.setitem(sys.modules, "fla_npu.ops.ascendc", None)
+        with pytest.raises(ValueError, match="fla_npu_stable.npu_chunk_gated_delta_rule_fwd.default") as error:
+            _parse_op_list(["fla_npu_stable.npu_chunk_gated_delta_rule_fwd.default"])
+        assert isinstance(error.value.__cause__, ImportError)
 
     def test_default_whitelist_nonempty(self):
         ops = _default_cache_ops()

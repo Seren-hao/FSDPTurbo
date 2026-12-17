@@ -157,36 +157,8 @@ def _mock_distributed_scan(kv_group, kv_size):
     return scan
 
 
-def _cpu_chunk_gated_delta_rule(
-    query,
-    key,
-    value,
-    g=None,
-    beta=None,
-    initial_state=None,
-    output_final_state=False,
-    use_qk_l2norm_in_kernel=False,
-    **kwargs,
-):
-    from fla.ops.gated_delta_rule.naive import naive_recurrent_gated_delta_rule
-
-    if use_qk_l2norm_in_kernel:
-        query = F.normalize(query, dim=-1)
-        key = F.normalize(key, dim=-1)
-    out, final = naive_recurrent_gated_delta_rule(
-        query,
-        key,
-        value,
-        beta=beta,
-        g=g,
-        initial_state=initial_state,
-        output_final_state=output_final_state,
-    )
-    return out, final
-
-
 def _mock_resolve_gdn_func(self, name, module_name=None):
-    return {"causal_conv1d_fn": _cpu_causal_conv1d, "chunk_gated_delta_rule": _cpu_chunk_gated_delta_rule}.get(name)
+    return _cpu_causal_conv1d if name == "causal_conv1d_fn" else None
 
 
 def _gdn_worker(rank, world, port, kv_size, ulysses_size, seed, value_heads=4, batch=1):
@@ -339,6 +311,7 @@ class GDNKVAllGatherCPTests(unittest.TestCase):
         self.assertIs(build_calls[0][1], group)
         self.assertEqual(len(chunk_calls), 1)
         called_query, called_key, called_value, kwargs = chunk_calls[0]
+        self.assertIsNotNone(kwargs["cp_context"])
         self.assertTrue(torch.equal(called_query, query.reshape(1, batch * sequence, heads, dimension)))
         self.assertTrue(torch.equal(called_key, key.reshape(1, batch * sequence, heads, dimension)))
         self.assertTrue(torch.equal(called_value, value.reshape(1, batch * sequence, heads, dimension)))

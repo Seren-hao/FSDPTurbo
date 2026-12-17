@@ -1,18 +1,232 @@
 # Copyright (c) 2026, Huawei Technologies Co., Ltd. All rights reserved.
 from importlib import import_module
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
 
+from fsdp_turbo.ops import registry
 from fsdp_turbo.ops.chunk_gated_delta_rule import chunk_gated_delta_rule
 from fsdp_turbo.ops.fused_recurrent_gated_delta_rule import fused_recurrent_gated_delta_rule
 from fsdp_turbo.ops.fused_recurrent_gated_delta_rule.fused_recurrent_gated_delta_rule_eager import (
     fused_recurrent_gated_delta_rule_eager,
 )
+from fsdp_turbo.ops.registry import get_op
 
 gdn_module = import_module("fsdp_turbo.ops.chunk_gated_delta_rule.chunk_gated_delta_rule")
+
+
+@pytest.fixture(autouse=True)
+def isolate_backend_state(monkeypatch):
+    monkeypatch.setattr(registry, "_OPS_BACKEND_CONFIG", None)
+    monkeypatch.setattr(registry, "_CALLABLE_CACHE", {})
+
+
+def test_chunk_gdn_config_and_lookup_use_original_operator_name(monkeypatch):
+    backend = Mock()
+    monkeypatch.setitem(registry._BACKEND_REGISTRY["chunk_gated_delta_rule"]["eager"], "*", backend)
+    registry.set_ops_backend_config({"chunk_gated_delta_rule": "eager"})
+    tensor = torch.zeros(1)
+    assert get_op("chunk_gated_delta_rule")(tensor, tensor, tensor, tensor, tensor) is backend.return_value
+    backend.assert_called_once()
+
+
+def test_chunk_gdn_missing_ascendc_dependency(monkeypatch):
+    implementations = registry._BACKEND_REGISTRY["chunk_gated_delta_rule"]
+    monkeypatch.setattr(registry, "_BACKEND_IMPORT_ERRORS", {})
+    monkeypatch.delitem(implementations, "ascendc", raising=False)
+    monkeypatch.delattr(sys.modules[gdn_module.__package__], "chunk_gated_delta_rule")
+    monkeypatch.delitem(sys.modules, gdn_module.__name__)
+    monkeypatch.delitem(sys.modules, f"{gdn_module.__name__}_ascendc", raising=False)
+    monkeypatch.setitem(sys.modules, "fla_npu.ops.ascendc", None)
+    interface = import_module(gdn_module.__name__)
+    query = Mock(spec=torch.Tensor)
+    query.device.type = "npu"
+    registry.set_ops_backend_config({"chunk_gated_delta_rule": "ascendc"})
+    with pytest.raises(RuntimeError, match="ascendc") as caught:
+        interface.chunk_gated_delta_rule(query, query, query, query, query)
+    assert caught.value.__cause__.name == "fla_npu.ops.ascendc"
+    backend = Mock()
+    monkeypatch.setitem(implementations, "ascendc", {})
+    registry.register_op("chunk_gated_delta_rule", "ascendc", devices=("npu",))(backend)
+    assert ("chunk_gated_delta_rule", "ascendc") not in registry._BACKEND_IMPORT_ERRORS
+    result = interface.chunk_gated_delta_rule(query, query, query, query, query)
+    assert result is backend.return_value
+    tensor = torch.zeros(1, 1, 1, 1, dtype=torch.bfloat16)
+    gates = torch.zeros(1, 1, 1)
+    registry.set_ops_backend_config({"chunk_gated_delta_rule": "eager"})
+    output, _ = interface.chunk_gated_delta_rule(tensor, tensor, tensor, gates, gates)
+    torch.testing.assert_close(output, tensor)
+
+
+@pytest.mark.parametrize(
+    ("device", "missing_ascendc", "expected"),
+    [("cpu", False, "eager"), ("cuda", False, "triton"), ("npu", False, "ascendc"), ("npu", True, "triton")],
+)
+def test_chunk_gdn_auto_selects_registered_backend(monkeypatch, device, missing_ascendc, expected):
+    implementations = registry._BACKEND_REGISTRY["chunk_gated_delta_rule"]
+    if missing_ascendc:
+        monkeypatch.delitem(implementations, "ascendc", raising=False)
+    elif "ascendc" not in implementations:
+        monkeypatch.setitem(implementations, "ascendc", {"npu": Mock()})
+    backends = {}
+    for name, devices in implementations.items():
+        backend = Mock()
+        backends[name] = backend
+        for key in devices:
+            monkeypatch.setitem(devices, key, backend)
+    query = Mock(spec=torch.Tensor)
+    query.device.type = device
+    output = chunk_gated_delta_rule(query, query, query, query, query, scale=0.25, output_final_state=True)
+    assert output is backends[expected].return_value
+    assert backends[expected].call_args.kwargs["scale"] == 0.25
+    assert "chunk_gated_delta_rule" not in registry._OPERATOR_REGISTRY
+
+
+def test_chunk_gdn_explicit_ascendc_requires_npu():
+    tensor = torch.zeros(1)
+    registry.set_ops_backend_config({"chunk_gated_delta_rule": "ascendc"})
+    with pytest.raises(RuntimeError, match="ascendc"):
+        chunk_gated_delta_rule(tensor, tensor, tensor, tensor, tensor)
+
+
+@pytest.mark.parametrize("selected", ["ascendc", "triton", "eager", "tilelang"])
+def test_chunk_gdn_configured_backend_uses_registry(monkeypatch, selected):
+    backend = Mock()
+    monkeypatch.setitem(registry._BACKEND_REGISTRY["chunk_gated_delta_rule"], selected, {"npu": backend})
+    registry.set_ops_backend_config({"chunk_gated_delta_rule": selected})
+    tensor = Mock(spec=torch.Tensor)
+    tensor.device.type = "npu"
+    output = chunk_gated_delta_rule(tensor, tensor, tensor, tensor, tensor, scale=0.25)
+    assert output is backend.return_value
+    assert backend.call_args.kwargs["scale"] == 0.25
+
+
+def test_chunk_gdn_missing_triton_export_obeys_fallback_policy(monkeypatch):
+    module_name = "fla.ops.gated_delta_rule"
+    monkeypatch.setitem(sys.modules, module_name, ModuleType(module_name))
+    eager = Mock()
+    monkeypatch.setitem(registry._BACKEND_REGISTRY["chunk_gated_delta_rule"]["eager"], "*", eager)
+    query = Mock(spec=torch.Tensor)
+    query.device.type = "cuda"
+
+    registry.set_ops_backend_config({"chunk_gated_delta_rule": "triton"})
+    with pytest.raises(RuntimeError, match="chunk_gated_delta_rule") as caught:
+        chunk_gated_delta_rule(query, query, query, query, query)
+    assert isinstance(caught.value.__cause__.__cause__, ImportError)
+    eager.assert_not_called()
+    registry.set_ops_backend_config(
+        {"chunk_gated_delta_rule": "triton", "config": {"enable_fallback": ["chunk_gated_delta_rule"]}}
+    )
+    assert chunk_gated_delta_rule(query, query, query, query, query) is eager.return_value
+
+
+def test_chunk_gdn_triton_kernel_import_error_propagates(monkeypatch):
+    module_name = "fla.ops.gated_delta_rule"
+    module = ModuleType(module_name)
+    error = ImportError("FLA execution failed")
+    module.chunk_gated_delta_rule = Mock(side_effect=error)
+    monkeypatch.setitem(sys.modules, module_name, module)
+    tensor = Mock(spec=torch.Tensor)
+    tensor.device.type = "cuda"
+    registry.set_ops_backend_config({"chunk_gated_delta_rule": "triton"})
+    with pytest.raises(ImportError) as caught:
+        chunk_gated_delta_rule(tensor, tensor, tensor, tensor, tensor)
+    assert caught.value is error
+
+
+def _kv_allgather_config(**ops):
+    from fsdp_turbo.fsdp_turbo_config import CPPlanConfig, DistributedConfig, FSDPTurboConfig
+
+    plan = CPPlanConfig(ulysses_function_patches=[{"target_functions": ["a.b.D.forward"], "type": "gated_delta_net"}])
+    return FSDPTurboConfig(distributed=DistributedConfig(kv_allgather_parallel_size=2, cp_plan=plan), ops=ops)
+
+
+@pytest.mark.parametrize("backend", ["eager", "ascendc"])
+def test_chunk_gdn_cp_rejects_incompatible_backends(backend):
+    with pytest.raises(ValueError, match="chunk_gated_delta_rule"):
+        _kv_allgather_config(chunk_gated_delta_rule=backend)
+
+
+def test_chunk_gdn_cp_rejects_backend_fallback():
+    with pytest.raises(ValueError, match="fallback"):
+        _kv_allgather_config(config={"enable_fallback": ["chunk_gated_delta_rule"]})
+
+
+def test_chunk_gdn_cp_preserves_fla_context(monkeypatch):
+    module_name = "fla.ops.gated_delta_rule"
+    module = ModuleType(module_name)
+    backend = Mock(return_value=(torch.zeros(1), None))
+    module.chunk_gated_delta_rule = backend
+    monkeypatch.setitem(sys.modules, module_name, module)
+    config = _kv_allgather_config()
+    assert config.ops.chunk_gated_delta_rule == "triton"
+    assert registry.get_ops_backend_config() is None
+    registry.set_ops_backend_config(config.ops)
+    tensor = Mock(spec=torch.Tensor)
+    tensor.device.type = "npu"
+    context = object()
+    output, state = chunk_gated_delta_rule(tensor, tensor, tensor, tensor, tensor, cp_context=context)
+    assert output is backend.return_value[0] and state is None
+    assert backend.call_args.kwargs["cp_context"] is context
+    assert "head_first" not in backend.call_args.kwargs
+    backend.assert_called_once()
+
+
+@pytest.mark.skipif(
+    "ascendc" not in registry._BACKEND_REGISTRY["chunk_gated_delta_rule"], reason="requires AscendC GDN"
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_ascendc_rejects_head_first(dtype):
+    from fsdp_turbo.ops.chunk_gated_delta_rule.chunk_gated_delta_rule_ascendc import chunk_gated_delta_rule_ascendc
+
+    qkv = torch.zeros(1, 2, 5, 8, dtype=dtype)
+    gates = torch.zeros(qkv.shape[:-1])
+    with pytest.raises(NotImplementedError, match="head_first=True"):
+        chunk_gated_delta_rule_ascendc(qkv, qkv, qkv, gates, gates, head_first=True)
+
+
+def test_ascendc_normalization_tensors_use_saved_tensor_hooks():
+    if not torch.accelerator.is_available() or torch.accelerator.current_accelerator().type != "npu":
+        pytest.skip("requires an NPU with the AscendC GDN kernel")
+    pytest.importorskip("fla_npu")
+    pytest.importorskip("mindspeed_ops")
+    device = torch.accelerator.current_accelerator()
+    shape = (1, 128, 32, 128)
+    inputs = [torch.randn(shape, device=device, dtype=torch.bfloat16).requires_grad_() for _ in range(3)]
+    inputs.extend(
+        [
+            (-torch.rand(shape[:-1], device=device)).requires_grad_(),
+            torch.rand(shape[:-1], device=device, dtype=torch.bfloat16).requires_grad_(),
+        ]
+    )
+    registry.set_ops_backend_config({"chunk_gated_delta_rule": "ascendc"})
+    options = dict(use_qk_l2norm_in_kernel=True)
+    reference, _ = chunk_gated_delta_rule(*inputs, **options)
+    upstream = torch.randn_like(reference)
+    reference_grads = torch.autograd.grad(reference, inputs, upstream)
+    packed = []
+    restored = []
+
+    def pack(tensor):
+        packed.append(tensor.shape)
+        return tensor.detach().cpu()
+
+    def unpack(tensor):
+        restored.append(tensor.shape)
+        return tensor.to(device)
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, unpack):
+        actual, _ = chunk_gated_delta_rule(*inputs, **options)
+    actual_grads = torch.autograd.grad(actual, inputs, upstream)
+    assert len(packed) == 10
+    assert packed[-2:] == [shape, shape]
+    assert restored == packed
+    torch.testing.assert_close(actual, reference)
+    for result, expected in zip(actual_grads, reference_grads):
+        torch.testing.assert_close(result, expected)
 
 
 @pytest.mark.parametrize('device_type', ['npu', 'cuda'])
@@ -142,16 +356,18 @@ def test_recurrent_cpu_packed_without_initial_state_matches_chunk():
 
 
 @pytest.mark.parametrize(
-    ("backend", "value_heads", "decode", "expected_qk_heads"),
+    ("backend", "fallback", "value_heads", "decode", "expected_qk_heads"),
     [
-        ("ascendc", 4, False, 2),
-        ("ascendc", 10, False, 10),
-        ("ascendc", 4, True, 4),
-        ("eager", 4, False, 4),
-        ("auto", 4, False, 4),
+        (None, False, 4, False, 4),
+        ("ascendc", False, 4, False, 2),
+        ("ascendc", False, 10, False, 10),
+        ("ascendc", False, 4, True, 4),
+        ("ascendc", True, 4, False, 4),
+        ("eager", False, 4, False, 4),
+        ("triton", False, 4, False, 4),
     ],
 )
-def test_qwen35_moe_gdn_head_routing(monkeypatch, backend, value_heads, decode, expected_qk_heads):
+def test_qwen35_moe_gdn_head_routing(monkeypatch, backend, fallback, value_heads, decode, expected_qk_heads):
     model = import_module("fsdp_turbo.models.qwen.qwen3_5_moe.modeling_qwen3_5_moe")
     config = model.Qwen3_5MoeTextConfig(
         hidden_size=16,
@@ -161,7 +377,13 @@ def test_qwen35_moe_gdn_head_routing(monkeypatch, backend, value_heads, decode, 
         linear_num_value_heads=value_heads,
         linear_key_head_dim=128,
         linear_value_head_dim=128,
-        gdn_implementation=backend,
+        gdn_implementation="eager" if backend == "ascendc" else "ascendc",
+    )
+    registry.set_ops_backend_config(
+        {
+            "chunk_gated_delta_rule": backend,
+            "config": {"enable_fallback": ["chunk_gated_delta_rule"] if fallback else []},
+        }
     )
     layer = model.Qwen3_5MoeGatedDeltaNet(config, 0).to(torch.bfloat16)
     kernel = Mock(side_effect=lambda query, key, value, *args, **kwargs: (value, None))
@@ -174,6 +396,7 @@ def test_qwen35_moe_gdn_head_routing(monkeypatch, backend, value_heads, decode, 
         cache = Mock(layers=[Mock(record_past=False, conv_states=[None], recurrent_states=[None])])
         cache.has_previous_state.return_value = True
     layer(torch.randn(1, 1 if decode else 3, 16, dtype=torch.bfloat16), cache_params=cache)
+    kernel.assert_called_once()
     query, key, value = kernel.call_args.args[:3]
     assert (query.size(2), key.size(2), value.size(2)) == (expected_qk_heads, expected_qk_heads, value_heads)
 

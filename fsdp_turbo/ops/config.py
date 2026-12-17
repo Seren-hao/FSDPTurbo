@@ -34,6 +34,7 @@ class OpsConfig:
     block_sparse_attention: Backend | None = None
     block_sparse_attention_tnd: Backend | None = None
     causal_flash_attention: Backend | None = None
+    chunk_gated_delta_rule: Backend | None = None
     clipped_swiglu: Backend | None = None
     compressor: Backend | None = None
     csa_compress_regions: Backend | None = None

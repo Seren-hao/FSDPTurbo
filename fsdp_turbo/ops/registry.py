@@ -15,7 +15,8 @@
 """Implementation-backend dispatch, with an isolated legacy device registry."""
 
 from collections.abc import Callable, Mapping
-from functools import partial
+from functools import partial, reduce
+from importlib import import_module
 from itertools import chain
 import logging
 from typing import Literal, TypeVar, TYPE_CHECKING
@@ -44,11 +45,37 @@ BACKEND_PRIORITY: tuple[Backend, ...] = (
 # Example: {op_name: {backend: {device_type: impl_func, "*": portable_func}}}.
 # "*" denotes a device-independent implementation.
 _BACKEND_REGISTRY: dict[str, dict[str, dict[str, Callable]]] = {}
+_BACKEND_IMPORT_ERRORS: dict[tuple[str, str], ImportError] = {}
 _OPS_BACKEND_CONFIG: "OpsConfig | None" = None
 # Cache callables only, never tensors or autograd results.
 _CALLABLE_CACHE: dict[str, dict[str, Callable]] = {}
 _Function = TypeVar("_Function", bound=Callable)
 _logger = logging.getLogger(__name__)
+
+
+def import_optional_backend(op_name: str, backend: Backend) -> None:
+    """Load an optional backend and retain its import error for configured dispatch."""
+    try:
+        import_module(f".{op_name}.{op_name}_{backend}", __package__)
+    except ImportError as error:
+        _BACKEND_IMPORT_ERRORS[op_name, backend] = error
+
+
+def resolve_torch_op(
+    name: str, *, load_missing: bool = True
+) -> torch._ops.OpOverload | torch._ops.OpOverloadPacket | None:
+    """Resolve a torch.ops name, loading the FLA stable library on first use.
+
+    Return None for an unregistered FLA operator when load_missing is False.
+    """
+    parts = name.split(".")
+    if parts[0] == "fla_npu_stable" and len(parts) > 1 and not hasattr(torch.ops.fla_npu_stable, parts[1]):
+        if not load_missing:
+            return None
+        from fla_npu.ops.ascendc import _stable
+
+        _stable.load()
+    return reduce(getattr, parts, torch.ops)
 
 
 def register_op(
@@ -88,6 +115,7 @@ def register_op(
         implementations = _BACKEND_REGISTRY.setdefault(op_name, {}).setdefault(backend, {})
         for device in devices if devices is not None else ("*",):
             implementations[device] = func
+        _BACKEND_IMPORT_ERRORS.pop((op_name, backend), None)
         _CALLABLE_CACHE.clear()
         return func
 
@@ -122,6 +150,11 @@ def _resolve_impl_func(
         )
         device = tensor.device.type if tensor is not None else _current_device()
     return device_impls.get(device, device_impls.get("*")), device
+
+
+def get_ops_backend_config() -> "OpsConfig | None":
+    """Return the active process-wide settings for read-only use, or None before initialization."""
+    return _OPS_BACKEND_CONFIG
 
 
 def set_ops_backend_config(ops: "OpsConfig | dict[str, Backend | None | dict[str, list[str]]]") -> None:
@@ -192,7 +225,7 @@ def _dispatch_with_fallback(
             func, device = _resolve_impl_func(device_impls, args, kwargs, device)
             if func is None:
                 device_detail = f" for device {device!r}" if device_impls else ""
-                last_error = ModuleNotFoundError(
+                last_error = _BACKEND_IMPORT_ERRORS.get((op_name, backend)) or ModuleNotFoundError(
                     f"Operator {op_name!r} has no {backend!r} implementation{device_detail}."
                 )
             elif func is failed_func:
@@ -266,9 +299,11 @@ def dispatch_op(
 __all__ = [
     "Backend",
     "BACKEND_PRIORITY",
+    "import_optional_backend",
     "register_op",
     "get_op",
     "dispatch_op",
+    "get_ops_backend_config",
     "set_ops_backend_config",
     "get_device_ops_module",
     "_OPERATOR_REGISTRY",
