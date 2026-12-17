@@ -55,8 +55,12 @@ def _prepare_lookup(
     shape = input_ids.shape
     plan = getattr(module, "_vp_plan", None)
     inverse = None
+    # Host weights affect only the owner-local gather, not the routing device.
     if plan is not None and plan.dedup:
-        input_ids, inverse = torch.unique(input_ids.reshape(-1), sorted=True, return_inverse=True)
+        keys = input_ids.reshape(-1)
+        if module.num_embeddings <= torch.iinfo(torch.int32).max:
+            keys = keys.int()
+        input_ids, inverse = torch.unique(keys, sorted=True, return_inverse=True)
 
     def restore(rows: torch.Tensor) -> torch.Tensor:
         if inverse is not None:
@@ -84,8 +88,7 @@ def _prepare_lookup(
     owner_ids = torch.arange(vp_size, device=owners.device)
     send_counts_tensor = (owners.unsqueeze(-1) == owner_ids).sum(dim=0).to(dtype=torch.int64)
     recv_counts_tensor = _exchange_counts(send_counts_tensor, vp_group)
-    send_counts = send_counts_tensor.cpu().tolist()
-    recv_counts = recv_counts_tensor.cpu().tolist()
+    send_counts, recv_counts = torch.stack((send_counts_tensor, recv_counts_tensor)).tolist()
 
     received_ids = alltoallv(sorted_local_ids, vp_group, send_counts, recv_counts)
     local_weight = _local_tensor(module.weight)
