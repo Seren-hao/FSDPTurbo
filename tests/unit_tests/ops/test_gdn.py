@@ -1,5 +1,6 @@
 # Copyright (c) 2026, Huawei Technologies Co., Ltd. All rights reserved.
 from importlib import import_module
+from importlib.util import find_spec, module_from_spec
 import sys
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
@@ -188,14 +189,102 @@ def test_ascendc_rejects_head_first(dtype):
         chunk_gated_delta_rule_ascendc(qkv, qkv, qkv, gates, gates, head_first=True)
 
 
-def test_ascendc_normalization_tensors_use_saved_tensor_hooks():
+def test_chunk_gdn_rejects_unsupported_norm_modes():
+    inputs = (torch.empty(1),) * 5
+    with pytest.raises(ValueError, match="L2Norm mode"):
+        chunk_gated_delta_rule(*inputs, qk_l2norm_mode="unknown")
+    with pytest.raises(ValueError, match="KV-AllGather"):
+        chunk_gated_delta_rule(*inputs, qk_l2norm_mode="external", cp_context=object())
+
+
+@pytest.mark.parametrize(
+    ("backend", "fallback"), [(None, False), ("eager", False), ("triton", False), ("ascendc", True)]
+)
+def test_external_norm_requires_strict_ascendc(backend, fallback):
+    registry.set_ops_backend_config(
+        {
+            "chunk_gated_delta_rule": backend,
+            "config": {"enable_fallback": ["chunk_gated_delta_rule"] if fallback else []},
+        }
+    )
+    with pytest.raises(ValueError, match="ops.chunk_gated_delta_rule"):
+        chunk_gated_delta_rule(*((torch.empty(1),) * 5), qk_l2norm_mode="external")
+
+
+def test_external_norm_keeps_registry_dispatch(monkeypatch):
+    backend = Mock()
+    monkeypatch.setitem(registry._BACKEND_REGISTRY["chunk_gated_delta_rule"], "ascendc", {"npu": backend})
+    registry.set_ops_backend_config({"chunk_gated_delta_rule": "ascendc"})
+    query = Mock(spec=torch.Tensor)
+    query.device.type = "npu"
+    for mode in ("fused", "external", "fused"):
+        chunk_gated_delta_rule(*((query,) * 5), use_qk_l2norm_in_kernel=True, qk_l2norm_mode=mode)
+        assert backend.call_args.kwargs.get("external_qk_l2norm", False) == (mode == "external")
+
+
+def test_ascendc_external_norm_autograd_on_cpu(monkeypatch):
+    def identity(function):
+        return function
+
+    guards = SimpleNamespace(autocast_custom_fwd=identity, autocast_custom_bwd=identity, input_guard=identity)
+    kernels = SimpleNamespace(chunk_gated_delta_rule_fwd=Mock(), chunk_gated_delta_rule_bwd=Mock())
+    spec = find_spec(f"{gdn_module.__name__}_ascendc")
+    backend = module_from_spec(spec)
+    with monkeypatch.context() as imports:
+        imports.setitem(sys.modules, "fla_npu.ops.ascendc", kernels)
+        imports.setitem(sys.modules, "mindspeed_ops.api.triton.utils", guards)
+        imports.setattr(registry, "register_op", Mock(return_value=identity))
+        imports.setattr(torch.compiler, "disable", identity)
+        imports.setattr(torch.library, "custom_op", Mock(return_value=identity))
+        spec.loader.exec_module(backend)
+
+    query, key, value = [torch.full((1, 4, 1, 2), fill, dtype=torch.bfloat16, requires_grad=True) for fill in (1, 2, 3)]
+    gate = torch.zeros(1, 4, 1, requires_grad=True)
+    beta = torch.ones_like(gate, dtype=value.dtype, requires_grad=True)
+    inputs = (query, key, value, gate, beta)
+    query_hat, key_hat = query.detach() + 10, key.detach() + 10
+    query_inv, key_inv = torch.full_like(gate, 4), torch.full_like(gate, 5)
+    norm = SimpleNamespace(
+        l2norm_fwd=Mock(side_effect=[(query_hat, query_inv), (key_hat, key_inv)]),
+        l2norm_bwd=Mock(side_effect=lambda normalized, inverse, grad: grad * inverse.unsqueeze(-1)),
+    )
+    monkeypatch.setitem(sys.modules, "mindspeed_ops.api.triton.l2norm", norm)
+    forward, backward = kernels.chunk_gated_delta_rule_fwd, kernels.chunk_gated_delta_rule_bwd
+    forward.return_value = (value.detach().clone(), None, gate.detach(), torch.zeros_like(gate)) + (None,) * 6
+    kernel_grads = tuple(tensor.detach() for tensor in (query, key, value, beta, gate))
+    backward.return_value = (*kernel_grads, None, None, None)
+
+    output, state = backend.chunk_gated_delta_rule_ascendc(
+        *inputs, use_qk_l2norm_in_kernel=True, external_qk_l2norm=True
+    )
+    assert state is None
+    assert len(output.grad_fn.saved_tensors) == 8
+    gradients = torch.autograd.grad(output, inputs, torch.ones_like(output))
+    for kernel in (forward, backward):
+        kernel.assert_called_once()
+        torch.testing.assert_close(kernel.call_args.args[:2], (query_hat, key_hat))
+        assert kernel.call_args.kwargs["use_qk_l2norm_in_kernel"] is False
+    assert backward.call_args.kwargs["q_rstd"] is None
+    assert backward.call_args.kwargs["k_rstd"] is None
+    assert norm.l2norm_fwd.call_count == norm.l2norm_bwd.call_count == 2
+    torch.testing.assert_close([call.args[0] for call in norm.l2norm_fwd.call_args_list], [query, key])
+    torch.testing.assert_close(norm.l2norm_bwd.call_args_list[0].args, (query_hat, query_inv, query))
+    torch.testing.assert_close(norm.l2norm_bwd.call_args_list[1].args, (key_hat, key_inv, key))
+    torch.testing.assert_close(gradients, (query * 4, key * 5, value, gate, beta))
+
+
+@pytest.mark.parametrize(("key_heads", "value_heads"), [(32, 32), (16, 32), (8, 24), (8, 32)])
+def test_ascendc_normalization_tensors_use_saved_tensor_hooks(key_heads, value_heads):
     if not torch.accelerator.is_available() or torch.accelerator.current_accelerator().type != "npu":
         pytest.skip("requires an NPU with the AscendC GDN kernel")
     pytest.importorskip("fla_npu")
     pytest.importorskip("mindspeed_ops")
     device = torch.accelerator.current_accelerator()
-    shape = (1, 128, 32, 128)
-    inputs = [torch.randn(shape, device=device, dtype=torch.bfloat16).requires_grad_() for _ in range(3)]
+    shape = (1, 128, value_heads, 128)
+    qk_shape = (*shape[:2], key_heads, shape[3])
+    inputs = [
+        torch.randn(size, device=device, dtype=torch.bfloat16).requires_grad_() for size in (qk_shape, qk_shape, shape)
+    ]
     inputs.extend(
         [
             (-torch.rand(shape[:-1], device=device)).requires_grad_(),
@@ -204,7 +293,9 @@ def test_ascendc_normalization_tensors_use_saved_tensor_hooks():
     )
     registry.set_ops_backend_config({"chunk_gated_delta_rule": "ascendc"})
     options = dict(use_qk_l2norm_in_kernel=True)
-    reference, _ = chunk_gated_delta_rule(*inputs, **options)
+    repeats = shape[2] // key_heads
+    query, key = (states.repeat_interleave(repeats, dim=2) for states in inputs[:2]) if repeats > 1 else inputs[:2]
+    reference, _ = chunk_gated_delta_rule(query, key, *inputs[2:], **options)
     upstream = torch.randn_like(reference)
     reference_grads = torch.autograd.grad(reference, inputs, upstream)
     packed = []
@@ -222,11 +313,15 @@ def test_ascendc_normalization_tensors_use_saved_tensor_hooks():
         actual, _ = chunk_gated_delta_rule(*inputs, **options)
     actual_grads = torch.autograd.grad(actual, inputs, upstream)
     assert len(packed) == 10
-    assert packed[-2:] == [shape, shape]
+    assert packed[-2:] == [qk_shape, qk_shape]
     assert restored == packed
     torch.testing.assert_close(actual, reference)
-    for result, expected in zip(actual_grads, reference_grads):
-        torch.testing.assert_close(result, expected)
+    for index, (result, expected) in enumerate(zip(actual_grads, reference_grads)):
+        if repeats > 1 and index < 2:
+            error = (result.float() - expected.float()).norm()
+            assert error <= 0.01 * expected.float().norm()
+        else:
+            torch.testing.assert_close(result, expected)
 
 
 @pytest.mark.parametrize('device_type', ['npu', 'cuda'])
@@ -378,6 +473,7 @@ def test_qwen35_moe_gdn_head_routing(monkeypatch, backend, fallback, value_heads
         linear_key_head_dim=128,
         linear_value_head_dim=128,
         gdn_implementation="eager" if backend == "ascendc" else "ascendc",
+        **({"gdn_qk_l2norm_mode": "external"} if backend == "ascendc" and not fallback else {}),
     )
     registry.set_ops_backend_config(
         {
@@ -398,6 +494,11 @@ def test_qwen35_moe_gdn_head_routing(monkeypatch, backend, fallback, value_heads
     layer(torch.randn(1, 1 if decode else 3, 16, dtype=torch.bfloat16), cache_params=cache)
     kernel.assert_called_once()
     query, key, value = kernel.call_args.args[:3]
+    if decode:
+        assert "qk_l2norm_mode" not in kernel.call_args.kwargs
+    else:
+        expected_mode = "external" if backend == "ascendc" and not fallback else "fused"
+        assert kernel.call_args.kwargs["qk_l2norm_mode"] == expected_mode
     assert (query.size(2), key.size(2), value.size(2)) == (expected_qk_heads, expected_qk_heads, value_heads)
 
 

@@ -237,6 +237,9 @@ class GatedDeltaNet(nn.Module):
             ulysses_rank = dist.get_rank(ulysses_group)
             ulysses_size = dist.get_world_size(ulysses_group)
         kv_group, _kv_rank, kv_size = get_kv_allgather_context()
+        qk_l2norm_mode = getattr(self, "gdn_qk_l2norm_mode", "fused")
+        if kv_size > 1 and qk_l2norm_mode != "fused":
+            raise ValueError("GDN KV-AllGather requires fused Q/K normalization.")
 
         if ulysses_size > 1 and cache_params is not None:
             label = "Qwen3.5 MoE" if "Moe" in type(self).__name__ else "Qwen3.5"
@@ -420,6 +423,7 @@ class GatedDeltaNet(nn.Module):
                 initial_state=recurrent_state if use_precomputed_states else None,
                 output_final_state=cache_params is not None,
                 use_qk_l2norm_in_kernel=True,
+                qk_l2norm_mode=qk_l2norm_mode,
             )
 
         if cache_params is not None:

@@ -90,6 +90,27 @@ def _flash_gdn_fwd(
     return g, o, A, final_state, q_rstd_out, k_rstd_out, q_hat, k_hat
 
 
+@torch.library.custom_op("fsdp_turbo::chunk_gdn_core_fwd", mutates_args=())
+def _chunk_gdn_core_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float,
+    initial_state: Optional[torch.Tensor],
+    output_final_state: bool,
+    cu_seqlens: Optional[list[int]],
+    chunk_indices: Optional[list[int]],
+    chunk_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Replay the AscendC core without publishing normalized Q/K or their reciprocal norms."""
+    g_cumsum, output, coefficients, state, *_ = _flash_gdn_fwd(
+        q, k, v, g, beta, scale, initial_state, output_final_state, cu_seqlens, chunk_indices, chunk_size, False
+    )
+    return output, state if state is not None else output.new_empty((0,)), g_cumsum, coefficients
+
+
 def _flash_gdn_bwd(
     v,
     g,
@@ -155,36 +176,39 @@ class _ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         chunk_indices=None,
         use_qk_l2norm_in_kernel=False,
         chunk_size=64,
+        external_qk_l2norm=False,
     ):
-        g, o, A, final_state, q_rstd, k_rstd, q_hat, k_hat = _flash_gdn_fwd(
-            q=q,
-            k=k,
-            v=v,
-            g=g,
-            beta=beta,
-            scale=scale,
-            initial_state=initial_state,
-            output_final_state=output_final_state,
-            cu_seqlens_list=cu_seqlens_list,
-            chunk_indices=chunk_indices,
-            chunk_size=chunk_size,
-            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
-        )
+        core_args = (v, g, beta, scale, initial_state, output_final_state, cu_seqlens_list, chunk_indices, chunk_size)
+        if external_qk_l2norm:
+            q_rstd = k_rstd = None
+            if use_qk_l2norm_in_kernel:
+                from mindspeed_ops.api.triton.l2norm import l2norm_fwd
+
+                q, q_rstd = l2norm_fwd(q)
+                k, k_rstd = l2norm_fwd(k)
+            o, final_state, g, A = _chunk_gdn_core_fwd(q, k, *core_args)
+            ctx.save_for_backward(q, k, v, g, beta, A, q_rstd, k_rstd)
+        else:
+            g, o, A, final_state, q_rstd, k_rstd, q_hat, k_hat = _flash_gdn_fwd(
+                q, k, *core_args, use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel
+            )
+            ctx.save_for_backward(q, k, v, g, beta, A, q_rstd, k_rstd, q_hat, k_hat)
         ctx.set_materialize_grads(False)
-        ctx.save_for_backward(q, k, v, g, beta, A, q_rstd, k_rstd, q_hat, k_hat)
         ctx.initial_state = initial_state
         ctx.cu_seqlens_list = cu_seqlens_list
         ctx.chunk_indices = chunk_indices
         ctx.scale = scale
         ctx.use_qk_l2norm_in_kernel = use_qk_l2norm_in_kernel
+        ctx.external_qk_l2norm = external_qk_l2norm
         ctx.chunk_size = chunk_size
-        return o.to(q.dtype), final_state
+        return o.to(q.dtype), final_state if output_final_state else None
 
     @staticmethod
     @input_guard
     @autocast_custom_bwd
     def backward(ctx, do, dht):
-        q, k, v, g, beta, A, q_rstd, k_rstd, q_hat, k_hat = ctx.saved_tensors
+        q, k, v, g, beta, A, q_rstd, k_rstd, *fused_qk = ctx.saved_tensors
+        q_hat, k_hat = (q, k) if ctx.external_qk_l2norm else fused_qk
         dq, dk, dv, db, dg, dh0 = _flash_gdn_bwd(
             v=v,
             g=g,
@@ -197,12 +221,17 @@ class _ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             cu_seqlens_list=ctx.cu_seqlens_list,
             chunk_indices=ctx.chunk_indices,
             chunk_size=ctx.chunk_size,
-            use_qk_l2norm_in_kernel=ctx.use_qk_l2norm_in_kernel,
-            q_rstd=q_rstd,
-            k_rstd=k_rstd,
+            use_qk_l2norm_in_kernel=ctx.use_qk_l2norm_in_kernel and not ctx.external_qk_l2norm,
+            q_rstd=None if ctx.external_qk_l2norm else q_rstd,
+            k_rstd=None if ctx.external_qk_l2norm else k_rstd,
             q_hat=q_hat,
             k_hat=k_hat,
         )
+        if ctx.external_qk_l2norm and ctx.use_qk_l2norm_in_kernel:
+            from mindspeed_ops.api.triton.l2norm import l2norm_bwd
+
+            dq = l2norm_bwd(q, q_rstd, dq.contiguous())
+            dk = l2norm_bwd(k, k_rstd, dk.contiguous())
         return (
             dq.to(q),
             dk.to(k),
@@ -211,6 +240,7 @@ class _ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             db.to(beta),
             None,
             dh0,
+            None,
             None,
             None,
             None,
@@ -234,10 +264,12 @@ def chunk_gated_delta_rule_ascendc(
     cu_seqlens: Optional[torch.LongTensor] = None,
     chunk_size: int = 64,
     head_first: bool = False,
+    external_qk_l2norm: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     r"""AscendC GDN entry point.
 
     Only time-first inputs are supported: q/k/v are BTHD and g/beta are BTH.
+    External Q/K normalization is recomputed outside the replayed core.
     The output is BTHV. Passing ``head_first=True`` raises NotImplementedError.
     Like the MindSpeed-MM AscendC core, final state uses the initial state's
     dtype when supplied, otherwise FP32.
@@ -289,5 +321,6 @@ def chunk_gated_delta_rule_ascendc(
         chunk_indices,
         use_qk_l2norm_in_kernel,
         chunk_size,
+        external_qk_l2norm,
     )
     return o, final_state

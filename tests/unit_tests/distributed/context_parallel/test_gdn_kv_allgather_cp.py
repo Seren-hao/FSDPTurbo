@@ -258,6 +258,23 @@ def _cp_context_worker(rank, world, port):
 
 
 class GDNKVAllGatherCPTests(unittest.TestCase):
+    def test_shared_forward_preserves_external_norm_without_kv_allgather(self):
+        module = _FakeGDN(hidden=24, k_heads=4, v_heads=4, head_k=8, head_v=8, kernel=4)
+        module.gdn_qk_l2norm_mode = "external"
+        hidden = torch.randn(1, 8, 24)
+        with (
+            mock.patch.object(gdn_mod, "get_ulysses_context", return_value=(None, 0, 1)),
+            mock.patch.object(gdn_mod, "get_kv_allgather_context", return_value=(None, 0, 1)) as kv_context,
+            mock.patch("fsdp_turbo.ops.chunk_gated_delta_rule.chunk_gated_delta_rule") as kernel,
+        ):
+            kernel.return_value = (torch.randn(1, 8, 4, 8), None)
+            gdn_mod.GatedDeltaNet.forward(module, hidden)
+            self.assertEqual(kernel.call_args.kwargs["qk_l2norm_mode"], "external")
+            kv_context.return_value = (object(), 0, 2)
+            with self.assertRaisesRegex(ValueError, "KV-AllGather"):
+                gdn_mod.GatedDeltaNet.forward(module, hidden)
+            kernel.assert_called_once()
+
     def test_gdn_kv_allgather_scan_processes_each_batch_item(self):
         build_calls = []
         chunk_calls = []

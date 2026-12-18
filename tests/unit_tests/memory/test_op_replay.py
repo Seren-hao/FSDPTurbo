@@ -1,7 +1,5 @@
 # Copyright (c) 2026, Huawei Technologies Co., Ltd. All rights reserved.
-"""Unit tests for op replay (CPU-only: a stub SwapCache stands in for the
-device-backed cache; dispatch modes work on CPU tensors).
-"""
+"""OpReplay tests with an in-memory cache and optional AscendC GDN coverage."""
 
 import inspect
 import logging
@@ -74,6 +72,14 @@ class TestOpListParsing:
         assert OpReplayScope.from_config(config.memory.op_replay_scopes[0]).cache_ops == {packet.default}
         assert _parse_op_list([op_name]) == {packet.default}
         load.assert_called_once_with()
+
+    def test_gdn_replay_only_selects_the_requested_op(self, monkeypatch):
+        fused = SimpleNamespace(npu_chunk_gated_delta_rule_fwd=torch.ops.aten.mm)
+        core = SimpleNamespace(chunk_gdn_core_fwd=torch.ops.aten.addmm)
+        monkeypatch.setattr(torch.ops, "fla_npu_stable", fused)
+        monkeypatch.setattr(torch.ops, "fsdp_turbo", core)
+        assert _parse_op_list(["fla_npu_stable.npu_chunk_gated_delta_rule_fwd.default"]) == {torch.ops.aten.mm.default}
+        assert _parse_op_list(["fsdp_turbo.chunk_gdn_core_fwd.default"]) == {torch.ops.aten.addmm.default}
 
     def test_missing_fla_library_reports_requested_op(self, monkeypatch):
         monkeypatch.setattr(torch.ops, "fla_npu_stable", SimpleNamespace())
@@ -167,6 +173,75 @@ class TestPatcher:
 
 
 class TestCachingAndReplaying:
+    @pytest.mark.parametrize("packed", [False, True])
+    def test_external_gdn_replays_core_without_normalization(self, packed, monkeypatch):
+        if not torch.accelerator.is_available() or torch.accelerator.current_accelerator().type != "npu":
+            pytest.skip("requires the AscendC GDN kernel")
+        pytest.importorskip("fla_npu")
+        norm = pytest.importorskip("mindspeed_ops.api.triton.l2norm")
+        from importlib import import_module
+        from torch.utils.checkpoint import checkpoint
+        from fsdp_turbo.ops import registry
+        from fsdp_turbo.ops.chunk_gated_delta_rule import chunk_gated_delta_rule
+
+        monkeypatch.setattr(registry, "_OPS_BACKEND_CONFIG", None)
+        monkeypatch.setattr(registry, "_CALLABLE_CACHE", {})
+        registry.set_ops_backend_config({"chunk_gated_delta_rule": "ascendc"})
+        device = torch.accelerator.current_accelerator()
+        lengths = torch.tensor([0, 63, 128], device=device, dtype=torch.int64) if packed else None
+        options = dict(use_qk_l2norm_in_kernel=True, cu_seqlens=lengths, output_final_state=packed)
+        q, k, v = [
+            torch.randn(1, 128, heads, 128, device=device, dtype=torch.bfloat16).requires_grad_()
+            for heads in (16, 16, 32)
+        ]
+        g = (-torch.rand(1, 128, 32, device=device)).requires_grad_()
+        beta = torch.rand_like(g, dtype=v.dtype).requires_grad_()
+        inputs = (q, k, v, g, beta)
+        grad_inputs = inputs
+        if packed:
+            initial_state = torch.zeros(2, 32, 128, 128, device=device, dtype=v.dtype, requires_grad=True)
+            options["initial_state"] = initial_state
+            grad_inputs = (*inputs, initial_state)
+        grad = torch.randn_like(v)
+        fused, fused_state = chunk_gated_delta_rule(*inputs, **options)
+        fused_grads = torch.autograd.grad(fused, grad_inputs, grad)
+
+        class GDN(nn.Module):
+            def forward(self, *args):
+                return chunk_gated_delta_rule(*args, **options, qk_l2norm_mode="external")
+
+        root = nn.ModuleDict({"gdn": GDN()})
+        reference, state = root["gdn"](*inputs)
+        expected = torch.autograd.grad(reference, grad_inputs, grad)
+        for actual, baseline in zip((reference, *expected), (fused, *fused_grads)):
+            assert (actual.float() - baseline.float()).norm() <= 0.02 * baseline.float().norm()
+        if packed:
+            torch.testing.assert_close(state, fused_state, rtol=0.02, atol=0.02)
+        cache = _StubCache()
+        scope = OpReplayScopeConfig(apply_modules=["gdn"], cache_ops=["fsdp_turbo.chunk_gdn_core_fwd.default"])
+        context_fn = build_op_replay_context_fn(root, [scope], False, cache)
+        backend = import_module("fsdp_turbo.ops.chunk_gated_delta_rule.chunk_gated_delta_rule_ascendc")
+        kernel = Mock(wraps=backend._flash_gdn_fwd)
+        monkeypatch.setattr(backend, "_flash_gdn_fwd", kernel)
+        normalize = Mock(wraps=norm.l2norm_fwd)
+        monkeypatch.setattr(norm, "l2norm_fwd", normalize)
+        output, final_state = checkpoint(root["gdn"], *inputs, use_reentrant=False, context_fn=context_fn)
+        cached = list(cache.store.values())
+        assert len(cached) == 4
+        assert cached[0].shape == v.shape and cached[2].shape == g.shape
+        assert cached[1].numel() == (state.numel() if packed else 0)
+        assert cached[3].numel() == g.numel() * 64
+        torch.testing.assert_close(output, reference, rtol=0, atol=0)
+        if packed:
+            torch.testing.assert_close(final_state, state, rtol=0, atol=0)
+        else:
+            assert final_state is None
+        for actual, baseline in zip(torch.autograd.grad(output, grad_inputs, grad), expected):
+            torch.testing.assert_close(actual, baseline, rtol=0, atol=0)
+        kernel.assert_called_once()
+        assert normalize.call_count == 4
+        assert not cache.store
+
     def _make(self, save_rng=True):
         cache = _StubCache()
         scope = OpReplayScope(cache_ops={torch.ops.aten.mm.default}, save_rng=save_rng, name="s")

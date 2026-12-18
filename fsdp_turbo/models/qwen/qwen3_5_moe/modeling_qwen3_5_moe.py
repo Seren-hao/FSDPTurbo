@@ -96,6 +96,7 @@ class Qwen3_5MoeGatedDeltaNet(hf.Qwen3_5MoeGatedDeltaNet):
         super().__init__(config, layer_idx)
         self.norm = Qwen3_5MoeRMSNormGated(self.head_v_dim, eps=self.layer_norm_epsilon)
         self.cp_group = None
+        self.gdn_qk_l2norm_mode = getattr(config, "gdn_qk_l2norm_mode", "fused")
         self.causal_conv1d_implementation = getattr(
             config,
             "causal_conv1d_implementation",
@@ -219,6 +220,7 @@ class Qwen3_5MoeGatedDeltaNet(hf.Qwen3_5MoeGatedDeltaNet):
                 output_final_state=cache_params is not None,
                 use_qk_l2norm_in_kernel=True,
                 cu_seqlens=cu_seqlens,
+                qk_l2norm_mode=self.gdn_qk_l2norm_mode,
             )
         if cache_params is not None:
             cache_params.update_recurrent_state(state, self.layer_idx)
