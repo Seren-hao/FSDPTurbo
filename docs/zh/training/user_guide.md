@@ -112,6 +112,8 @@ EP 通信方式通过 `distributed.ep_plan.dispatcher` 选择（默认 `all2all`
 
 使用[MegaMoE](../features/expert_parallel.md#megamoe)进行BF16融合训练时，将`distributed.ep_plan.dispatcher`设为`mega_moe`。同级的`mega_moe_endpoint`指定启动地址，默认`tcp://auto:29742`。`mega_moe_redispatch`默认关闭，开启后通过反向重发和重计算减少激活显存占用。NPU默认选择`ascendc`，设置`ops.mega_moe: eager`可切换到参考路径。
 
+MoE Rollout Routing Replay通过`rl_accelerate.router_replay_plan`开启（`mode: "rollout_routing_replay"`，并显式指定`apply_modules`与`num_experts`），支持激活重计算、CP/Ulysses序列分片以及无效/未录制行原生回退。详见[路由重放](../features/router_replay.md)。
+
 DeepSeek-V4.1的Engram后端通过 `ops.engram_gate` 选择：`eager`（默认）、
 `pypto` 或 `tilekernels`，配置初始化时拒绝其他取值。该参数替代
 `model.use_fused_engram` 和 `model.tilekernels.engram_gate`，三种实现互斥。

@@ -29,6 +29,7 @@ from fsdp_turbo.utils.env import get_world_size
 from fsdp_turbo.utils.log import print_rank
 from fsdp_turbo.utils.str_match import module_name_match
 
+from fsdp_turbo.rl_accelerate.router_replay.router_replay import RouterReplayPlanConfig
 from fsdp_turbo.memory.recompute.recompute import RecomputePlanConfig
 from fsdp_turbo.memory.op_replay.op_replay import OpReplayScopeConfig
 from fsdp_turbo.memory.swap.swap_manager import SwapPlanConfig
@@ -717,6 +718,11 @@ class QuantizationConfig:
 
 
 @dataclass
+class RLAccelerateConfig:
+    router_replay_plan: RouterReplayPlanConfig = field(default_factory=RouterReplayPlanConfig)
+
+
+@dataclass
 class FSDPTurboConfig:
     """Training configuration normalized and validated on construction."""
 
@@ -730,6 +736,7 @@ class FSDPTurboConfig:
     module_patches: List[Dict[str, Any]] = field(default_factory=list)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     quantization: QuantizationConfig = field(default_factory=QuantizationConfig)
+    rl_accelerate: RLAccelerateConfig = field(default_factory=RLAccelerateConfig)
     # Shared remote-memory-pool (ralloc) connection detail used when any
     # feature's ``backend`` switch is 'bigmemory'.
     dram_pool: DramPoolConfig = field(default_factory=DramPoolConfig)
@@ -751,6 +758,7 @@ class FSDPTurboConfig:
         self.validate_cp_config()
         self.validate_module_patches()
         self.validate_ep_config()
+        self.validate_router_replay_config()
         self.validate_engram_config()
         self.validate_chunk_batch_config()
         self.validate_swap_activation_config()
@@ -1623,6 +1631,44 @@ class FSDPTurboConfig:
                 if pattern not in fsdp_plan.ignored_modules:
                     fsdp_plan.ignored_modules.append(pattern)
 
+    def validate_router_replay_config(self) -> None:
+        """Validate rl_accelerate.router_replay_plan settings."""
+        if self.rl_accelerate is None:
+            self.rl_accelerate = RLAccelerateConfig()
+        if not isinstance(self.rl_accelerate, RLAccelerateConfig):
+            raise ValueError("rl_accelerate must be an RLAccelerateConfig instance.")
+        plan = self.rl_accelerate.router_replay_plan
+        if plan is None:
+            plan = RouterReplayPlanConfig()
+            self.rl_accelerate.router_replay_plan = plan
+        if not isinstance(plan, RouterReplayPlanConfig):
+            raise ValueError("rl_accelerate.router_replay_plan must be a RouterReplayPlanConfig instance.")
+        if plan.mode not in ("disabled", "rollout_routing_replay"):
+            raise ValueError(
+                f"Unsupported rl_accelerate.router_replay_plan.mode: {plan.mode!r}; "
+                "expected 'disabled' or 'rollout_routing_replay'."
+            )
+        if not isinstance(plan.apply_modules, list) or not all(
+            isinstance(pattern, str) and pattern.strip() for pattern in plan.apply_modules
+        ):
+            raise ValueError("rl_accelerate.router_replay_plan.apply_modules must be a list of non-empty strings.")
+        if plan.enabled and not plan.apply_modules:
+            raise ValueError(
+                "rl_accelerate.router_replay_plan.apply_modules must be non-empty when router replay is enabled."
+            )
+        if plan.num_experts is not None and (
+            not isinstance(plan.num_experts, int) or isinstance(plan.num_experts, bool) or plan.num_experts <= 0
+        ):
+            raise ValueError("rl_accelerate.router_replay_plan.num_experts must be a positive integer.")
+        if plan.enabled and plan.num_experts is None:
+            raise ValueError(
+                "rl_accelerate.router_replay_plan.num_experts must be a positive integer when router replay is enabled."
+            )
+        if plan.enabled and self.distributed.ep_plan.fixed_router:
+            raise ValueError("rl_accelerate.router_replay_plan cannot be enabled together with ep_plan.fixed_router.")
+        if plan.enabled and self.memory.chunk_batch:
+            raise ValueError("rl_accelerate.router_replay_plan cannot be enabled together with memory.chunk_batch.")
+
     def validate_engram_config(self) -> None:
         """Validate the topology required by Host-offload Engram."""
         backend = self.model.engram_storage_backend
@@ -2248,6 +2294,13 @@ def load_config_from_yaml(
     else:
         quantization_cfg = QuantizationConfig()
 
+    # Extract rl_accelerate sub-config
+    rl_accelerate_raw = raw.pop("rl_accelerate", None)
+    if rl_accelerate_raw is not None:
+        rl_accelerate_cfg = _dict_to_dataclass(RLAccelerateConfig, rl_accelerate_raw)
+    else:
+        rl_accelerate_cfg = RLAccelerateConfig()
+
     # Extract dram_pool (shared remote memory pool / ralloc) sub-config
     dram_pool_raw = raw.pop("dram_pool", None)
     dram_pool_cfg = _parse_dram_pool_config(dram_pool_raw)
@@ -2267,6 +2320,7 @@ def load_config_from_yaml(
         distributed=distributed_cfg,
         memory=memory_cfg,
         quantization=quantization_cfg,
+        rl_accelerate=rl_accelerate_cfg,
         dram_pool=dram_pool_cfg,
         **filtered_raw,
     )

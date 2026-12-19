@@ -14,6 +14,7 @@
 
 from functools import partial
 from typing import TYPE_CHECKING
+import weakref
 import torch
 
 from fsdp_turbo.distributed.expert_parallel.expert_fully_shard_parallel import (
@@ -41,12 +42,18 @@ from fsdp_turbo.memory.recompute.recompute import (
     RecomputePlanConfig,
     _replay_context,
     recompute_modules,
+    register_replay_context,
+    unregister_replay_context,
 )
 from fsdp_turbo.memory.swap.swap_manager import SwapManager
 from fsdp_turbo.fsdp_turbo_config import FSDPTurboConfig, uses_hybrid_cp_zigzag_layout
 from fsdp_turbo.distributed.expert_parallel.expert_parallel import (
     expert_parallelize_modules,
     get_ep_modules,
+)
+from fsdp_turbo.rl_accelerate.router_replay import (
+    RouterReplayController,
+    router_replay_modules,
 )
 from fsdp_turbo.distributed.vocab_parallel.vocab_parallel import (
     vocab_parallelize_modules,
@@ -70,6 +77,7 @@ class FSDPTurbo(torch.nn.Module):
         self.model = model
         self.swap_manager: SwapManager | None = None
         self.uam: UnifiedActivationManager | None = None
+        self.router_replay_controller: RouterReplayController | None = None
 
         self.parallel_state = init_parallel_state(self.config)
         self.apply_quantization_modules()
@@ -79,6 +87,7 @@ class FSDPTurbo(torch.nn.Module):
         self.apply_module_patches()
         self.apply_ep_modules()
         self.apply_vp_modules()
+        self.apply_router_replay_modules()
         self.apply_pre_fsdp_module_hooks()
         self.apply_recompute_modules()
         self.apply_swap_activation_modules()
@@ -264,6 +273,33 @@ class FSDPTurbo(torch.nn.Module):
             self.config.distributed.fsdp_plan,
         )
 
+    def apply_router_replay_modules(self) -> None:
+        """Install model-agnostic MoE Rollout Routing Replay hooks before recompute/FSDP."""
+        plan = self.config.rl_accelerate.router_replay_plan
+        if not plan.enabled:
+            return
+        cp_size = self.parallel_state.get_cp_group_size()
+        cp_rank = self.parallel_state.get_cp_rank() if cp_size > 1 else 0
+        controller = router_replay_modules(
+            self.model,
+            plan,
+            cp_rank=cp_rank,
+            cp_size=cp_size,
+            zigzag=uses_hybrid_cp_zigzag_layout(self.config.distributed.cp_plan),
+        )
+        self.router_replay_controller = controller
+        if controller is not None:
+            from contextlib import nullcontext
+
+            controller_ref = weakref.ref(controller)
+
+            def _replay_context_factory(module):
+                ctrl = controller_ref()
+                return nullcontext() if ctrl is None else ctrl.capture_replay_context(module)
+
+            register_replay_context(_replay_context_factory)
+            weakref.finalize(controller, unregister_replay_context, _replay_context_factory)
+
     def apply_module_patches(self):
         """Apply configured replacements before FSDP wraps the model.
 
@@ -364,6 +400,8 @@ class FSDPTurbo(torch.nn.Module):
         """
         if self.swap_manager is not None:
             self.swap_manager.step_end()
+        if self.router_replay_controller is not None:
+            self.router_replay_controller.clear()
 
     def _capture_tp_info_on_mx_linear(self):
         quantization_plan = self.config.quantization.quantization_plan
