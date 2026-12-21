@@ -73,6 +73,8 @@ from transformers.models.qwen4_moe.configuration_qwen4_moe import (
     Qwen4MoeVisionConfig,
 )
 
+from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextTopKRouter as HFQwen4MoeTextTopKRouter
+
 from fsdp_turbo.ops.flash_attention import transformers_flash_attention
 from fsdp_turbo.ops.qsa_id2mask import qsa_id2mask
 from fsdp_turbo.ops.rope import rope
@@ -81,6 +83,14 @@ from fsdp_turbo.distributed.context_parallel.communication import (
     gather_forward_split_backward,
     split_forward_gather_backward,
 )
+
+
+try:
+    from fsdp_turbo.rl_accelerate.router_replay import resolve_router_replay
+except ModuleNotFoundError as error:
+    if error.name not in {"fsdp_turbo.rl_accelerate", "fsdp_turbo.rl_accelerate.router_replay"}:
+        raise
+    resolve_router_replay = None
 
 
 logger = logging.get_logger(__name__)
@@ -837,25 +847,27 @@ class Qwen4MoeTextExperts(nn.Module):
         return final_hidden_states
 
 
-class Qwen4MoeTextTopKRouter(nn.Module):
-    def __init__(self, config):
-        super().__init__()
-        self.top_k = config.num_experts_per_tok
-        self.num_experts = config.num_experts
-        self.norm_topk_prob = config.norm_topk_prob
-        self.hidden_dim = config.hidden_size
-        self.weight = nn.Parameter(torch.zeros(self.num_experts, self.hidden_dim))
+class Qwen4MoeTextTopKRouter(HFQwen4MoeTextTopKRouter):
+    """Select Qwen4 experts with optional rollout routing replay."""
 
-    def forward(self, hidden_states):
+    def forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return logits, differentiable weights and expert IDs for flattened tokens."""
+        if resolve_router_replay is None:
+            return super().forward(hidden_states)
         hidden_states = hidden_states.reshape(-1, self.hidden_dim)
         router_logits = F.linear(hidden_states, self.weight)  # (seq_len, num_experts)
         router_probs = torch.nn.functional.softmax(router_logits, dtype=torch.float, dim=-1)
-        router_top_value, router_indices = torch.topk(router_probs, self.top_k, dim=-1)  # (seq_len, top_k)
-        if self.norm_topk_prob:
+        router_top_value, native_indices = torch.topk(router_probs, self.top_k, dim=-1)
+        router_indices = resolve_router_replay(native_indices)
+        if router_indices is not native_indices:
+            # Normalizing after a full softmax can underflow every replayed expert to zero.
+            if self.norm_topk_prob:
+                router_top_value = F.softmax(router_logits.gather(-1, router_indices), dim=-1, dtype=torch.float32)
+            else:
+                router_top_value = router_probs.gather(-1, router_indices)
+        elif self.norm_topk_prob:
             router_top_value /= router_top_value.sum(dim=-1, keepdim=True)
-        router_top_value = router_top_value.to(router_logits.dtype)
-        router_scores = router_top_value
-        return router_logits, router_scores, router_indices
+        return router_logits, router_top_value.to(router_logits.dtype), router_indices
 
 
 class Qwen4MoeTextSparseMoeBlock(nn.Module):
