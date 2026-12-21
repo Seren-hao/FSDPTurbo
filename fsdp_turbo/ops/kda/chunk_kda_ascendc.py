@@ -279,7 +279,11 @@ class _ChunkKDAFunction(torch.autograd.Function):
         transpose_state_layout: bool = False,
     ):
         platform = _ascend_platform(q.device) if chunk_size == 64 else "triton"
-        fused_preprocess = chunk_size == 64 and _supports_fused_preprocess()
+        # A2/A3 fused preprocess is only supported with in-kernel beta sigmoid;
+        # pre-sigmoided beta callers keep the external Triton L2Norm path.
+        fused_preprocess = (
+            chunk_size == 64 and _supports_fused_preprocess() and (platform != "a2a3" or use_beta_sigmoid_in_kernel)
+        )
         external_norm = platform != "a5" and not fused_preprocess
         fuse_beta = fused_preprocess and platform == "a2a3" and use_beta_sigmoid_in_kernel
         if platform == "a2a3":

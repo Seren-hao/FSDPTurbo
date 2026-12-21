@@ -130,7 +130,8 @@ def build_fused_adapter(monkeypatch):
         packed = cu_seqlens is not None
         head_layout = layout in ("NTD", "BNSD")
         assert layout in (("TND", "NTD") if packed else ("BSND", "BNSD"))
-        assert implementation == ("optimized" if head_layout else "auto") and chunk_size == 64
+        expected_impl = "optimized" if head_layout else ("auto" if use_beta_sigmoid_in_kernel else "legacy")
+        assert implementation == expected_impl and chunk_size == 64
         assert safe_gate and use_gate_in_kernel and lower_bound == -5.0
         token_value = (v.transpose(0, 1) if packed else v.transpose(1, 2)) if head_layout else v
         assert d_o.shape == raw_g.shape == token_value.shape
@@ -189,11 +190,21 @@ def build_fused_adapter(monkeypatch):
     path = Path(__file__).resolve().parents[3] / "fsdp_turbo/ops/kda/chunk_kda_ascendc.py"
     spec = importlib.util.spec_from_file_location("_kda_fused_contract", path)
     adapter = importlib.util.module_from_spec(spec)
+
+    def l2norm_fwd(x):
+        rstd = torch.rsqrt(x.float().square().sum(-1) + 1e-6)
+        return (x.float() * rstd[..., None]).to(x.dtype), rstd
+
+    def l2norm_bwd(x, rstd, gradient):
+        unit = x.float()
+        result = rstd[..., None] * (gradient.float() - unit * (unit * gradient.float()).sum(-1, keepdim=True))
+        return result.to(x.dtype)
+
     triton = types.SimpleNamespace(
         chunk_kda_fwd=mock.Mock(side_effect=AssertionError("Unexpected Triton forward")),
         chunk_kda_bwd=mock.Mock(side_effect=AssertionError("Unexpected Triton backward")),
-        l2norm_fwd=mock.Mock(side_effect=AssertionError("Unexpected external normalization")),
-        l2norm_bwd=mock.Mock(side_effect=AssertionError("Unexpected external normalization backward")),
+        l2norm_fwd=l2norm_fwd,
+        l2norm_bwd=l2norm_bwd,
         prepare_chunk_indices=mock.Mock(side_effect=AssertionError("Unexpected Triton metadata")),
         autocast_custom_fwd=lambda function: function,
         autocast_custom_bwd=lambda function: function,
@@ -210,6 +221,11 @@ def build_fused_adapter(monkeypatch):
         modules.setitem(sys.modules, "fla_npu.ops.ascendc", native)
         modules.setitem(sys.modules, "triton_ascend_kernels.attention.fla.kda.chunk", triton)
         spec.loader.exec_module(adapter)
+
+    def fake_recompute(q, k, v, g, beta, akk, **kwargs):
+        return (q.float(), q, q, q, q, torch.zeros_like(q))
+
+    adapter._a2a3_recompute = fake_recompute
     return adapter, calls
 
 
@@ -251,9 +267,10 @@ def test_fused_layout_caches_and_gradients(
         )
         output.float().sum().backward()
     assert final is None
+    expected_bwd_disable = disable_recompute if (platform == "a5" or sigmoid) else True
     assert calls == [
         ("forward", sigmoid and platform == "a2a3", disable_recompute),
-        ("backward", sigmoid and platform == "a2a3", disable_recompute),
+        ("backward", sigmoid and platform == "a2a3", expected_bwd_disable),
     ]
     probability = beta.float().sigmoid()
     expected_beta = (

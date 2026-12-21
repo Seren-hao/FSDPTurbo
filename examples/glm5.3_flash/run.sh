@@ -5,12 +5,12 @@
 
 set -e
 export HCCL_NPU_SOCKET_PORT_RANGE="auto"
-export PYTHONPATH="$SCRIPT_DIR/../..${PYTHONPATH:+:$PYTHONPATH}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 mkdir -p "$SCRIPT_DIR/log"
 LOGFILE="$SCRIPT_DIR/log/train_glm53flash.log"
+export PYTHONPATH="$SCRIPT_DIR/../..${PYTHONPATH:+:$PYTHONPATH}"
 
 # --- Cluster Configuration ---
 NNODES=${NNODES:-1}

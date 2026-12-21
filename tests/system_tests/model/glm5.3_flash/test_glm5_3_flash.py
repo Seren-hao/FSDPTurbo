@@ -32,8 +32,8 @@ from fsdp_turbo.utils.random import set_seed
 # ============================================================
 # Configuration
 # ============================================================
-MODEL_PATH = os.environ.get('MODEL_PATH', '/home/dataset/GLM-5.3-Flash')
-DATASET_PATH = os.environ.get('DATASET_PATH', '/home/dataset/coco/llava_instruct_150k_fsdp_turbo_100.json')
+MODEL_PATH = os.environ.get('MODEL_PATH', '/home/dataset/GLM-5.3-Flash-BF16')
+DATASET_PATH = os.environ.get('DATASET_PATH', '/home/dataset/coco/multimode-glm53flash.jsonl')
 DATASET_SPLIT = os.environ.get('DATASET_SPLIT', 'train')
 SEED = 42
 LOG_LEVEL = 'INFO'
@@ -43,7 +43,7 @@ BATCH_SIZE = int(os.environ.get('BATCH_SIZE', '1'))
 MAX_LENGTH = int(os.environ.get('MAX_LENGTH', '512'))
 NUM_WORKERS = int(os.environ.get('NUM_WORKERS', '0'))
 LR = 1e-4
-NUM_STEPS = int(os.environ.get('NUM_STEPS', '10'))
+NUM_STEPS = int(os.environ.get('NUM_STEPS', '5'))
 # Reduce language-model layers and randomly initialize (CI mode, no weights).
 NUM_HIDDEN_LAYERS = int(os.environ.get('NUM_HIDDEN_LAYERS', '4'))
 

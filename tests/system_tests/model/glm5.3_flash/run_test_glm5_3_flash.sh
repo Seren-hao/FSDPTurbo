@@ -29,7 +29,7 @@ if [ $? -ne 0 ]; then
 fi
 
 export MODEL_PATH=${MODEL_PATH:-/home/dataset/GLM-5.3-Flash-BF16}
-export DATASET_PATH=${DATASET_PATH:-/home/dataset/coco/llava_instruct_150k_fsdp_turbo_100.json}
+export DATASET_PATH=${DATASET_PATH:-/home/dataset/coco/multimode-glm53flash.jsonl}
 export NUM_HIDDEN_LAYERS=${NUM_HIDDEN_LAYERS:-4}
 
 # ST baseline: dense attention + eager indexer. Set DSA_IMPL=sfa and

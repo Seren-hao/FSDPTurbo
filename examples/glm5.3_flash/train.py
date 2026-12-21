@@ -49,7 +49,11 @@ class Glm53FlashTrainer(BaseTrainer):
                 sub_config.use_npu_fused_attention = use_npu_fused_attention
         print_rank(logger.info, f"> NPU fused attention: {use_npu_fused_attention}")
         set_num_hidden_layers(model_config, self.config.model.num_hidden_layers)
-
+        if getattr(model_config, "text_config", None) is not None and model_config.text_config.layer_types:
+            model_config.text_config.layer_types = [
+                "deepseek_sparse_attention" if layer_type in ("full_attention", "indexed_attention") else layer_type
+                for layer_type in model_config.text_config.layer_types
+            ]
         # fp8 checkpoints need the HF quantizer to dequantize at load time,
         # but its validate_environment checks CUDA capability and crashes on
         # NPU; bypass only that check.
