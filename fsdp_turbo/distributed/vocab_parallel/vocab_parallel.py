@@ -106,8 +106,8 @@ def vocab_parallelize_modules(
         local_rows = min(chunk_rows, module.num_embeddings - start)
         weight = module.weight.detach()
         if host_mesh is not None:
-            if module.padding_idx is not None or not module.weight.requires_grad:
-                raise ValueError("Host VP requires a trainable embedding without padding_idx.")
+            if module.padding_idx is not None:
+                raise ValueError("Host VP does not support padding_idx.")
             local_weight = torch.empty(
                 (local_rows, module.embedding_dim),
                 device="cpu",
@@ -156,8 +156,8 @@ def vocab_parallelize_modules(
             module._vp_plan = plan
             if plan.prefetch:
                 module.vp_prefetch = partial(_prepare_lookup, module, vp_group=vp_group)
-        if host_mesh is not None:
-            module.custom_clip_grad_norm = _host_vocab_clip_grad_norm
+            if module.weight.requires_grad:
+                module.custom_clip_grad_norm = _host_vocab_clip_grad_norm
         module._vp_weight_placement = "host" if host_mesh is not None else "device"
         module._vp_vocab_start_index = start
         module._vp_vocab_end_index = start + local_rows
@@ -178,13 +178,25 @@ def vocab_parallelize_modules(
 
 
 @torch.no_grad()
-def _host_vocab_clip_grad_norm(model, modules, max_norm, norm_type, group, *, keep_on_device=False):
-    """Clip dense and host vocabulary row gradients by one global norm."""
+def _host_vocab_clip_grad_norm(
+    model: torch.nn.Module,
+    modules: list[torch.nn.Embedding],
+    max_norm: float,
+    norm_type: int | float,
+    group: torch.distributed.ProcessGroup | None,
+    *,
+    keep_on_device: bool = False,
+) -> float:
+    """Clip dense and host row gradients together and return the norm before clipping.
+
+    All ranks must agree on the trainable embeddings and their order for VDP and VP reductions.
+    """
     from fsdp_turbo.training.clip_grads import _reduction_device, clip_grad_by_norm, compute_grad_norm
 
-    for module in modules:
-        module._vp_row_grad.start_replica_sync()
-    row_grads = {module.weight: module._vp_row_grad for module in modules}
+    # A weight may have been frozen after the clipping handler was registered.
+    row_grads = {module.weight: module._vp_row_grad for module in modules if module.weight.requires_grad}
+    for ledger in row_grads.values():
+        ledger.start_replica_sync()
     dense_parameters = [parameter for parameter in model.parameters() if parameter not in row_grads]
     dense_tensor = compute_grad_norm(dense_parameters, norm_type, group=group, return_tensor=True)
 
@@ -192,15 +204,19 @@ def _host_vocab_clip_grad_norm(model, modules, max_norm, norm_type, group, *, ke
     norm_type = float(norm_type)
     sparse_sum = torch.zeros((), dtype=torch.float32, device=device)
     reduce_op = torch.distributed.ReduceOp.MAX if norm_type == float("inf") else torch.distributed.ReduceOp.SUM
-    for module in modules:
+    # Reuse the original values for clipping so pending() does not synchronize replicas twice.
+    active_values = []
+    for ledger in row_grads.values():
         local = torch.zeros((), dtype=torch.float32, device=device)
-        gradient = module._vp_row_grad.pending()
+        gradient = ledger.pending()
         if gradient is not None and gradient._nnz():
-            values = gradient.values().float()
+            row_values = gradient.values()
+            active_values.append(row_values)
+            values = row_values.float()
             local = values.abs().max() if norm_type == float("inf") else values.norm(norm_type) ** norm_type
             local = local.to(device)
         # Empty owners must participate in the same collective as active owners.
-        torch.distributed.all_reduce(local, op=reduce_op, group=module._vp_row_grad.group)
+        torch.distributed.all_reduce(local, op=reduce_op, group=ledger.group)
         if norm_type == float("inf"):
             sparse_sum = torch.maximum(sparse_sum, local)
         else:
@@ -219,10 +235,8 @@ def _host_vocab_clip_grad_norm(model, modules, max_norm, norm_type, group, *, ke
     clip_coefficient = min(max_norm / (total_norm + 1e-6), 1.0)
     if clip_coefficient < 1.0:
         clip_grad_by_norm(dense_parameters, max_norm, total_norm, keep_on_device=keep_on_device)
-        for module in modules:
-            gradient = module._vp_row_grad.pending()
-            if gradient is not None:
-                gradient.values().mul_(clip_coefficient)
+        for row_values in active_values:
+            row_values.mul_(clip_coefficient)
     return total_norm
 
 

@@ -62,6 +62,8 @@ class VocabSparseAdam(torch.optim.Optimizer):
         for group in self.param_groups:
             beta1, beta2 = group["betas"]
             for param in group["params"]:
+                if not param.requires_grad:
+                    continue
                 grad = self._row_grads[param].pending()
                 if grad is None:
                     continue

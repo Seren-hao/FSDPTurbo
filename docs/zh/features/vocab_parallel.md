@@ -53,7 +53,11 @@ VP使用独立的`vdp/vfsdp/vp` mesh，可与专家并行共存。`FSDPTurbo`在
 
 VP按DTensor的`Shard(0)`切分词表，末尾分片可能较短或为空。权重与断点均使用原始词表行数，输入ID范围为`[0, num_embeddings)`。
 
-设置`distributed.vp_plan.host_by_cpu: true`可将不使用`padding_idx`的可训练词表及Adam状态保留在主机。V-FSDP大小为1，VP切行，VDP复制相同的窗口，VP与VDP大小的乘积等于进程总数。副本在裁剪或更新前按行汇总梯度。查表仍使用all-to-all，优化器工厂为主机词表选择SparseAdam，统一裁剪入口将稀疏梯度计入全局范数。未命中行的权重及状态保持原值，该更新不对词表应用AdamW权重衰减。
+设置`distributed.vp_plan.host_by_cpu: true`可将不使用`padding_idx`的词表保留在主机。V-FSDP大小为1，VP切行，VDP复制相同的窗口，VP与VDP大小的乘积等于进程总数。查表仍使用all-to-all。
+
+如需冻结词表，请在应用VP之前让所有rank对同一张表调用`embedding.weight.requires_grad_(False)`。冻结表仍可查表和预取，不收集行梯度，不参与梯度裁剪或优化器更新。后续可训练层仍能正常反向传播。
+
+可训练词表的副本在裁剪或更新前按行汇总梯度。优化器工厂为可训练的主机词表选择SparseAdam，统一裁剪入口将稀疏梯度计入全局范数。未命中行的权重及状态保持原值，该更新不对词表应用AdamW权重衰减。
 
 CPU词表默认启用请求端去重（`dedup`）、设备端跨microbatch合并梯度（`device_merge`）和侧流异步回传梯度（`async_offload`），可分别关闭。`device_merge: true`时保留各microbatch的设备梯度，在裁剪或更新前统一排序合并，再回传唯一行；关闭时可设置`device_sort: true`，对每次回传的行排序，跨microbatch合并仍在CPU执行。`device_sort`默认关闭，与MM一致。启用`prefetch: true`后，各rank可提前调用`finish = embedding.vp_prefetch(ids)`，消费时调用一次`finish()`。此时开启`prefetch_split`会将第二次all-to-all推迟到消费时执行。主机词表关闭预取时，`prefetch_split`不起作用。设备词表要求`prefetch`和`prefetch_split`均关闭。各rank必须以相同顺序发起并完成集合通信。
 
@@ -63,11 +67,11 @@ SparseAdam复用PyTorch稀疏更新公式，动量通过`zeros_like(param)`创�
 
 ### 优化器职责
 
-`create_optimizer(model, config=...)`通过`host_vocab_row_grads(model)`从主机`embedding`取得权重和行梯度累加器的配对。`VocabSparseAdam`按有效行更新主机词表。若模型还有普通参数，`VocabOptimizer`组合普通优化器和稀疏优化器，为调度器、清梯度和DCP提供统一入口。模型只有主机词表时直接使用`VocabSparseAdam`，没有主机词表时直接使用配置的普通优化器。
+`create_optimizer(model, config=...)`通过`host_vocab_row_grads(model)`取得主机词表权重和行梯度累加器的配对。所有主机词表均从普通优化器中排除，只有可训练的主机词表交给`VocabSparseAdam`。若模型还有普通参数，`VocabOptimizer`组合普通优化器和稀疏优化器，为调度器、清梯度和DCP提供统一入口。只有可训练的主机词表时直接使用`VocabSparseAdam`。主机词表全部冻结时，其他参数继续使用配置的普通优化器。
 
 Trainer向工厂提供钩子安装回调。工厂把量化缓存清理和状态预取钩子挂到`optimizer_type`路径创建的普通优化器上。若普通优化器为`AdamWSwap`，`optimizer.clip_grad_keep_on_device: true`也适用于组合优化器中的普通梯度。主机词表的有效行梯度由稀疏优化器处理。
 
-`VocabOptimizer`负责主机VP的组合状态与DCP恢复。命名优化器使用`MultiOptimizer`及其参数路由清单，当前配置入口对主机VP要求使用`optimizer_type`。
+`VocabOptimizer`负责主机VP的组合状态与DCP恢复。命名优化器使用`MultiOptimizer`及其参数路由清单。存在可训练的主机词表时，需使用`optimizer_type`配置优化器。
 
 安装VP时，每个匹配的`embedding`都在模块上登记权重的放置方式。设备表与主机表均由VP管理，通用权重物化和HF广播仅对常驻主机的表采用CPU放置。
 

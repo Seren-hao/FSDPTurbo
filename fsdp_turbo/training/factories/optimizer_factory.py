@@ -298,26 +298,27 @@ def _create_from_config(
     from fsdp_turbo.distributed.vocab_parallel import host_vocab_row_grads
 
     bigmemory = _uses_bigmemory(config, dram_pool)
-    # Host vocabulary rows keep their ledger on the embedding module, not the parameter.
-    row_grads = host_vocab_row_grads(model)
+    # Keep frozen host tables out of both the dense and sparse optimizers.
+    host_row_grads = host_vocab_row_grads(model)
+    trainable_row_grads = {param: ledger for param, ledger in host_row_grads.items() if param.requires_grad}
     if config.optimizers:
         if bigmemory:
             raise ValueError("The bigmemory optimizer backend supports only the legacy AdamWSwap optimizer_type")
-        if row_grads:
+        if trainable_row_grads:
             # VocabOptimizer would hide the named optimizers' checkpoint hooks
             # (routing manifest, state materialization) from Checkpointer.
-            raise NotImplementedError("Vocabulary-parallel parameters do not support named optimizers yet")
+            raise NotImplementedError("Named optimizers do not support trainable host vocabulary weights.")
         return create_optimizer(
             model, config.optimizers, config.routes, lr=config.lr, weight_decay=config.weight_decay, ep_size=ep_size
         )
-    dense_parameters = [parameter for parameter in model.parameters() if parameter not in row_grads]
+    dense_parameters = [parameter for parameter in model.parameters() if parameter not in host_row_grads]
     sparse = None
-    if row_grads:
+    if trainable_row_grads:
         from fsdp_turbo.optimizer.cpu_sparse_optimizer import VocabSparseAdam
 
         sparse = VocabSparseAdam(
-            row_grads,
-            row_grads=row_grads,
+            trainable_row_grads,
+            row_grads=trainable_row_grads,
             lr=config.lr,
             betas=(config.adam_beta1, config.adam_beta2),
             eps=config.adam_epsilon,
@@ -352,9 +353,9 @@ def create_optimizer(
     """Build the trainer's optimizer from ``config`` or compose explicit named optimizers.
 
     With ``config`` (optionally with ``dram_pool``), a config with no named optimizers
-    uses every model parameter and bypasses routing, EP splitting and decay groups;
-    the bigmemory backend reaches only a legacy AdamWSwap, and vocabulary-parallel
-    parameters go to a sparse Adam wrapped with the dense optimizer in a
+    bypasses routing, EP splitting and decay groups. Frozen host tables are excluded.
+    The bigmemory backend reaches only a legacy AdamWSwap, and trainable host
+    tables go to a sparse Adam wrapped with the dense optimizer in a
     ``VocabOptimizer``. Otherwise pass ``optimizers`` with the defaults ``lr`` and
     ``weight_decay``: one child without routes is returned directly, and several
     children are composed into a ``MultiOptimizer`` with a checkpoint routing manifest.

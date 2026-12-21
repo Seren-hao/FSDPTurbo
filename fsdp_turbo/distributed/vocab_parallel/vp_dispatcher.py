@@ -100,11 +100,9 @@ def _prepare_lookup(
             local_padding_idx = module.padding_idx - vocab_start
 
     if plan is not None:
-        local_embeddings = host_row_lookup(
-            local_weight,
-            received_ids,
-            module._vp_row_grad,
-        )
+        # The lookup's autograd anchor is independent of the table weight.
+        with torch.set_grad_enabled(torch.is_grad_enabled() and module.weight.requires_grad):
+            local_embeddings = host_row_lookup(local_weight, received_ids, module._vp_row_grad)
     else:
         local_embeddings = F.embedding(
             received_ids,
