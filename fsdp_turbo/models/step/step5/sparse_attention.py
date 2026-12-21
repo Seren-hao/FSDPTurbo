@@ -20,6 +20,10 @@ from __future__ import annotations
 from collections.abc import Callable
 import torch
 from torch.utils.checkpoint import checkpoint
+from fsdp_turbo.distributed.context_parallel.communication import kv_all_gather_forward_reduce_scatter_backward
+from fsdp_turbo.distributed.context_parallel.ulysses.utils import ulysses_all_to_all
+
+from .context_parallel import _ShardMetadata
 from .gbsa import _gbsa_attention, _packed_gbsa_attention
 from .indexer import _region_auxiliary_loss, _step5_gbsa_select_long_tail_regions, _step5_gbsa_all_select_prefix_indices
 from .runtime import _Step5AttentionMetadata, step5_flash_attention
@@ -104,6 +108,12 @@ def _indexed_sparse_attention_mask(
     return output.reshape(query_heads, query_length, head_dim).transpose(0, 1)
 
 
+def _supports_gbsa_heads(query: torch.Tensor, key: torch.Tensor) -> bool:
+    """Check both batched and single-sample Step5 head shards."""
+    groups = key.size(-2)
+    return groups in (1, 2, 4) and key.size(-1) == 192 and query.shape[-2:] == (16 * groups, 192)
+
+
 def _gbsa_sparse_tail(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -113,30 +123,19 @@ def _gbsa_sparse_tail(
 ) -> torch.Tensor:
     """Run the Step5 sparse query window against its visible KV prefix."""
     query_length = query.shape[0]
-    query_start = key.shape[0] - query_length
-    if (
-        query.device.type != "npu"
-        or query.dtype not in (torch.bfloat16, torch.float16)
-        or query_length < 1
-        or query_start < 4104
-        or query.shape != (query_length, 64, 192)
-    ):
-        raise ValueError("GBSA requires a long-tail query window starting at or after token 4104 with capacity 513")
-    if (
-        key.shape != (query_start + query_length, 4, 192)
-        or key.dtype != query.dtype
-        or value.dtype != query.dtype
-        or (key.device, value.device) != (query.device, query.device)
-    ):
-        raise ValueError("GBSA requires key and value tensors with compatible shapes, dtypes and devices")
+    kv_heads = key.size(1)
     if (
         sparse_indices.device != query.device
         or sparse_indices.dtype != torch.int32
-        or sparse_indices.shape != (4, query_length, 513)
+        or sparse_indices.shape != (kv_heads, query_length, 513)
     ):
-        raise ValueError("sparse_indices must be int32[4, query_length, 513] on the query device")
-    if sparse_counts.dtype != torch.int32 or sparse_counts.device != query.device:
-        raise ValueError("GBSA sparse_counts must be int32 on the query device")
+        raise ValueError("sparse_indices must be int32[kv_heads, query_length, 513] on the query device")
+    if (
+        sparse_counts.dtype != torch.int32
+        or sparse_counts.device != query.device
+        or sparse_counts.shape != (kv_heads, query_length)
+    ):
+        raise ValueError("GBSA sparse_counts must be int32[kv_heads, query_length] on the query device")
     return _gbsa_attention(query, key, value, sparse_indices, sparse_counts)
 
 
@@ -161,6 +160,7 @@ class Step5SparseAttentionMixin:
         sparse = self.config.sparse_config
         region_size = sparse.region_block_size
         prefix_length = (sparse.topk + 1) * region_size
+        kv_heads = key.size(2)
         selection_chunk_size = self.config.dsa_aux_query_chunk_size
         use_indexer_region_score = self.config.ops.get("select_indexer_regions") == "ascendc"
         for batch_index, valid_length in enumerate(valid_lengths):
@@ -186,12 +186,12 @@ class Step5SparseAttentionMixin:
                 split_selection = indexer_chunk_size < query_count
                 if split_selection:
                     sparse_indices = torch.empty(
-                        (self.num_kv_heads, query_count, sparse.topk + 1),
+                        (kv_heads, query_count, sparse.topk + 1),
                         dtype=torch.int32,
                         device=query.device,
                     )
                     sparse_counts = torch.empty(
-                        (self.num_kv_heads, query_count),
+                        (kv_heads, query_count),
                         dtype=torch.int32,
                         device=query.device,
                     )
@@ -240,10 +240,17 @@ class Step5SparseAttentionMixin:
     ) -> torch.Tensor:
         sparse = self.config.sparse_config
         index_q, index_k, index_z, index_weights = self._indexer_projections(
-            hidden_states,
-            position_ids,
-            attention_metadata,
+            hidden_states, position_ids, attention_metadata
         )
+        if isinstance(attention_metadata, _ShardMetadata):
+            # Indexer RoPE uses local positions. K and Z are shared by all head groups.
+            group = attention_metadata.ulysses_group
+            index_q = ulysses_all_to_all(index_q, group)
+            index_k = kv_all_gather_forward_reduce_scatter_backward(index_k, group)
+            index_z = kv_all_gather_forward_reduce_scatter_backward(index_z, group)
+            index_weights = ulysses_all_to_all(index_weights, group)
+            attention_metadata = attention_metadata.full
+            position_ids = attention_metadata.position_ids
         batch_size = query.shape[0]
         sequence_length = query.shape[1]
         valid_lengths = (
@@ -251,7 +258,8 @@ class Step5SparseAttentionMixin:
             if attention_metadata is not None
             else [int(attention_mask[batch_index].sum().item()) for batch_index in range(batch_size)]
         )
-        index_heads_per_group = index_q.shape[2] // self.num_kv_heads
+        kv_heads = key.size(2)
+        index_heads_per_group = index_q.shape[2] // kv_heads
         auxiliary_losses = []
         region_size = sparse.region_block_size
         prefix_limit = (sparse.topk + 1) * region_size
@@ -277,8 +285,8 @@ class Step5SparseAttentionMixin:
             and query.dtype in (torch.bfloat16, torch.float16)
             and key.dtype == value.dtype == query.dtype
             and attention_mask.shape == (batch_size, sequence_length)
-            and query.shape == (batch_size, sequence_length, 64, 192)
-            and key.shape == (batch_size, sequence_length, 4, 192)
+            and _supports_gbsa_heads(query, key)
+            and key.shape[:2] == (batch_size, sequence_length)
             and value.shape == key.shape
             and region_size == 8
             and sparse.topk == 512
@@ -453,20 +461,18 @@ class Step5SparseAttentionMixin:
                     prefix_length = min(valid_length, prefix_limit)
                     prefix_indices, prefix_counts = _step5_gbsa_all_select_prefix_indices(
                         prefix_length,
-                        self.num_kv_heads,
+                        kv_heads,
                         region_size,
                         sparse.topk,
                         query.device,
                     )
                     current_indices = torch.full(
-                        (self.num_kv_heads, valid_length, sparse.topk + 1),
+                        (kv_heads, valid_length, sparse.topk + 1),
                         -1,
                         dtype=torch.int32,
                         device=query.device,
                     )
-                    current_counts = torch.zeros(
-                        (self.num_kv_heads, valid_length), dtype=torch.int32, device=query.device
-                    )
+                    current_counts = torch.zeros((kv_heads, valid_length), dtype=torch.int32, device=query.device)
                     current_indices[:, :prefix_length] = prefix_indices
                     current_counts[:, :prefix_length] = prefix_counts
                     if prefix_length < valid_length:
@@ -508,7 +514,7 @@ class Step5SparseAttentionMixin:
             for query_index in range(hybrid_prefix_lengths[batch_index], valid_length):
                 visible_regions = query_index // region_size
                 current_start = visible_regions * region_size
-                for group_index in range(self.num_kv_heads):
+                for group_index in range(kv_heads):
                     selected_regions = torch.empty(0, device=query.device, dtype=torch.long)
                     if visible_regions:
                         head_start = group_index * index_heads_per_group

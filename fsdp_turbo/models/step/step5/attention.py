@@ -20,7 +20,10 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 from torch import nn
+from fsdp_turbo.distributed.context_parallel.ulysses.utils import ulysses_all_to_all
+
 from .configuration import Step5Config
+from .context_parallel import _ShardMetadata
 from .indexer import Step5IndexerMixin
 from .normalization import Step5RMSNorm, Step5FP32Linear, Step5FP32LayerNorm
 from .runtime import _Step5AttentionMetadata, _apply_rope, _rope_factors_for_attention, step5_flash_attention
@@ -205,6 +208,7 @@ class Step5Attention(Step5IndexerMixin, Step5SparseAttentionMixin, nn.Module):
         value: torch.Tensor,
         position_ids: torch.Tensor,
         attention_mask: torch.Tensor,
+        attention_metadata: _Step5AttentionMetadata | None = None,
     ) -> torch.Tensor:
         output, _ = step5_dense_attention_forward(
             self,
@@ -213,6 +217,7 @@ class Step5Attention(Step5IndexerMixin, Step5SparseAttentionMixin, nn.Module):
             value.transpose(1, 2),
             attention_mask=attention_mask,
             position_ids=position_ids,
+            attention_metadata=attention_metadata,
         )
         return output.transpose(1, 2)
 
@@ -229,6 +234,8 @@ class Step5Attention(Step5IndexerMixin, Step5SparseAttentionMixin, nn.Module):
             attention_metadata.attention_mask is not attention_mask
             or attention_metadata.position_ids is not position_ids
         ):
+            if isinstance(attention_metadata, _ShardMetadata):
+                raise ValueError("Step5 CP requires the decoder's original mask and local position IDs")
             attention_metadata = None
         batch_size, sequence_length = hidden_states.shape[:2]
         query = self.q_proj(hidden_states).view(batch_size, sequence_length, self.num_heads, self.head_dim)
@@ -247,24 +254,22 @@ class Step5Attention(Step5IndexerMixin, Step5SparseAttentionMixin, nn.Module):
         )
         query = _apply_rope(self.q_norm(query), factors)
         key = _apply_rope(self.k_norm(key), factors)
+        group = attention_metadata.ulysses_group if isinstance(attention_metadata, _ShardMetadata) else None
+        if group is not None:
+            query = ulysses_all_to_all(query, group)
+            key = ulysses_all_to_all(key, group)
+            value = ulysses_all_to_all(value, group)
         if self.is_sparse:
             output = self._sparse_attention(
                 hidden_states, query, key, value, position_ids, attention_mask, attention_metadata
             )
         else:
-            # Keep the actual attention calculation in a module-level callable.
-            # FSDPTurbo's CP plans patch this exact function for KV-AllGather,
-            # Ulysses, or the attention portion of KCP.
-            output, _ = step5_dense_attention_forward(
-                self,
-                query.transpose(1, 2),
-                key.transpose(1, 2),
-                value.transpose(1, 2),
-                attention_mask=attention_mask,
-                position_ids=position_ids,
-                attention_metadata=attention_metadata,
-            )
-            output = output.transpose(1, 2)
+            if group is not None:
+                attention_metadata = attention_metadata.full
+                position_ids = attention_metadata.position_ids
+            output = self._all_select_attention(query, key, value, position_ids, attention_mask, attention_metadata)
+        if group is not None:
+            output = ulysses_all_to_all(output, group, scatter_dim=1, gather_dim=2)
         if self.g_proj is not None:
             output = output * self.g_proj(hidden_states).sigmoid().unsqueeze(-1).to(output.dtype)
         return self.o_proj(output.reshape(batch_size, sequence_length, -1))

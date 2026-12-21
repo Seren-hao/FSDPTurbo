@@ -20,13 +20,16 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from functools import partial
 import torch
+import torch.distributed as dist
 from torch import nn
 from transformers.loss.loss_utils import ForCausalLMLoss
 from transformers.modeling_outputs import BaseModelOutputWithPast
 from transformers.utils import ModelOutput
+from fsdp_turbo.distributed.context_parallel.loss import cp_all_reduce_forward_backward, cp_compute_lm_loss
 from fsdp_turbo.ops.registry import set_ops_backend_config
 
 from .configuration import Step5Config, Step5VLConfig
+from .context_parallel import _ShardMetadata, shard_step5_inputs
 from .experts import _materialize_meta_buffers
 from .initialization import Step5PreTrainedModel
 from .layers import Step5DecoderLayer
@@ -54,6 +57,10 @@ def _decoder_layer_with_aux_loss(
     attention_mask: torch.Tensor,
     attention_metadata: _Step5AttentionMetadata | None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    if isinstance(attention_metadata, _ShardMetadata):
+        # Reentrant checkpointing detaches tensor arguments but preserves the shard metadata.
+        position_ids = attention_metadata.position_ids
+        attention_mask = attention_metadata.attention_mask
     hidden_states = layer(hidden_states, position_ids, attention_mask, attention_metadata)
     return hidden_states, layer.self_attn.aux_loss
 
@@ -70,6 +77,8 @@ class _Step5Decoder(Step5PreTrainedModel):
             for layer_idx in range(config.num_hidden_layers)
         )
         self.norm = Step5RMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.cp_group: dist.ProcessGroup | None = None
+        self.ulysses_group: dist.ProcessGroup | None = None
         self.gradient_checkpointing = False
         self.post_init()
 
@@ -102,7 +111,16 @@ class _Step5Decoder(Step5PreTrainedModel):
             position_ids = position_ids.expand(batch_size, -1)
         attention_metadata = None
         cache_rope = self.config.ops.get("rotary_mul") == "ascendc"
-        if self.layers and (
+        if self.cp_group is not None:
+            hidden_states, position_ids, attention_mask, attention_metadata = shard_step5_inputs(
+                hidden_states,
+                position_ids,
+                attention_mask,
+                positions_generated,
+                self.cp_group,
+                self.ulysses_group,
+            )
+        elif self.layers and (
             cache_rope
             or self.config.ops.get("flash_attention") == "ascendc"
             or any(layer.self_attn.is_sparse for layer in self.layers)
@@ -124,25 +142,25 @@ class _Step5Decoder(Step5PreTrainedModel):
                     sequence_length,
                     positions_generated=positions_generated,
                 )
-            if attention_metadata is not None and cache_rope and not position_ids.requires_grad:
-                factor_keys = set()
-                sparse = self.config.sparse_config
-                device = hidden_states.device
-                for layer in self.layers:
-                    attn = layer.self_attn
-                    if attn.rotary_width >= 2:
-                        factor_keys.add((attn.rotary_width, attn.rope_theta))
-                    if attn.is_sparse and sparse.sparse_indexer_use_rope:
-                        width = min(sparse.sparse_indexer_rope_dim, sparse.proxy_dim)
-                        if width >= 2:
-                            factor_keys.add((width, attn.rope_theta))
-                attention_metadata = replace(
-                    attention_metadata,
-                    rope_factors={
-                        (width, theta, device): step5_rope_factors(position_ids, width, theta, device)
-                        for width, theta in sorted(factor_keys)
-                    },
-                )
+        if attention_metadata is not None and cache_rope and not position_ids.requires_grad:
+            factor_keys = set()
+            sparse = self.config.sparse_config
+            device = hidden_states.device
+            for layer in self.layers:
+                attn = layer.self_attn
+                if attn.rotary_width >= 2:
+                    factor_keys.add((attn.rotary_width, attn.rope_theta))
+                if attn.is_sparse and sparse.sparse_indexer_use_rope:
+                    width = min(sparse.sparse_indexer_rope_dim, sparse.proxy_dim)
+                    if width >= 2:
+                        factor_keys.add((width, attn.rope_theta))
+            attention_metadata = replace(
+                attention_metadata,
+                rope_factors={
+                    (width, theta, device): step5_rope_factors(position_ids, width, theta, device)
+                    for width, theta in sorted(factor_keys)
+                },
+            )
         collected = () if output_hidden_states else None
         for layer in self.layers:
             if output_hidden_states:
@@ -192,6 +210,32 @@ class Step5ForConditionalGeneration(Step5PreTrainedModel):
         if fused_experts:
             _materialize_meta_buffers(self)
             self._step5_expert_layout_prepared = True
+
+    def configure_context_parallel(
+        self,
+        *,
+        cp_group: dist.ProcessGroup,
+        ulysses_group: dist.ProcessGroup,
+    ) -> None:
+        """Bind Training's groups to the decoder before FSDP wrapping.
+
+        Pure Ulysses requires identical rank order and evenly partitioned Q and KV heads.
+        A singleton group leaves the decoder unsharded.
+        """
+        if cp_group is None or ulysses_group is None:
+            raise ValueError("Step5 CP requires explicit CP and Ulysses groups")
+        if dist.get_process_group_ranks(cp_group) != dist.get_process_group_ranks(ulysses_group):
+            raise ValueError("Step5 CP requires pure Ulysses with matching CP and Ulysses ranks")
+        if self.model.cp_group is not None:
+            raise ValueError("Step5 context parallel groups are already bound")
+        size = dist.get_world_size(cp_group)
+        if size == 1:
+            return
+        text = self.config.text_config
+        if text.num_attention_heads % size or text.num_attention_groups % size:
+            raise ValueError("Step5 Ulysses size must divide Q and KV head counts")
+        self.model.cp_group = cp_group
+        self.model.ulysses_group = ulysses_group
 
     def get_input_embeddings(self) -> nn.Embedding:
         """Return the text token embedding module."""
@@ -314,7 +358,12 @@ class Step5ForConditionalGeneration(Step5PreTrainedModel):
         return_dict: bool = True,
         **kwargs: object,
     ) -> Step5CausalLMOutput | tuple:
-        """Run the text decoder and optionally insert image features and compute loss."""
+        """Run the text decoder and optionally insert image features and compute loss.
+
+        With CP, pass complete unshifted labels, zero-based continuous positions
+        and a right-padded mask. Logits and hidden states cover the padded local
+        shard, while LM and auxiliary losses are reduced over the entire group.
+        """
         supplied_images = any(
             value is not None for value in (pixel_values, patch_pixel_values, num_patches, image_embeds)
         )
@@ -351,11 +400,20 @@ class Step5ForConditionalGeneration(Step5PreTrainedModel):
             **kwargs,
         )
         logits = self.lm_head(outputs.last_hidden_state)
-        loss = ForCausalLMLoss(logits, labels, logits.shape[-1]) if labels is not None else None
+        cp_group = self.model.cp_group
+        loss = None
+        if labels is not None:
+            if cp_group is not None:
+                loss = cp_compute_lm_loss(logits, labels, cp_group)
+            else:
+                loss = ForCausalLMLoss(logits, labels, logits.shape[-1])
         auxiliary_losses = [
             layer.self_attn.aux_loss for layer in self.model.layers if layer.self_attn.aux_loss is not None
         ]
         aux_loss = torch.stack(auxiliary_losses).mean() if auxiliary_losses else None
+        if cp_group is not None and aux_loss is not None:
+            # All ranks own equally many groups. Reduce once outside layer recomputation.
+            aux_loss = cp_all_reduce_forward_backward(aux_loss / dist.get_world_size(cp_group), cp_group)
         if loss is not None and aux_loss is not None:
             loss = loss + self.config.text_config.sparse_indexer_loss_weight * aux_loss
         result = Step5CausalLMOutput(

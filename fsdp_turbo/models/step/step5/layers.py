@@ -22,6 +22,7 @@ from torch import nn
 
 from .attention import Step5Attention
 from .configuration import Step5Config
+from .context_parallel import _ShardMetadata
 from .experts import Step5MoE, step5_swiglu
 from .normalization import Step5RMSNorm
 from .runtime import _Step5AttentionMetadata
@@ -37,10 +38,16 @@ class Step5MLP(nn.Module):
         self.down_proj = nn.Linear(intermediate_size, config.hidden_size, bias=False)
         self.limit = limit
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Clamp gate/up before the shared native SwiGLU activation."""
+    def forward(self, hidden_states: torch.Tensor, *, contiguous_grads: bool = False) -> torch.Tensor:
+        """Apply SwiGLU, optionally densifying gate/up gradients before projection backward."""
         gate = self.gate_proj(hidden_states)
         up = self.up_proj(hidden_states)
+        # CatBackward slices have twice the row stride expected by some NPU
+        # matmul backward kernels, notably for 1280-token Ulysses shards.
+        if contiguous_grads:
+            for projection in (gate, up):
+                if projection.requires_grad:
+                    projection.register_hook(torch.Tensor.contiguous)
         gate_up = torch.cat((gate, up), dim=-1)
         activated = step5_swiglu(gate_up, self.limit)
         return self.down_proj(activated.to(hidden_states.dtype))
@@ -81,7 +88,7 @@ class Step5DecoderLayer(nn.Module):
         normalized = self.post_attention_layernorm(hidden_states)
         if self.moe is None:
             normalized = normalized.to(self.mlp.gate_proj.weight.dtype)
-            feed_forward = self.mlp(normalized)
+            feed_forward = self.mlp(normalized, contiguous_grads=isinstance(attention_metadata, _ShardMetadata))
         else:
             normalized = normalized.to(self.moe.gate.weight.dtype)
             feed_forward = self.moe(normalized).float() + self.share_expert(normalized).float()

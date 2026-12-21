@@ -174,7 +174,8 @@ class Step5IndexerMixin:
     ) -> torch.Tensor | None:
         """Preserve the original per-query DSA auxiliary-loss reduction."""
         region_size = self.config.sparse_config.region_block_size
-        index_heads_per_group = index_q.shape[2] // self.num_kv_heads
+        kv_heads = key.size(2)
+        index_heads_per_group = index_q.shape[2] // kv_heads
         auxiliary_losses = []
         for batch_index, valid_length in enumerate(valid_lengths):
             summaries = self._region_summaries(
@@ -184,7 +185,7 @@ class Step5IndexerMixin:
             )
             for query_index in range(region_size, valid_length):
                 visible_regions = query_index // region_size
-                for group_index in range(self.num_kv_heads):
+                for group_index in range(kv_heads):
                     head_start = group_index * index_heads_per_group
                     head_end = head_start + index_heads_per_group
                     q_proxy = index_q[batch_index, query_index, head_start:head_end].float()
@@ -223,7 +224,8 @@ class Step5IndexerMixin:
         """
         sparse = self.config.sparse_config
         region_size = sparse.region_block_size
-        index_heads_per_group = index_q.shape[2] // self.num_kv_heads
+        kv_heads = key.size(2)
+        index_heads_per_group = index_q.shape[2] // kv_heads
         loss_sum = None
         loss_count = 0
 
@@ -242,20 +244,20 @@ class Step5IndexerMixin:
             )
             proxy_queries = index_q[batch_index, :valid_length].view(
                 valid_length,
-                self.num_kv_heads,
+                kv_heads,
                 index_heads_per_group,
                 index_q.shape[-1],
             )
             main_queries = query[batch_index, :valid_length].view(
                 valid_length,
-                self.num_kv_heads,
+                kv_heads,
                 self.heads_per_group,
                 self.head_dim,
             )
             region_keys = key[batch_index, : regions * region_size].view(
                 regions,
                 region_size,
-                self.num_kv_heads,
+                kv_heads,
                 self.head_dim,
             )
             region_ids = torch.arange(regions, device=query.device)
