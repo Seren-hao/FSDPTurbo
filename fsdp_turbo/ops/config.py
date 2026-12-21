@@ -53,6 +53,7 @@ class OpsConfig:
     mhc_pre_sinkhorn_premix: Backend | None = None
     moe_topk_softmax: Backend | None = None
     mx_to_block_mx_quant: Backend | None = None
+    nz_linear: Backend | None = None
     partial_rope: Backend | None = None
     qsa_indexer: Backend | None = None
     quant_lightning_indexer_v2: Backend | None = None

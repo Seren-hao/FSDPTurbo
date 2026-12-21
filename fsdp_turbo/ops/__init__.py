@@ -56,6 +56,9 @@ from fsdp_turbo.ops import (
     sparse_flash_attention,
     sparse_flash_mla,
     sparse_lightning_indexer_kl_loss_grad,
+    nz_linear,
+    add_rms_norm,
+    moe_topk_softmax,
 )
 from fsdp_turbo.utils.device import get_accelerator_name
 
@@ -118,4 +121,7 @@ __all__ = [
     'fused_matmul',
     'hf32_linear',
     'rope',
+    'nz_linear',
+    'add_rms_norm',
+    'moe_topk_softmax',
 ]

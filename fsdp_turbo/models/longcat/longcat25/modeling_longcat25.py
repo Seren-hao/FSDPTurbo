@@ -43,15 +43,18 @@ from fsdp_turbo.distributed.context_parallel.communication import (
 from fsdp_turbo.distributed.context_parallel.loss import cp_all_reduce_forward_backward
 from fsdp_turbo.distributed.context_parallel.sequence_partition import SequencePartitionPlan, pad_tensor_to_length
 from fsdp_turbo.distributed.context_parallel.ulysses.utils import ulysses_all_to_all
+from fsdp_turbo.utils.log import print_rank
 
+from fsdp_turbo.ops.moe import grouped_matmul, permute, swiglu, unpermute
+from fsdp_turbo.ops.rope import rope as apply_rope
+from fsdp_turbo.ops.rms_norm import rms_norm
+from fsdp_turbo.ops.nz_linear import nz_linear
+from fsdp_turbo.ops.hf32_linear import hf32_linear
 from fsdp_turbo.ops.add_rms_norm import add_rms_norm
 from fsdp_turbo.ops.flash_attention import flash_attention
-from fsdp_turbo.ops.nz_linear import nz_linear
-from fsdp_turbo.ops.rms_norm import rms_norm
-from fsdp_turbo.ops.moe import grouped_matmul, permute, swiglu, unpermute
 from fsdp_turbo.ops.moe_topk_softmax import moe_topk_softmax
+from fsdp_turbo.ops.lightning_indexer import lightning_indexer
 from fsdp_turbo.ops.sparse_flash_attention import sparse_flash_attention
-from fsdp_turbo.utils.log import print_rank
 
 from .configuration_longcat25 import LongCatConfig
 
@@ -126,10 +129,12 @@ class _RotaryCoefficients:
 
 
 def _rotary(x, cos, sin):
-    left, right = x.float()[..., ::2], x.float()[..., 1::2]
-    cos, sin = cos.float(), sin.float()
-    # LongCat rotates adjacent pairs and stores the two components in separate halves.
-    return torch.cat((left * cos - right * sin, right * cos + left * sin), dim=-1).to(x.dtype)
+    # LongCat rotates adjacent pairs; keeping both Q and K interleaved avoids repacking and preserves inner products.
+    positions = cos.numel() // cos.size(-1)
+    shape = (1, positions, 1, cos.size(-1))
+    return apply_rope(
+        x.reshape(1, positions, -1, x.size(-1)), cos.reshape(shape), sin.reshape(shape), interleaved=True
+    ).reshape_as(x)
 
 
 def _document_lengths(segments):
@@ -166,22 +171,27 @@ class LSAIndexer(nn.Module):
         key = key.to(hidden.dtype).unsqueeze(1)
         query_rot, query_plain = query.split((self.rope_dim, self.head_dim - self.rope_dim), dim=-1)
         key_rot, key_plain = key.split((self.rope_dim, self.head_dim - self.rope_dim), dim=-1)
-        query = torch.cat((_rotary(query_rot, cos, sin), query_plain), dim=-1).transpose(0, 1).float()
-        key = torch.cat((_rotary(key_rot, cos, sin), key_plain), dim=-1).squeeze(1).T.float()
-        weights = self.weights_proj(hidden).to(hidden.dtype).T.unsqueeze(-1).float()
-        positions = torch.arange(tokens, device=hidden.device)
-        selected = []
-        for start in range(0, tokens, 256):
-            rows = slice(start, start + 256)
-            scores = ((query[:, rows] @ key).relu_() * weights[:, rows]).sum(0)
-            distance = positions[rows, None] - positions[None, :]
-            fixed = (positions[None, :] < self.sink_tokens) | (distance < self.local_tokens)
-            fixed &= positions[rows, None] + 1 > self.sink_tokens + self.local_tokens
-            scores.masked_fill_(fixed, torch.finfo(scores.dtype).max / 2).masked_fill_(distance < 0, -torch.inf)
-            values, ids = scores.sort(dim=-1, descending=True, stable=True)
-            ids = ids[:, : self.topk].masked_fill(values[:, : self.topk].isneginf(), -1)
-            selected.append(F.pad(ids.int(), (0, self.topk - ids.size(1)), value=-1))
-        return torch.cat(selected)
+        query = torch.cat((_rotary(query_rot, cos, sin), query_plain), dim=-1)
+        key = torch.cat((_rotary(key_rot, cos, sin), key_plain), dim=-1).squeeze(1)
+        weights = self.weights_proj(hidden).to(hidden.dtype)
+        ids, scores = lightning_indexer(
+            query.unsqueeze(0), key.unsqueeze(0), weights.unsqueeze(0), self.topk, return_scores=True
+        )
+        ids, scores = ids[0, :, 0], scores[0, :, 0]
+        pos = torch.arange(tokens, device=hidden.device, dtype=ids.dtype)[:, None]
+        reserve = pos + 1 > self.sink_tokens + self.local_tokens
+        sink = torch.arange(self.sink_tokens, device=hidden.device, dtype=ids.dtype).expand(tokens, -1)
+        local = pos + 1 - self.local_tokens + torch.arange(self.local_tokens, device=hidden.device, dtype=ids.dtype)
+        fixed = torch.cat((sink, local), dim=1).masked_fill(~reserve, -1)
+        valid = (ids >= 0) & (ids <= pos) & ~(reserve & ((ids < self.sink_tokens) | (ids > pos - self.local_tokens)))
+        # Restore eager tie order before ranking candidates by score; sort in float32 to stay on NPU vector cores.
+        order = ids.float().argsort(dim=-1, stable=True)
+        dynamic = ids.masked_fill(~valid, -1).gather(-1, order)
+        scores = scores.masked_fill(~valid, -torch.inf).gather(-1, order)
+        priority = torch.full_like(fixed, torch.inf, dtype=scores.dtype).masked_fill(fixed < 0, -torch.inf)
+        order = torch.cat((priority, scores), -1).argsort(dim=-1, descending=True, stable=True)[:, : self.topk]
+        result = torch.cat((fixed, dynamic), -1).gather(-1, order)
+        return F.pad(result, (0, self.topk - result.size(-1)), value=-1)
 
 
 class LongCatAttention(nn.Module):
@@ -406,13 +416,14 @@ class LongCatMLP(nn.Module):
     def __init__(self, config: LongCatConfig):
         super().__init__()
         self.gate_proj = nn.Linear(config.hidden_size, config.ffn_hidden_size, bias=False)
+        self.use_fused_swiglu = getattr(config, "ops", {}).get("swiglu", "ascendc") == "ascendc"
         self.up_proj = nn.Linear(config.hidden_size, config.ffn_hidden_size, bias=False)
         self.down_proj = nn.Linear(config.ffn_hidden_size, config.hidden_size, bias=False)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Project, gate and return a dense FFN contribution."""
         gate_up = F.linear(hidden_states, torch.cat((self.gate_proj.weight, self.up_proj.weight)))
-        return self.down_proj(swiglu(gate_up))
+        return self.down_proj(swiglu(gate_up, fused=self.use_fused_swiglu))
 
 
 class LongCatExperts(nn.Module):
@@ -423,6 +434,7 @@ class LongCatExperts(nn.Module):
         self.num_experts = config.n_routed_experts
         self.hidden_size = config.hidden_size
         self.act_fn = F.silu
+        self.use_fused_swiglu = getattr(config, "ops", {}).get("swiglu", "ascendc") == "ascendc"
         self.gate_up_proj = nn.Parameter(
             torch.empty(self.num_experts, 2 * config.expert_ffn_hidden_size, self.hidden_size)
         )
@@ -434,9 +446,13 @@ class LongCatExperts(nn.Module):
         """Apply the same local kernels used by the parallel expert dispatcher."""
         counts = torch.bincount(top_k_index.flatten().long(), minlength=self.num_experts)
         packed, rows = permute(hidden_states, top_k_index)
-        activated = swiglu(grouped_matmul(packed, counts, self.gate_up_proj))
+        activated = self.apply_expert_activation(grouped_matmul(packed, counts, self.gate_up_proj))
         values = grouped_matmul(activated, counts, self.down_proj)
         return unpermute(values, rows, top_k_weights)
+
+    def apply_expert_activation(self, gate_up: torch.Tensor) -> torch.Tensor:
+        """Apply the configured SwiGLU backend in local, all-to-all and ChunkMoE dispatch."""
+        return swiglu(gate_up, fused=self.use_fused_swiglu)
 
 
 class LongCatMoE(nn.Module):
@@ -581,7 +597,9 @@ class LongCatVisualTokenizer(nn.Module):
             for level in range(self.depth):
                 codebook = self.codebooks[min(level, len(self.codebooks) - 1)].weight.float()
                 distances = (
-                    residual.square().sum(-1, keepdim=True) + codebook.square().sum(-1) - (2 * residual) @ codebook.T
+                    residual.square().sum(-1, keepdim=True)
+                    + codebook.square().sum(-1)
+                    - hf32_linear(2 * residual, codebook)
                 )
                 ids = distances.argmin(-1)
                 codes.append(ids)
