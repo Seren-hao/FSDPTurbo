@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Iterable, Iterator
 from functools import partial
 from typing import TYPE_CHECKING
 import weakref
@@ -452,6 +453,65 @@ class FSDPTurbo(torch.nn.Module):
 
     def forward(self, *args, **kwargs):
         return self.model(*args, **kwargs)
+
+    def export_hf_weights(
+        self,
+        weights: Iterable[tuple[str, torch.Tensor]],
+    ) -> Iterator[tuple[str, torch.Tensor]]:
+        """Convert gathered ``(name, tensor)`` training weights to Hugging Face format.
+
+        Input contract for external callers:
+            - **Pre-gathered tensors**: This method does **not** perform FSDP or EP
+              collective communication. Callers must gather sharded parameters (e.g.,
+              ``param.full_tensor()`` for ``DTensor``) into complete rank-local
+              ``torch.Tensor`` objects before passing ``weights``.
+            - **Unwrapped parameter names**: Each ``name`` must be relative to the
+              underlying model root (``self.model``, or ``self.model._fsdp_wrapped_module``
+              under FSDP1), with wrapper prefixes such as ``_checkpoint_wrapped_module.``
+              and ``_orig_mod.`` already stripped. This method does not strip prefixes.
+            - **Dtype preservation**: Tensor dtypes are preserved by default unless a
+              model-specific hook converts them. Under mixed-precision setups (e.g.,
+              ``model_dtype=fp32`` syncing to a BF16 inference engine), callers should
+              cast to the target dtype explicitly.
+
+        Dispatch behavior:
+            - If the wrapped model defines a callable ``export_hf_weights(weights)``
+              hook (checked on ``self.model`` first, then ``self.model._fsdp_wrapped_module``
+              for FSDP1), delegates to that hook. The hook **must** return a lazy
+              ``Iterator`` (typically a ``Generator`` using ``yield``) so full weights
+              are never materialized in memory; returning an eager container (e.g.,
+              ``list``, ``tuple``, or ``dict``) raises ``TypeError``.
+            - If no hook is defined, returns ``iter(weights)`` unchanged (pass-through).
+
+        Example:
+            .. code-block:: python
+
+                def iter_gathered(turbo, target_dtype):
+                    for name, param in turbo.model.named_parameters():
+                        clean_name = ".".join(
+                            part
+                            for part in name.split(".")
+                            if part not in ("_checkpoint_wrapped_module", "_orig_mod")
+                        )
+                        tensor = param.full_tensor() if hasattr(param, "full_tensor") else param.detach()
+                        yield clean_name, tensor.to(target_dtype)
+
+                for hf_name, hf_tensor in turbo.export_hf_weights(iter_gathered(turbo, torch.bfloat16)):
+                    inference_engine.load_weight(hf_name, hf_tensor)
+        """
+        export_fn = getattr(self.model, "export_hf_weights", None)
+        if not callable(export_fn):
+            wrapped = getattr(self.model, "_fsdp_wrapped_module", None)
+            export_fn = getattr(wrapped, "export_hf_weights", None)
+        if callable(export_fn):
+            exported = export_fn(weights)
+            if not isinstance(exported, Iterator):
+                raise TypeError(
+                    "Model export_hf_weights hook must return a lazy Iterator/Generator "
+                    f"to avoid materializing full model weights in memory, got {type(exported).__name__}"
+                )
+            return exported
+        return iter(weights)
 
     def close(self) -> None:
         """Close the active EP runtime on all ranks after backward and before group teardown."""

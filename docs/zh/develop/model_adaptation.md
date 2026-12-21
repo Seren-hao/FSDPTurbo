@@ -169,6 +169,37 @@ FLUX.3 Image Klein这类Diffusion Transformer（DiT）不是HuggingFace Transfor
 
 完整示例见FSDPTraining仓库的`examples/flux3_image_klein`，模型清单见[模型支持列表](../models/supported_models.md)。
 
+## RL流式权重转换（可选）
+
+在强化学习（如veRL）等需要将训练权重实时同步给推理引擎（vLLM/SGLang）的场景下，若模型在FSDPTurbo内部改写了参数命名或张量排布（例如将专家权重融合为3D`gate_up_proj`、`down_proj`），FSDP gather出的训练态权重无法直接被推理引擎加载。此时只需在模型类上实现`export_hf_weights`钩子，上层RL框架调用`turbo.export_hf_weights(weights)`时便会自动按流式方式转换为HuggingFace权重格式（未实现该钩子的模型默认原样透传）。
+
+实现契约：
+
+- **输入**：`weights: Iterable[tuple[str, torch.Tensor]]`，由调用方逐张量完成FSDP gather、剥离`_checkpoint_wrapped_module.`/`_orig_mod.`前缀并转好目标dtype后传入，模型钩子内**无需**执行FSDP/EP通信。
+- **输出**：**必须返回惰性`Iterator`（推荐使用`yield`生成器）**，逐个产出`(hf_name, hf_tensor)`，避免在内存中一次性物化整模权重；返回`list`/`tuple`/`dict`等非迭代器会直接抛出`TypeError`。无需改动的权重直接`yield name, tensor`透传。
+
+```python
+from collections.abc import Iterable, Iterator
+import torch
+
+
+class MyMoEForCausalLM(torch.nn.Module):
+    def export_hf_weights(
+        self,
+        weights: Iterable[tuple[str, torch.Tensor]],
+    ) -> Iterator[tuple[str, torch.Tensor]]:
+        for name, tensor in weights:
+            if name.endswith(".experts.gate_up_proj"):
+                # 示例：将3D融合专家权重[num_experts, 2*I, H]拆分为HF独立专家权重
+                prefix = name.removesuffix(".gate_up_proj")
+                gate, up = tensor.chunk(2, dim=1)
+                for expert_idx in range(tensor.shape[0]):
+                    yield f"{prefix}.{expert_idx}.gate_proj.weight", gate[expert_idx].contiguous()
+                    yield f"{prefix}.{expert_idx}.up_proj.weight", up[expert_idx].contiguous()
+            else:
+                yield name, tensor
+```
+
 ## 验证建议
 
 - 先用`--num-hidden-layers`（若模型支持）裁剪层数，在小规模并行配置下验证前反向打通。
