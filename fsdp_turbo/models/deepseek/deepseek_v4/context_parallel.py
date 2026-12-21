@@ -17,11 +17,16 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from itertools import pairwise
 
 import torch
 import torch.distributed as dist
-from torch.distributed._functional_collectives import all_gather_tensor_autograd
 import torch.nn.functional as F
+from torch.distributed._functional_collectives import all_gather_tensor_autograd
+
+from fsdp_turbo.distributed.context_parallel.kv_allgather.tnd import TNDPlan, local_segments
+
+from .tnd import TNDMetadata
 
 
 def build_raw_attention_mask(
@@ -70,12 +75,12 @@ def deepseek_v4_cp_attention_forward(
     kwargs: dict[str, object],
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Compute DeepSeek-V4 attention using CP-prepared global compressor inputs."""
-    from .modeling import apply_rotary_pos_emb
-
     from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
     from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
         eager_attention_forward,
     )
+
+    from .modeling import apply_rotary_pos_emb
 
     input_shape = hidden_states.shape[:-1]
     hidden_shape = (*input_shape, -1, module.head_dim)
@@ -176,7 +181,10 @@ def deepseek_v4_cp_attention_forward(
 
 def expose_deepseek_v4_context_parallel_capability(model: torch.nn.Module) -> None:
     """Expose the model-native CP capability on stock HF DeepSeek-V4 backbones."""
-    from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4Attention, DeepseekV4Model
+    from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
+        DeepseekV4Attention,
+        DeepseekV4Model,
+    )
 
     for module in model.modules():
         if not isinstance(module, DeepseekV4Model):
@@ -191,7 +199,7 @@ def expose_deepseek_v4_context_parallel_capability(model: torch.nn.Module) -> No
 
 @dataclass
 class AttentionPreprocess:
-    """One document's local queries and the KV prefix ending at its last query."""
+    """Local queries and their document-aligned KV prefixes."""
 
     hidden_states: torch.Tensor
     q_residual: torch.Tensor
@@ -208,21 +216,44 @@ def _gather(value, group, dim):
     return all_gather_tensor_autograd(value.contiguous(), dim, group)
 
 
+def packed_positions(
+    source: torch.Tensor, cu_seqlens: torch.Tensor, rank: int = 0, world_size: int = 1
+) -> tuple[torch.Tensor, list[list[tuple[int, int]]]]:
+    """Reset positions per document and select the local slice of a packed stream."""
+    batch, length = source.shape[:2]
+    bounds = cu_seqlens.tolist()
+    invalid_layout = batch != 1 or cu_seqlens.ndim != 1 or cu_seqlens.dtype not in (torch.int32, torch.int64)
+    if (
+        invalid_layout
+        or len(bounds) < 2
+        or bounds[0] != 0
+        or bounds[-1] != world_size * length
+        or any(end <= start for start, end in pairwise(bounds))
+    ):
+        raise ValueError("cu_seqlens must delimit the global packed input [1, world_size * local_length].")
+    documents = list(pairwise(bounds))
+    positions = torch.cat([torch.arange(end - start, device=source.device) for start, end in documents])
+    return positions[None, rank * length : (rank + 1) * length], [documents]
+
+
 def prepare_context_parallel_positions(
     source: torch.Tensor,
     position_ids: torch.Tensor | None,
     attention_mask: torch.Tensor | None,
     group: dist.ProcessGroup,
+    cu_seqlens: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, list[list[tuple[int, int]]]]:
     """Prepare local RoPE positions and global document bounds before the backbone.
 
     Shards must be equal length and contiguous in group-rank order. Padding is
-    unsupported; position resets delimit independent packed documents.
+    unsupported; global cu_seqlens or position resets delimit packed documents.
     """
     if attention_mask is not None:
         raise ValueError("SMLA CP expects unpadded inputs or packed position_ids, not an attention mask.")
     batch, length = source.shape[:2]
     rank, world_size = dist.get_rank(group), dist.get_world_size(group)
+    if cu_seqlens is not None:
+        return packed_positions(source, cu_seqlens, rank, world_size)
     if position_ids is None:
         positions = torch.arange(rank * length, (rank + 1) * length, device=source.device)[None].expand(batch, -1)
         return positions, [[(0, world_size * length)] for _ in range(batch)]
@@ -244,6 +275,28 @@ def prepare_context_parallel_positions(
         boundaries[row].append(offset)
     documents = [list(zip(row, row[1:] + [full_positions.size(1)])) for row in boundaries]
     return position_ids, documents
+
+
+def packed_metadata(documents: list[tuple[int, int]], offset: int, query_positions: torch.Tensor) -> TNDMetadata:
+    """Retain the first intersecting document's prefix and clip the last at the shard end."""
+    length = query_positions.shape[1]
+    bounds = [0] + [end for _, end in documents]
+    cuts = list(range(0, bounds[-1] + 1, length))
+    rank = offset // length
+    plan = TNDPlan(
+        docs=tuple(local_segments(bounds, cuts, rank)),
+        cu_ends=tuple(bounds),
+        cuts=tuple(cuts),
+        local_start=offset,
+        local_end=offset + length,
+        segment_lengths=(length,) * (len(cuts) - 1),
+        exchange_style="full_prefix",
+        window=0,
+        rank=rank,
+        world_size=len(cuts) - 1,
+    )
+    q, kv, _ = plan.cu_seqlens(0)
+    return TNDMetadata(q, kv, query_positions)
 
 
 @dataclass
@@ -273,6 +326,23 @@ class ContextParallelPreprocess:
         offset = dist.get_rank(group) * hidden_states.size(1)
         return cls(group, documents, hidden_states, position_ids, full_hidden, offset)
 
+    def pack(
+        self, query: torch.Tensor, key_value: torch.Tensor, q_residual: torch.Tensor, metadata: TNDMetadata
+    ) -> AttentionPreprocess:
+        """Keep all local queries and the contiguous span of their document prefixes."""
+        stop = self.offset + metadata.total_q
+        first = stop - metadata.total_kv
+        full_kv = _gather(key_value, self.group, 2)
+        packed = AttentionPreprocess(
+            self.hidden_states,
+            q_residual,
+            self.position_ids,
+            query,
+            full_kv[:, :, first:stop],
+            kv_hidden_states=None if self.full_hidden_states is None else self.full_hidden_states[:, first:stop],
+        )
+        return packed
+
     def split(
         self, query: torch.Tensor, key_value: torch.Tensor, q_residual: torch.Tensor
     ) -> Iterator[AttentionPreprocess]:
@@ -299,7 +369,8 @@ class ContextParallelPreprocess:
 
     def restore(self, outputs: list[torch.Tensor]) -> torch.Tensor:
         """Restore local batch order and retain collective backward on empty compression windows."""
-        output = torch.cat(outputs, dim=1).reshape(*self.hidden_states.shape[:2], *outputs[0].shape[2:])
+        output = outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=1)
+        output = output.reshape(*self.hidden_states.shape[:2], *output.shape[2:])
         if self.full_hidden_states is not None:
             output = output + self.full_hidden_states.reshape(-1)[0] * 0
         return output

@@ -16,6 +16,7 @@
 
 import torch
 from fsdp_turbo.ops.registry import register_op
+from fsdp_turbo.utils.model import PackedAttentionMetadata
 
 
 @register_op("lightning_indexer_v2", "eager")
@@ -27,6 +28,7 @@ def lightning_indexer_v2_eager(
     *,
     compress_ratio: int,
     layout: str,
+    tnd: PackedAttentionMetadata | None = None,
     kv_sequence_length: int | None = None,
     index_offset: int = 0,
     attention_mask: torch.Tensor | None = None,
@@ -40,6 +42,28 @@ def lightning_indexer_v2_eager(
     sort_by_position: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Select compressed keys and optionally publish candidate block IDs."""
+    if tnd is not None:
+        result = query.new_full((tnd.total_q, topk), -1, dtype=torch.int32)
+        q_start = k_start = 0
+        counts = tnd.compressed(compress_ratio).lengths
+        for length, prefix, count in zip(tnd.q_lengths, tnd.kv_lengths, counts, strict=True):
+            rows = slice(q_start, q_start + length)
+            if count:
+                width = min(topk, count)
+                result[rows, :width] = lightning_indexer_v2_eager(
+                    query[None, rows],
+                    compressed_kv[None, k_start : k_start + count],
+                    weights[None, rows],
+                    width,
+                    compress_ratio=compress_ratio,
+                    layout="BSND",
+                    kv_sequence_length=prefix,
+                    score_dtype=score_dtype,
+                    selection_tiles=(128, count),
+                )[0]
+            q_start += length
+            k_start += count
+        return result
     prefix_query = kv_sequence_length is not None and query_start is None
     if prefix_query:
         query_start = kv_sequence_length - query.shape[1]

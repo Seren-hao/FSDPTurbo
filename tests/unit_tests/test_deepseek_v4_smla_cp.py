@@ -2,6 +2,7 @@
 
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -9,7 +10,9 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from fsdp_turbo.models.deepseek.deepseek_v4.modeling import DeepseekV4ForCausalLM
 from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
-from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4ForCausalLM as HFDeepseekV4ForCausalLM
+from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
+    DeepseekV4ForCausalLM as HFDeepseekV4ForCausalLM,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -272,12 +275,15 @@ def test_smla_rejects_attention_masks(eager_backend, mask):
         model(input_ids=torch.ones(1, len(mask), dtype=torch.long), attention_mask=torch.tensor([mask]))
 
 
-def _cp_forward_and_backward_worker(rank, rendezvous):
+def _cp_forward_and_backward_worker(rank, rendezvous, world_size=2, tnd=False):
+    from fsdp_turbo.models.deepseek.deepseek_v4 import modeling
     from fsdp_turbo.ops import registry
 
     torch.set_num_threads(1)
     registry.set_ops_backend_config({"sparse_flash_mla": "eager"})
-    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=90))
+    dist.init_process_group(
+        "gloo", init_method=rendezvous, rank=rank, world_size=world_size, timeout=timedelta(seconds=90)
+    )
     try:
         for packed in (False, True):
             torch.manual_seed(53)
@@ -287,9 +293,10 @@ def _cp_forward_and_backward_worker(rank, rendezvous):
             candidate = _cp_model(config)
             candidate.load_state_dict(reference.state_dict())
             candidate.set_context_parallel_group(dist.group.WORLD)
-            full_hidden = torch.randn(2, 16, config.hidden_size, requires_grad=True)
-            gradient = torch.randn(2, 16, config.vocab_size)
-            lengths = [(3, 13), (9, 7)] if packed else [(16,), (16,)]
+            batch = 1 if tnd else 2
+            full_hidden = torch.randn(batch, 16, config.hidden_size, requires_grad=True)
+            gradient = torch.randn(batch, 16, config.vocab_size)
+            lengths = ([(3, 6, 7)] if tnd else [(3, 13), (9, 7)]) if packed else [(16,)] * batch
             positions = torch.stack([torch.cat([torch.arange(length) for length in row]) for row in lengths])
             expected = torch.cat(
                 [
@@ -301,9 +308,27 @@ def _cp_forward_and_backward_worker(rank, rendezvous):
                 ],
                 dim=0,
             )
-            shard = slice(rank * 8, (rank + 1) * 8)
+            local_length = 16 // world_size
+            shard = slice(rank * local_length, (rank + 1) * local_length)
             hidden = full_hidden[:, shard].detach().clone().requires_grad_()
-            actual = candidate(inputs_embeds=hidden, position_ids=positions[:, shard] if packed else None).logits
+            extra = (
+                {"cu_seqlens": torch.tensor([0] + list(torch.tensor(lengths[0]).cumsum(0)), dtype=torch.int32)}
+                if tnd
+                else {}
+            )
+            with patch.object(modeling, "indexed_sparse_attention", wraps=modeling.indexed_sparse_attention) as op:
+                actual = candidate(
+                    inputs_embeds=hidden, position_ids=positions[:, shard] if packed else None, **extra
+                ).logits
+            if tnd:
+                assert op.call_count == config.num_hidden_layers
+                if packed and world_size == 2:
+                    q, kv, cmp = ([0, 3, 8], [0, 3, 8], [0, 0, 1]) if rank == 0 else ([0, 1, 8], [0, 6, 13], [0, 1, 2])
+                    for call in op.call_args_list:
+                        assert call.kwargs["layout"] == "TND"
+                        assert call.kwargs["cu_seqlens"].tolist() == q
+                        assert call.kwargs["cu_seqlens_ori_kv"].tolist() == kv
+                    assert op.call_args_list[1].kwargs["cu_seqlens_cmp_kv"].tolist() == cmp
             torch.testing.assert_close(actual, expected[:, shard], atol=2e-5, rtol=2e-4)
             (actual * gradient[:, shard]).sum().backward()
             (expected * gradient).sum().backward()
@@ -447,11 +472,73 @@ def test_native_checkpoint_converts_experts_without_external_library(tmp_path):
         torch.testing.assert_close(loaded.state_dict()[name], value, rtol=0, atol=0)
 
 
-def test_native_cp_rejects_tnd_layout():
+def test_native_cp_rejects_incomplete_global_tnd_bounds():
     model = _cp_model(_small_config())
-    with pytest.raises(NotImplementedError, match="TND context parallelism"):
-        model(
-            input_ids=torch.ones(1, 8, dtype=torch.long),
-            sfa_layout="TND",
-            actual_seq_len=torch.tensor([3, 8]),
-        )
+    with pytest.raises(ValueError, match="global packed input"):
+        model(input_ids=torch.ones(1, 8, dtype=torch.long), cu_seqlens=torch.tensor([0, 3, 7]))
+
+
+@pytest.mark.parametrize("world_size", [2, 4])
+def test_tnd_cp_matches_independent_hf_documents(tmp_path, world_size):
+    mp.spawn(
+        _cp_forward_and_backward_worker,
+        args=((tmp_path / "tnd_rendezvous").as_uri(), world_size, True),
+        nprocs=world_size,
+        join=True,
+    )
+
+
+def test_legacy_tnd_accepts_native_cp(eager_backend):
+    torch.manual_seed(67)
+    cfg = _small_config()
+    reference = HFDeepseekV4ForCausalLM(cfg)
+    candidate = _cp_model(cfg)
+    candidate.load_state_dict(reference.state_dict())
+    ids = torch.randint(0, cfg.vocab_size, (1, 16))
+    actual = candidate(ids, sfa_layout="TND", actual_seq_len=torch.tensor([3, 16])).logits
+    expected = torch.cat([reference(part).logits for part in ids.split([3, 13], dim=1)], dim=1)
+    torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-4)
+
+
+@pytest.mark.parametrize("lengths", [(3, 9, 17, 6), (1, 2, 3)])
+@pytest.mark.parametrize("use_cp,topk", [(True, 512), (False, 512), (False, 2)])
+def test_tnd_shares_metadata_and_batches_projection(lengths, topk, use_cp, eager_backend):
+    from itertools import accumulate
+
+    from fsdp_turbo.models.deepseek.deepseek_v4 import modeling
+
+    torch.manual_seed(325)
+    config = _small_config(num_hash_layers=0)
+    config.index_topk = topk
+    config.compress_rates["heavily_compressed_attention"] = 8
+    candidate = _cp_model(config) if use_cp else DeepseekV4ForCausalLM(config)
+    reference = HFDeepseekV4ForCausalLM(config)
+    reference.load_state_dict(candidate.state_dict())
+    hidden = torch.randn(1, sum(lengths), config.hidden_size, requires_grad=True)
+    source = hidden.detach().clone().requires_grad_()
+    expected = torch.cat([reference(inputs_embeds=x).logits for x in source.split(lengths, dim=1)], dim=1)
+    bounds = torch.tensor(list(accumulate(lengths, initial=0)), dtype=torch.int32)
+    csa = candidate.model.layers[1].self_attn.compressor
+    with (
+        patch.object(modeling, "indexed_sparse_attention", wraps=modeling.indexed_sparse_attention) as attention,
+        patch.object(modeling, "lightning_indexer_v2", wraps=modeling.lightning_indexer_v2) as indexer,
+        patch.object(csa.kv_proj, "forward", wraps=csa.kv_proj.forward) as project,
+        patch.object(csa.indexer.kv_proj, "forward", wraps=csa.indexer.kv_proj.forward) as index_project,
+    ):
+        actual = candidate(inputs_embeds=hidden, cu_seqlens=bounds).logits
+    assert project.call_count == index_project.call_count == indexer.call_count == 1
+    metadata = indexer.call_args.kwargs["tnd"]
+    assert indexer.call_args.kwargs["layout"] == "TND"
+    assert all(call.kwargs["tnd"] is metadata for call in attention.call_args_list)
+    indices = attention.call_args_list[1].kwargs["compressed_topk_indices"]
+    if max(lengths) < 4:
+        assert indices is None
+    else:
+        assert indices.dtype == torch.int32
+        assert indices.shape == (sum(lengths), min(topk, max(lengths) // 4))
+        assert (indices[: lengths[0]] == -1).all()
+    torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-4)
+    grad = torch.randn_like(expected)
+    actual.backward(grad)
+    expected.backward(grad)
+    torch.testing.assert_close(hidden.grad, source.grad, atol=1e-4, rtol=1e-3)

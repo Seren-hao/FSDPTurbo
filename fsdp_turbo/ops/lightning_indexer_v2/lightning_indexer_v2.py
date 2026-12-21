@@ -16,6 +16,7 @@
 
 import torch
 from fsdp_turbo.ops.registry import dispatch_op
+from fsdp_turbo.utils.model import PackedAttentionMetadata
 
 from . import lightning_indexer_v2_eager  # noqa: F401
 
@@ -33,6 +34,7 @@ def lightning_indexer_v2(
     topk: int,
     compress_ratio: int,
     layout: str = "BSND",
+    tnd: PackedAttentionMetadata | None = None,
     kv_sequence_length: int | None = None,
     index_offset: int = 0,
     attention_mask: torch.Tensor | None = None,
@@ -47,6 +49,7 @@ def lightning_indexer_v2(
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Select CSA keys, optionally generating candidates for subsequent layers.
 
+    TND uses Q[T,H,D], KV[Tcmp,D], W[T,H] and returns document-local int32[T,topk].
     Q[B,S,H,D], KV[B,K,D], W[B,S,H] produce int32[B,S,topk] with -1
     padding. With candidate_topk_blocks > 0, return a tuple with candidate
     IDs/lengths [B*S,1,C]/[B*S,1]. Otherwise retain the original tensor return.
@@ -63,10 +66,36 @@ def lightning_indexer_v2(
     kv_sequence_length optionally supplies the uncompressed KV prefix length;
     Q must be its contiguous suffix and query_start, if supplied, must agree.
     """
-    if layout != "BSND":
-        raise NotImplementedError("Compressed-key selection currently implements only BSND")
+    if layout not in ("BSND", "TND"):
+        raise NotImplementedError("Compressed-key selection supports BSND and TND")
+    if (layout == "TND") != (tnd is not None):
+        raise ValueError("TND layout requires packed metadata, which BSND does not accept")
     if topk < 0 or compress_ratio < 1:
         raise ValueError("topk must be non-negative and compress_ratio positive")
+    if tnd is not None:
+        has_custom_bounds = (
+            kv_sequence_length is not None or query_start is not None or index_offset or attention_mask is not None
+        )
+        use_reference = reference_decode or reference_segment
+        if (
+            has_custom_bounds
+            or use_reference
+            or candidate_topk_blocks > 0
+            or sort_by_position
+            or selection_tiles is not None
+        ):
+            raise NotImplementedError("TND supports document-local causal CSA selection only")
+        packed = tnd.compressed(compress_ratio)
+        invalid_query_shape = query.ndim != 3 or query.shape[0] != tnd.total_q or weights.shape != query.shape[:2]
+        if (
+            invalid_query_shape
+            or compressed_kv.shape != (packed.total, query.shape[-1])
+            or query.device != tnd.q.device
+            or topk > packed.maximum
+        ):
+            raise ValueError("TND query, compressed KV, weights or topk disagree with the packed boundaries")
+        if not topk:
+            return query.new_empty((tnd.total_q, 0), dtype=torch.int32)
     if kv_sequence_length is not None:
         if kv_sequence_length < query.shape[1] or kv_sequence_length // compress_ratio != compressed_kv.shape[1]:
             raise ValueError("Compressed keys must cover the KV prefix and Q must be its suffix")
@@ -80,6 +109,7 @@ def lightning_indexer_v2(
         topk,
         compress_ratio=compress_ratio,
         layout=layout,
+        **({"tnd": tnd} if tnd is not None else {}),
         kv_sequence_length=kv_sequence_length,
         index_offset=index_offset,
         attention_mask=attention_mask,

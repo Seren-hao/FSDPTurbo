@@ -18,7 +18,7 @@ from functools import lru_cache
 
 import torch
 from fsdp_turbo.ops.registry import register_op
-from fsdp_turbo.utils.model import canonical_contiguous
+from fsdp_turbo.utils.model import PackedAttentionMetadata, canonical_contiguous
 
 try:
     from cann_ops_transformer import lightning_indexer, lightning_indexer_metadata
@@ -92,6 +92,7 @@ def lightning_indexer_v2_ascendc(
     *,
     compress_ratio: int,
     layout: str,
+    tnd: PackedAttentionMetadata | None = None,
     kv_sequence_length: int | None = None,
     index_offset: int = 0,
     attention_mask: torch.Tensor | None = None,
@@ -109,6 +110,38 @@ def lightning_indexer_v2_ascendc(
     Uncast inputs or candidate generation retain the legacy fused full-sequence
     contract; ordinary BF16 CSA retains its original short-key/empty behavior.
     """
+    if tnd is not None:
+        packed = tnd.compressed(compress_ratio)
+        options = dict(
+            cu_seqlens_q=tnd.q,
+            cu_seqlens_k=packed.cu_seqlens,
+            cmp_residual_k=packed.residual,
+            max_seqlen_q=tnd.max_q,
+            layout_q="TND",
+            layout_k="TND",
+            mask_mode=3,
+            cmp_ratio=compress_ratio,
+        )
+        metadata = lightning_indexer_metadata(
+            query.shape[1],
+            1,
+            query.shape[2],
+            topk,
+            batch_size=len(tnd.q_lengths),
+            max_seqlen_k=packed.maximum,
+            **options,
+        )
+        dtype = query.dtype if score_dtype is None else score_dtype
+        indices = lightning_indexer(
+            canonical_contiguous(query.to(dtype)),
+            canonical_contiguous(compressed_kv.to(dtype).unsqueeze(1)),
+            canonical_contiguous(weights.float()),
+            topk,
+            metadata=metadata,
+            return_value=1,
+            **options,
+        )[0]
+        return indices.reshape(tnd.total_q, topk).int()
     batch, length, heads, dim = query.shape
     if kv_sequence_length is not None and kv_sequence_length != length:
         query_start = kv_sequence_length - length

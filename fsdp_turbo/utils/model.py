@@ -14,6 +14,7 @@
 """Shared model-construction and tensor-layout helpers for examples and system tests."""
 
 import logging
+from typing import Protocol
 
 import torch
 from torch import nn
@@ -205,3 +206,29 @@ def canonical_contiguous(tensor: torch.Tensor) -> torch.Tensor:
     if tensor.stride() == _dense_strides(tensor.shape):
         return tensor
     return tensor.reshape(-1).clone().view(tensor.shape)
+
+
+class CompressedKVMetadata(Protocol):
+    """Compressed sequence dimensions and tails consumed by packed attention operators."""
+
+    lengths: tuple[int, ...]
+    total: int
+    maximum: int
+    cu_seqlens: torch.Tensor
+    residual: torch.Tensor
+
+
+class PackedAttentionMetadata(Protocol):
+    """Query and KV boundaries shared by the indexer and sparse attention."""
+
+    q: torch.Tensor
+    kv: torch.Tensor
+    q_lengths: tuple[int, ...]
+    kv_lengths: tuple[int, ...]
+    total_q: int
+    total_kv: int
+    max_q: int
+    max_kv: int
+
+    def compressed(self, ratio: int) -> CompressedKVMetadata:
+        """Return cached per-document bounds for this compression ratio."""

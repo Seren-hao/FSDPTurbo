@@ -14,9 +14,44 @@
 
 """Portable sparse Flash MLA forward and explicit derivatives."""
 
+from itertools import accumulate, pairwise
+
 import torch
 
 from fsdp_turbo.ops.registry import register_op
+from fsdp_turbo.utils.model import PackedAttentionMetadata
+
+
+def _tnd_segments(query, key_value, compressed, ratio, cu_seqlens, cu_seqlens_ori_kv, cu_seqlens_cmp_kv):
+    """Validate host offsets once, including prefixes crossing CP shard boundaries."""
+    for offsets in (cu_seqlens, cu_seqlens_ori_kv, cu_seqlens_cmp_kv):
+        if offsets is not None and (offsets.ndim != 1 or offsets.dtype not in (torch.int32, torch.int64)):
+            raise ValueError("TND cumulative lengths must be one-dimensional integer tensors")
+    bounds = cu_seqlens.tolist()
+    if (
+        len(bounds) < 2
+        or bounds[0] != 0
+        or bounds[-1] != query.shape[0]
+        or any(end <= start for start, end in pairwise(bounds))
+    ):
+        raise ValueError("TND cu_seqlens must strictly increase from zero to the token count")
+    kv_bounds = bounds if cu_seqlens_ori_kv is None else cu_seqlens_ori_kv.tolist()
+    if (
+        len(kv_bounds) != len(bounds)
+        or kv_bounds[0] != 0
+        or kv_bounds[-1] != key_value.shape[0]
+        or any(
+            kv_end - kv_start < end - start
+            for (kv_start, kv_end), (start, end) in zip(pairwise(kv_bounds), pairwise(bounds), strict=True)
+        )
+    ):
+        raise ValueError("TND KV boundaries must provide a prefix at least as long as each query segment")
+    counts = [(end - start) // ratio for start, end in pairwise(kv_bounds)]
+    if cu_seqlens_cmp_kv is not None and cu_seqlens_cmp_kv.tolist() != list(accumulate(counts, initial=0)):
+        raise ValueError("Compressed KV boundaries must match per-document KV compression lengths")
+    if compressed is not None and compressed.shape[0] != sum(counts):
+        raise ValueError("TND compressed KV length must match per-document KV compression lengths")
+    return bounds, kv_bounds, counts
 
 
 def _indexed_sparse_attention(
@@ -41,38 +76,23 @@ def _indexed_sparse_attention(
     if layout.upper() == "TND":
         if cu_seqlens is None or query.ndim != 3 or key_value.ndim != 2:
             raise ValueError("TND requires Q [T,N,D], KV [T,D] and cu_seqlens")
-        bounds = cu_seqlens.tolist()
-        if (
-            len(bounds) < 2
-            or bounds[0] != 0
-            or bounds[-1] != query.shape[0]
-            or any(b <= a for a, b in zip(bounds[:-1], bounds[1:]))  # noqa: RUF007
-        ):
-            raise ValueError("cu_seqlens must strictly increase from zero to the token count")
-        if cu_seqlens_ori_kv is not None and not torch.equal(cu_seqlens, cu_seqlens_ori_kv):
-            raise NotImplementedError("Eager TND currently requires full document KV")
-        if key_value.shape[0] != query.shape[0]:
-            raise ValueError("Eager TND requires matching query and KV token counts")
-        expected_compressed = torch.nn.functional.pad(
-            torch.diff(cu_seqlens).div(compress_ratio, rounding_mode="floor").cumsum(0), (1, 0)
+        bounds, kv_bounds, compressed_counts = _tnd_segments(
+            query, key_value, compressed_key_value, compress_ratio, cu_seqlens, cu_seqlens_ori_kv, cu_seqlens_cmp_kv
         )
-        if cu_seqlens_cmp_kv is not None and not torch.equal(cu_seqlens_cmp_kv, expected_compressed):
-            raise NotImplementedError("Eager TND requires full document compressed KV")
-        if compressed_key_value is not None and compressed_key_value.shape[0] != expected_compressed[-1].item():
-            raise ValueError("Compressed KV must match per-document compression lengths")
         if attention_mask is not None:
             raise ValueError("TND uses document boundaries rather than padding masks")
         compressed_offset = 0
         outputs = []
-        for start, end in zip(bounds[:-1], bounds[1:]):  # noqa: RUF007
-            count = (end - start) // compress_ratio
+        for (start, end), (kv_start, kv_end), count in zip(
+            pairwise(bounds), pairwise(kv_bounds), compressed_counts, strict=True
+        ):
             compressed = None
             if compressed_key_value is not None:
                 compressed = compressed_key_value[compressed_offset : compressed_offset + count].unsqueeze(0)
             outputs.append(
                 _indexed_sparse_attention(
                     query[start:end].unsqueeze(0),
-                    key_value[start:end].unsqueeze(0),
+                    key_value[kv_start:kv_end].unsqueeze(0),
                     attention_sink,
                     topk_indices[start:end].unsqueeze(0),
                     softmax_scale,
@@ -172,6 +192,7 @@ def sparse_flash_mla_eager(
     cu_seqlens: torch.Tensor | None = None,
     cu_seqlens_ori_kv: torch.Tensor | None = None,
     cu_seqlens_cmp_kv: torch.Tensor | None = None,
+    tnd: PackedAttentionMetadata | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, ...]:
     """Dispatch portable attention or explicit derivatives using one backend."""
     if operation == "attention":

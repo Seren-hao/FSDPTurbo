@@ -19,6 +19,7 @@ from typing import NamedTuple
 import torch
 
 from fsdp_turbo.ops.registry import dispatch_op
+from fsdp_turbo.utils.model import PackedAttentionMetadata
 
 from . import sparse_flash_mla_ascendc, sparse_flash_mla_eager  # noqa: F401
 
@@ -39,6 +40,7 @@ def indexed_sparse_attention(
     cu_seqlens: torch.Tensor | None = None,
     cu_seqlens_ori_kv: torch.Tensor | None = None,
     cu_seqlens_cmp_kv: torch.Tensor | None = None,
+    tnd: PackedAttentionMetadata | None = None,
 ) -> torch.Tensor:
     """Return differentiable indexed attention using ops.sparse_flash_mla.
 
@@ -47,14 +49,35 @@ def indexed_sparse_attention(
     A window_size declares a causal raw-KV window for CANN; None preserves
     arbitrary raw indices using PyTorch, including noncausal draft attention.
     TND uses Q [T,H,D], KV [Tkv,D] and cumulative document lengths; independent
-    KV lengths support CP prefixes. The eager backend supports full-document TND without KV prefixes.
+    KV lengths support CP prefixes. Both eager and AscendC support document-local KV prefixes.
     PyTorch applies attention_mask when its width covers the complete KV
     (including compressed KV). CANN sliding-window attention supports only
     absent or all-valid masks; masked tokens raise NotImplementedError.
-    TND cumulative lengths are converted to INT32 on the query device.
+    TND offsets are 1D int32 or int64 tensors, optionally on CPU. AscendC validates host bounds
+    before copying them to the query device as INT32 for forward and backward.
+    Optional tnd reuses device offsets and host maxima prepared by the packed caller.
     """
     if query.numel() == 0:
         raise ValueError("indexed_sparse_attention: empty query is not supported")
+    if tnd is not None:
+        packed = tnd.compressed(compress_ratio) if compressed_key_value is not None else None
+        invalid_inputs = (
+            layout != "TND"
+            or query.device != tnd.q.device
+            or query.size(0) != tnd.total_q
+            or key_value.size(0) != tnd.total_kv
+        )
+        invalid_boundaries = (
+            cu_seqlens is not tnd.q
+            or cu_seqlens_ori_kv is not tnd.kv
+            or cu_seqlens_cmp_kv is not (packed.cu_seqlens if packed else None)
+        )
+        if (
+            invalid_inputs
+            or invalid_boundaries
+            or (packed is not None and compressed_key_value.size(0) != packed.total)
+        ):
+            raise ValueError("Sparse attention tensors disagree with the shared TND metadata")
     return dispatch_op(
         "sparse_flash_mla",
         query,
@@ -71,6 +94,7 @@ def indexed_sparse_attention(
         cu_seqlens=cu_seqlens,
         cu_seqlens_ori_kv=cu_seqlens_ori_kv,
         cu_seqlens_cmp_kv=cu_seqlens_cmp_kv,
+        **({"tnd": tnd} if tnd is not None else {}),
         operation="attention",
     )
 

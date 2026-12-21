@@ -18,15 +18,16 @@
 
 from contextlib import nullcontext
 from functools import lru_cache
+from itertools import pairwise
 
 import torch
 
 from fsdp_turbo.ops.registry import register_op
 from fsdp_turbo.utils.device import set_accelerator_compatible
 from fsdp_turbo.utils.env import sparse_flash_mla_validation_enabled
-from fsdp_turbo.utils.model import canonical_contiguous
+from fsdp_turbo.utils.model import PackedAttentionMetadata, canonical_contiguous
 
-from .sparse_flash_mla_eager import _indexed_sparse_attention
+from .sparse_flash_mla_eager import _indexed_sparse_attention, _tnd_segments
 
 
 def _get_cann_ops():
@@ -73,7 +74,7 @@ def _as_int32_cu_seqlens(cu_seqlens, device=None):
     """Normalize cumulative sequence lengths at the CANN operator boundary."""
     if cu_seqlens is None or (cu_seqlens.dtype == torch.int32 and (device is None or cu_seqlens.device == device)):
         return cu_seqlens
-    return cu_seqlens.to(device=device, dtype=torch.int32)
+    return cu_seqlens.to(device=device, dtype=torch.int32, non_blocking=True)
 
 
 def _input_summary(
@@ -479,6 +480,17 @@ def _backward_metadata(
         )
 
 
+def _tnd_max_lengths(query, kv, compressed, ratio, cu_seqlens, cu_seqlens_ori_kv, cu_seqlens_cmp_kv):
+    bounds, kv_bounds, counts = _tnd_segments(
+        query, kv, compressed, ratio, cu_seqlens, cu_seqlens_ori_kv, cu_seqlens_cmp_kv
+    )
+    return (
+        max(end - start for start, end in pairwise(bounds)),
+        max(end - start for start, end in pairwise(kv_bounds)),
+        max(counts) if compressed is not None else 0,
+    )
+
+
 class _SparseFlashMlaFunction(torch.autograd.Function):
     # Autograd Functions implement only the forward/backward signatures they support.
     # pylint: disable=abstract-method,arguments-differ
@@ -497,19 +509,29 @@ class _SparseFlashMlaFunction(torch.autograd.Function):
         cu_seqlens,
         cu_seqlens_ori_kv=None,
         cu_seqlens_cmp_kv=None,
+        tnd_max_lengths=None,
+        tnd_residual=None,
     ):
         if layout == "TND":
             _, num_query_heads, head_dim = query.shape
             batch_size = cu_seqlens.numel() - 1
             num_kv_heads = original_kv.shape[1]
-            query_length = int(torch.diff(cu_seqlens).max().item())
-            # The CP arm keeps each document's full prefix and its own compressed rows.
-            cu_seqlens_kv = cu_seqlens if cu_seqlens_ori_kv is None else cu_seqlens_ori_kv
-            original_kv_length = int(torch.diff(cu_seqlens_kv).max().item())
-            sequence_lengths = torch.diff(cu_seqlens)
-            if compressed_kv is not None:
+            if tnd_max_lengths is None:
+                tnd_max_lengths = _tnd_max_lengths(
+                    query, original_kv, compressed_kv, compress_ratio, cu_seqlens, cu_seqlens_ori_kv, cu_seqlens_cmp_kv
+                )
+            query_length, original_kv_length, compressed_kv_length = tnd_max_lengths
+            cu_seqlens = _as_int32_cu_seqlens(cu_seqlens, query.device)
+            cu_seqlens_kv = (
+                cu_seqlens if cu_seqlens_ori_kv is None else _as_int32_cu_seqlens(cu_seqlens_ori_kv, query.device)
+            )
+            if tnd_residual is not None:
+                cu_seqlens_cmp = _as_int32_cu_seqlens(cu_seqlens_cmp_kv, query.device)
+                residual = tnd_residual
+            elif compressed_kv is not None:
+                sequence_lengths = torch.diff(cu_seqlens_kv)
                 if cu_seqlens_cmp_kv is not None:
-                    cu_seqlens_cmp = cu_seqlens_cmp_kv
+                    cu_seqlens_cmp = _as_int32_cu_seqlens(cu_seqlens_cmp_kv, query.device)
                 else:
                     compressed_lengths = torch.div(sequence_lengths, compress_ratio, rounding_mode="floor")
                     cu_seqlens_cmp = torch.nn.functional.pad(
@@ -528,17 +550,8 @@ class _SparseFlashMlaFunction(torch.autograd.Function):
             original_kv_length = original_kv.shape[1]
             cu_seqlens_cmp = None
             residual = original_kv_length % compress_ratio if compressed_kv is not None and compress_ratio != 1 else 0
+            compressed_kv_length = compressed_kv.shape[1] if compressed_kv is not None else 0
         has_compressed_kv = compressed_kv is not None
-        cu_seqlens = _as_int32_cu_seqlens(cu_seqlens, query.device)
-        cu_seqlens_kv = _as_int32_cu_seqlens(cu_seqlens_kv, query.device)
-        cu_seqlens_cmp = _as_int32_cu_seqlens(cu_seqlens_cmp, query.device)
-        compressed_kv_length = (
-            int(torch.diff(cu_seqlens_cmp).max().item())
-            if layout == "TND" and has_compressed_kv
-            else compressed_kv.shape[1]
-            if has_compressed_kv
-            else 0
-        )
         has_compressed_indices = compressed_indices is not None
         topk = compressed_indices.shape[-1] if has_compressed_indices else 0
         metadata_kwargs = dict(
@@ -670,6 +683,8 @@ class _SparseFlashMlaFunction(torch.autograd.Function):
             None,
             None,
             None,
+            None,
+            None,
         )
 
 
@@ -707,6 +722,7 @@ def _attention(
     cu_seqlens: torch.Tensor | None = None,
     cu_seqlens_ori_kv: torch.Tensor | None = None,
     cu_seqlens_cmp_kv: torch.Tensor | None = None,
+    tnd: PackedAttentionMetadata | None = None,
 ) -> torch.Tensor:
     """Run SparseFlashMla in BSND or packed TND layout.
 
@@ -720,6 +736,8 @@ def _attention(
     query slice but reads each document's whole prefix.
     """
     layout = layout.upper()
+    compress_ratio = compress_ratio or 1
+    tnd_max_lengths = tnd_residual = None
     if layout not in ("BSND", "TND"):
         raise ValueError(f"SparseFlashMla layout must be BSND or TND, got {layout!r}")
     if layout == "TND":
@@ -729,42 +747,20 @@ def _attention(
             raise ValueError("TND expects query [T,N,D] and original_kv [T,D]")
         if compressed_kv is not None and compressed_kv.ndim != 2:
             raise ValueError("TND expects compressed_kv with shape [Tcmp,D]")
-        if cu_seqlens.dtype != torch.int32 or cu_seqlens.device != query.device:
-            cu_seqlens = cu_seqlens.to(device=query.device, dtype=torch.int32)
-        if cu_seqlens[0].item() != 0 or cu_seqlens[-1].item() != query.shape[0]:
-            raise ValueError("TND cu_seqlens must span all query tokens")
-        if not torch.all(cu_seqlens[1:] > cu_seqlens[:-1]).item():
-            raise ValueError("TND cu_seqlens must be strictly increasing")
-        kv_seqlens = cu_seqlens if cu_seqlens_ori_kv is None else cu_seqlens_ori_kv
-        if kv_seqlens.dtype != torch.int32 or kv_seqlens.device != query.device:
-            kv_seqlens = kv_seqlens.to(device=query.device, dtype=torch.int32)
-        if original_kv.shape[0] != int(kv_seqlens[-1].item()):
-            raise ValueError("TND original KV must span every KV cu_seqlens entry")
-        if compressed_kv is not None:
-            if cu_seqlens_cmp_kv is not None:
-                expected_compressed_tokens = int(cu_seqlens_cmp_kv[-1].item())
-            else:
-                expected_compressed_tokens = int(
-                    torch.div(
-                        torch.diff(cu_seqlens),
-                        compress_ratio,
-                        rounding_mode="floor",
-                    )
-                    .sum()
-                    .item()
-                )
-            if compressed_kv.shape[0] != expected_compressed_tokens:
-                raise ValueError(
-                    "TND compressed KV length must equal the sum of per-document "
-                    f"floor(length / ratio): expected {expected_compressed_tokens}, "
-                    f"got {compressed_kv.shape[0]}"
-                )
-            if compressed_indices is None and compress_ratio != 128:
-                raise ValueError("SparseFlashMla HCA requires cmp_ratio=128 when compressed indices are absent.")
-    else:
-        if cu_seqlens is not None:
-            raise ValueError("cu_seqlens must be None for BSND layout")
-    compress_ratio = compress_ratio or 1
+        if tnd is None:
+            tnd_max_lengths = _tnd_max_lengths(
+                query, original_kv, compressed_kv, compress_ratio, cu_seqlens, cu_seqlens_ori_kv, cu_seqlens_cmp_kv
+            )
+        else:
+            packed = tnd.compressed(compress_ratio) if compressed_kv is not None else None
+            if packed is not None and cu_seqlens_cmp_kv is None:
+                cu_seqlens_cmp_kv = packed.cu_seqlens
+            tnd_max_lengths = (tnd.max_q, tnd.max_kv, packed.maximum if packed else 0)
+            tnd_residual = packed.residual if packed else None
+        if compressed_kv is not None and compressed_indices is None and compress_ratio != 128:
+            raise ValueError("SparseFlashMla HCA requires cmp_ratio=128 when compressed indices are absent.")
+    elif cu_seqlens is not None:
+        raise ValueError("cu_seqlens must be None for BSND layout")
     if layout == "BSND":
         _validate_sparse_flash_mla_inputs(
             query,
@@ -802,6 +798,8 @@ def _attention(
         cu_seqlens,
         cu_seqlens_ori_kv,
         cu_seqlens_cmp_kv,
+        tnd_max_lengths,
+        tnd_residual,
     )
 
 
@@ -822,6 +820,7 @@ def sparse_flash_mla_ascendc(
     cu_seqlens: torch.Tensor | None = None,
     cu_seqlens_ori_kv: torch.Tensor | None = None,
     cu_seqlens_cmp_kv: torch.Tensor | None = None,
+    tnd: PackedAttentionMetadata | None = None,
     operation: str = "forward",
     grad_output: torch.Tensor | None = None,
     output: torch.Tensor | None = None,
@@ -870,6 +869,7 @@ def sparse_flash_mla_ascendc(
             cu_seqlens,
             cu_seqlens_ori_kv,
             cu_seqlens_cmp_kv,
+            tnd,
         )
     indices = _prepare_compressed_indices(compressed_topk_indices, query)
     batch, length, heads, dim = query.shape
