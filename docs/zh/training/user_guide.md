@@ -149,7 +149,9 @@ W4A8专家权重通信由`quantization.quantization_plan.w4a8_lp_ag_format`选�
 
 通过`memory.uam_plan`可启用统一激活值显存管理，按模块作用域选择`keep`、`offload`、`recompute`。配置了`uam_plan`即视为启用，显式`memory.uam: false`时不能同时配置`uam_plan`；UAM与`memory.recompute`、`memory.swap_activation`互斥。详见[统一激活值显存管理](../features/unified_activation_memory.md)。
 
-设置`distributed.vocab_parallel_size > 1`并在`distributed.vp_plan.apply_modules`中指定嵌入层后，VP按DTensor的`Shard(0)`切分词表。只满足其中一项时会给出警告并跳过VP。末尾分片可能较短或为空，权重与断点均使用原始词表行数，输入ID范围为`[0, num_embeddings)`。
+设置`distributed.vocab_parallel_size > 1`并在`distributed.vp_plan.apply_modules`中指定嵌入层后，VP按DTensor的`Shard(0)`切分词表。末尾分片可能较短或为空，权重与断点均使用原始词表行数，输入ID范围为`[0, num_embeddings)`。
+
+外部训练框架可同时设置`distributed.vp_plan.host_by_cpu: true`和`distributed.vp_plan.freeze: true`，并使用`load_frozen_vocab_model`从原始检查点按行加载冻结的BF16词表。VP为1时，默认跳过VP，开启冻结后每个rank在主机上保留完整词表并在本地查表。冻结模式要求V-FSDP为1，训练断点省略冻结表，恢复时需保留原始检查点。完整导出方式见[冻结主机词表](../features/vocab_parallel.md#冻结主机词表)。
 
 设置`distributed.vp_plan.host_by_cpu: true`可将不使用`padding_idx`的可训练词表及Adam状态保留在主机。V-FSDP大小为1，VP切行，VDP复制相同的窗口，VP与VDP大小的乘积等于进程总数。副本在裁剪或更新前按行汇总梯度。`meta`主机词表需在查表前由模型初始化或从断点加载。查表仍使用all-to-all，Trainer自动对命中行应用SparseAdam，并将稀疏梯度计入全局裁剪。未命中行的权重及状态保持原值，该更新不对词表应用AdamW权重衰减。
 

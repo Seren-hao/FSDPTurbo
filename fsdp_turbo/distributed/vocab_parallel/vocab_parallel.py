@@ -77,8 +77,9 @@ def vocab_parallelize_modules(
 ) -> torch.nn.Module:
     """Shard matched embedding weights along the vocabulary dimension.
 
-    Meta host shards are allocated without values. The caller must initialize
-    or load their weights before the first lookup.
+    For frozen plans, all ranks in the default process group must call this
+    function to load the local rows prepared by load_frozen_vocab_model.
+    Other meta host shards must be initialized by the caller before lookup.
     """
     vp_group = vp_mesh.get_group()
     vp_rank = torch.distributed.get_rank(vp_group)
@@ -94,6 +95,8 @@ def vocab_parallelize_modules(
         replica_group = host_mesh.get_group("vdp")
 
     embeddings = get_vp_modules(model, plan)
+    if plan.freeze and not all(hasattr(module, "_vp_frozen_parts") for module in embeddings):
+        raise ValueError("Initialize frozen host embeddings with load_frozen_vocab_model before wrapping")
     for module in embeddings:
         if isinstance(module.weight, DTensor):
             raise RuntimeError("[Vocabulary Parallel] Embedding weight is already distributed.")
@@ -142,10 +145,13 @@ def vocab_parallelize_modules(
             )
         else:
             distributed_weight = distribute_tensor(weight, vp_mesh, [Shard(0)])
-        module.register_parameter(
-            "weight",
-            torch.nn.Parameter(distributed_weight, requires_grad=module.weight.requires_grad),
-        )
+        if plan.freeze:
+            module.weight = distributed_weight
+        else:
+            module.register_parameter(
+                "weight",
+                torch.nn.Parameter(distributed_weight, requires_grad=module.weight.requires_grad),
+            )
         if host_mesh is not None:
             module._vp_row_grad = VocabRowGrad(
                 local_weight.shape,
@@ -176,6 +182,10 @@ def vocab_parallelize_modules(
             f"[Vocabulary Parallel]: rank={vp_rank}/{vp_size}, local weight shape={local_shape}, "
             f"vocab range=[{module._vp_vocab_start_index}, {module._vp_vocab_end_index})",
         )
+    if plan.freeze:
+        from .frozen import _load_frozen_tables
+
+        _load_frozen_tables(embeddings)
     if host_mesh is not None:
         # Cache modules rather than parameters: materialization can replace a weight.
         model._vocab_embeddings = (*getattr(model, "_vocab_embeddings", ()), *embeddings)

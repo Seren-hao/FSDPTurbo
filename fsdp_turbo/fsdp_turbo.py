@@ -14,6 +14,7 @@
 
 from collections.abc import Iterable, Iterator
 from functools import partial
+from itertools import chain
 from typing import TYPE_CHECKING
 import weakref
 import torch
@@ -457,10 +458,17 @@ class FSDPTurbo(torch.nn.Module):
     def export_hf_weights(
         self,
         weights: Iterable[tuple[str, torch.Tensor]],
+        *,
+        include_frozen_vocab: bool = False,
     ) -> Iterator[tuple[str, torch.Tensor]]:
         """Convert gathered ``(name, tensor)`` training weights to Hugging Face format.
 
         Input contract for external callers:
+            - **Frozen vocabulary**: For a standalone checkpoint, set
+              ``include_frozen_vocab=True`` to stream immutable source tensors
+              on global rank 0 after the gathered weights. Other ranks must
+              still drain the ordinary stream. The caller coordinates I/O errors.
+              Keep the default for rollout synchronization.
             - **Pre-gathered tensors**: This method does **not** perform FSDP or EP
               collective communication. Callers must gather sharded parameters (e.g.,
               ``param.full_tensor()`` for ``DTensor``) into complete rank-local
@@ -481,7 +489,9 @@ class FSDPTurbo(torch.nn.Module):
               ``Iterator`` (typically a ``Generator`` using ``yield``) so full weights
               are never materialized in memory; returning an eager container (e.g.,
               ``list``, ``tuple``, or ``dict``) raises ``TypeError``.
-            - If no hook is defined, returns ``iter(weights)`` unchanged (pass-through).
+            - Without a model hook, ordinary weights pass through unchanged.
+              With ``include_frozen_vocab=True``, rank 0 appends the frozen tensors
+              after the ordinary stream, with or without a model hook.
 
         Example:
             .. code-block:: python
@@ -510,8 +520,13 @@ class FSDPTurbo(torch.nn.Module):
                     "Model export_hf_weights hook must return a lazy Iterator/Generator "
                     f"to avoid materializing full model weights in memory, got {type(exported).__name__}"
                 )
-            return exported
-        return iter(weights)
+        else:
+            exported = iter(weights)
+        if include_frozen_vocab:
+            from fsdp_turbo.distributed.vocab_parallel.frozen import _iter_frozen_weights
+
+            return chain(exported, _iter_frozen_weights(self.model))
+        return exported
 
     def close(self) -> None:
         """Close the active EP runtime on all ranks after backward and before group teardown."""

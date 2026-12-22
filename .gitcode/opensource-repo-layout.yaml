@@ -3,6 +3,8 @@ directories:
   - path: "./fsdp_turbo/"
     type: source
 files:
+  - path: "./fsdp_turbo/distributed/vocab_parallel/frozen.py"
+    type: upstream
   - path: "./fsdp_turbo/models/ltx/ltx2_5/ltx2_dit.py"
     type: upstream
   - path: "./fsdp_turbo/models/ltx/ltx2_5/ltx2_common.py"

@@ -561,7 +561,8 @@ class VPPlanConfig:
 
     A ``[vocab, dim]`` embedding weight is sharded along the vocab dim
     (``Shard(0)``) over the ``vp`` mesh and the module forward is replaced
-    with an all-to-all dispatcher.
+    with an all-to-all dispatcher. Set ``freeze`` to load immutable host rows
+    with ``load_frozen_vocab_model`` and omit them from the training state.
     """
 
     apply_modules: List[str] = None
@@ -577,6 +578,7 @@ class VPPlanConfig:
     device_merge: bool = True
     device_sort: bool = False
     host_by_cpu: bool = False
+    freeze: bool = False
 
 
 @dataclass
@@ -1571,7 +1573,12 @@ class FSDPTurboConfig:
         if vp_size < 1 or world_size % vp_size:
             raise ValueError(f"vocab_parallel_size ({vp_size}) must be positive and divide WORLD_SIZE ({world_size}).")
         has_targets = bool(vp_plan and vp_plan.apply_modules)
-        if vp_size == 1 or not has_targets:
+        if vp_plan is not None:
+            if not isinstance(vp_plan.freeze, bool):
+                raise ValueError("distributed.vp_plan.freeze must be a boolean.")
+            if vp_plan.freeze and (not has_targets or not vp_plan.host_by_cpu):
+                raise ValueError("Frozen VP requires host_by_cpu and non-empty apply_modules.")
+        if not has_targets or (vp_size == 1 and not vp_plan.freeze):
             if has_targets or (vp_size > 1 and self.model.engram_storage_backend is None):
                 print_rank(
                     logger.warning,
