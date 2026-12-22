@@ -340,13 +340,18 @@ def test_jsonl_checkpoint_validates_remaining_samples_on_each_rank(tmp_path, mon
         assert [call.args[0] for call in trainer.train_step.call_args_list] == expected_batches[1:]
 
 
-def test_balanced_sampler_resumes_using_local_sample_count(monkeypatch):
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("balance_lengths", [False, True])
+def test_distributed_sampler_resumes_using_local_sample_count(monkeypatch, rank, balance_lengths):
     dataset = list(range(5))
-    sampler = LengthBalancedDistributedSampler(
-        dataset, lambda index: index, batch_size=2, num_replicas=2, rank=0, seed=7
-    )
+    if balance_lengths:
+        sampler = LengthBalancedDistributedSampler(
+            dataset, lambda index: index, batch_size=2, num_replicas=2, rank=rank, seed=7
+        )
+    else:
+        sampler = DistributedSampler(dataset, num_replicas=2, rank=rank, seed=7)
     config = FSDPTurboConfig(
-        data=DataConfig(batch_size=2, balance_sample_lengths=True),
+        data=DataConfig(batch_size=2, balance_sample_lengths=balance_lengths),
         run=TrainRunConfig(num_train_epochs=2, max_steps=1),
     )
     trainer = BaseTrainer(config)

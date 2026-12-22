@@ -214,7 +214,9 @@ class BaseTrainer:
             sampler = getattr(self.dataloader, "sampler", None)
             length_balanced = isinstance(sampler, LengthBalancedDistributedSampler)
             dataset_size = len(self.dataloader.dataset) if self.dataloader is not None else 0
-            samples_per_epoch = len(sampler) if length_balanced else dataset_size
+            samples_per_epoch = (
+                len(sampler) if isinstance(sampler, torch.utils.data.DistributedSampler) else dataset_size
+            )
             if self._consumed_samples > 0 and samples_per_epoch > 0:
                 start_epoch = self._consumed_samples // samples_per_epoch
                 skip_batches = (self._consumed_samples % samples_per_epoch) // self.config.data.batch_size
