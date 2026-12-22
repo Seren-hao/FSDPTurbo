@@ -1913,6 +1913,12 @@ class FSDPTurboConfig:
                 )
         if not uses_mx and w4a8_lp_ag_format is None:
             plan.enable_fsdp_low_precision_all_gather = False
+        if (
+            plan.quant_recipe is not None
+            and "quantize.linear.fp8_rowwise" in converters
+            and not isinstance((plan.extra_args or {}).get("round_scales_to_power_of_2", True), bool)
+        ):
+            raise ValueError("Rowwise Linear requires a boolean round_scales_to_power_of_2.")
         if any(name.endswith(".w4a16") for name in converters):
             if plan.block_size != 32:
                 raise ValueError("W4A16 QAT requires block_size=32.")

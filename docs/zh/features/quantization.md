@@ -103,6 +103,7 @@ hook_optimizer_step(model, optimizer)
 ```yaml
 quantization:
   quantization_plan:
+    quant_recipe: w4a16
     block_size: 32
     converters:
       - quantize.linear.w4a16
@@ -127,9 +128,18 @@ W4A8 的 `w4a8_moe_filter` 按完整专家模块名匹配，
 
 ## 转换器与计算入口
 
+`apply_quantization_plan`在Linear和MoE各自的Rowwise、Blockwise分支中直接调用
+`quantize_`，传入对应的配置和模块筛选函数。Rowwise和Blockwise要求输入与输出维度分别为16和128的倍数，Blockwise仅转换无偏置的Linear。Rowwise Linear默认将scale取整到2的幂，可通过`extra_args.round_scales_to_power_of_2: false`关闭。
+
+普通FP8训练须设置非空的`quant_recipe`，否则框架会跳过转换并保留BF16。各模块使用Rowwise还是Blockwise由对应的转换器决定。
+
+FP8专家执行Grouped GEMM时，torchao-ascend根据输入张量所在的设备和NPU可用性自动选择后端。
+
 | converters配置 | torchao-ascend配置类 | 文件 |
 |---|---|---|
 | `quantize.linear.mx` / `quantize.moe.mx` | `MXFP8LinearConfig` / `MXFP8GMMConfig` | `features/training/mxfp8/config.py` |
+| `quantize.linear.fp8_rowwise` / `quantize.linear.fp8_blockwise` | `FP8LinearConfig` | `features/training/fp8/config.py` |
+| `quantize.moe.fp8_rowwise` / `quantize.moe.fp8_blockwise` | `FP8GMMConfig` | `features/training/fp8/config.py` |
 | `quantize.linear.w8a16` / `quantize.moe.w8a16` | `MXFP8LinearQATConfig` / `MXFP8GMMQATConfig`（`weight_only=True`） | `features/qat/mxfp8_qat/config.py` |
 | `quantize.linear.w4a16` / `quantize.moe.w4a16` | `W4A16LinearConfig` / `W4A16GMMConfig` | `features/qat/w4a16/config.py` |
 | `quantize.moe.w4a8` | `W4A8QATConfig` | `features/qat/w4a8/config.py` |

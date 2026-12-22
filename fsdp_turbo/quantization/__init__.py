@@ -106,6 +106,7 @@ except ImportError:
 
 from fsdp_turbo.fsdp_turbo_config import QuantizeConfig
 from fsdp_turbo.quantization.cache import cached_weight_quant, clear_weight_cache, hook_optimizer_step
+from fsdp_turbo.quantization.fp8 import get_fp8_linear_config_and_filter, get_fp8_moe_config_and_filter
 
 if TYPE_CHECKING:
     from fsdp_turbo.fsdp_turbo_config import EPPlanConfig
@@ -344,6 +345,18 @@ def apply_quantization_plan(
                 config.quant_mode = "jit_quant"
                 config.enable_fsdp_low_precision_all_gather = False
             quantize_(model, config, filter_fn=mxfp8_moe_filter_fn(config))
+        elif name == "quantize.linear.fp8_rowwise":
+            config, filter_fn = get_fp8_linear_config_and_filter(plan, "rowwise")
+            quantize_(model, config, filter_fn=filter_fn)
+        elif name == "quantize.linear.fp8_blockwise":
+            config, filter_fn = get_fp8_linear_config_and_filter(plan, "blockwise")
+            quantize_(model, config, filter_fn=filter_fn)
+        elif name == "quantize.moe.fp8_rowwise":
+            config, filter_fn = get_fp8_moe_config_and_filter(plan, "rowwise")
+            quantize_(model, config, filter_fn=filter_fn)
+        elif name == "quantize.moe.fp8_blockwise":
+            config, filter_fn = get_fp8_moe_config_and_filter(plan, "blockwise")
+            quantize_(model, config, filter_fn=filter_fn)
         elif name == "quantize.linear.w8a16":
             config = MXFP8LinearQATConfig(
                 block_size=plan.block_size,
