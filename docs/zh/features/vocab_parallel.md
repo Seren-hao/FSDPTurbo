@@ -24,7 +24,7 @@ distributed:
 |---|---|
 | `vocab_parallel_size` | 词表并行度，嵌入表按词表维切分到VP组 |
 | `vocab_fully_shard_parallel_size` | 词表FSDP2（V-FSDP）并行度，对VP分片进一步全分片；不设置时自动按`world_size // (vocab_parallel_size × vocab_data_parallel_size)`计算 |
-| `vocab_data_parallel_size` | 词表数据并行度 |
+| `vocab_data_parallel_size` | 词表数据并行度，int类型，可选，默认`1`，无单位；取值范围为正整数；与`vocab_parallel_size`、`vocab_fully_shard_parallel_size`共同构成进程网格，三者乘积须等于进程总数，省略V-FSDP时`vocab_data_parallel_size × vocab_parallel_size`须为正且能整除进程总数 |
 | `vp_plan.apply_modules` | 应用VP的模块列表，支持`model.language_model.layers.{*}`通配符，匹配目标必须是`nn.Embedding` |
 | `vp_plan.apply_vfsdp_modules` | 应用V-FSDP的模块列表，默认与`apply_modules`相同 |
 | `vp_plan.gradient_divide_factor` | 回传All-to-All的梯度除法因子，默认`WORLD_SIZE`（与FSDP对稠密参数的梯度平均语义一致） |

@@ -20,23 +20,23 @@ distributed:
 
 ## 参数说明
 
-| 参数 | 说明 |
-|---|---|
-| `expert_parallel_size` | 专家并行度，将experts模块按专家维切分到EP组 |
-| `expert_fully_shard_parallel_size` | 专家FSDP2（EFSDP）并行度，对专家参数进一步全分片 |
-| `ep_plan.apply_modules` | 应用EP的模块列表，支持`model.language_model.layers.{*}.mlp.experts`通配符 |
-| `ep_plan.dispatcher` | 专家计算dispatcher，见下表 |
-| `ep_plan.fixed_router` | 是否使用固定路由，bool类型，默认值为`false`，仅在`expert_parallel_size > 1`时生效 |
-| `ep_plan.apply_efsdp_modules` | 应用EFSDP的模块列表，要求`expert_parallel_size > 1`；未显式配置时自动取`apply_modules`中以`.experts`结尾的项 |
-| `ep_plan.gradient_divide_factor` | 专家梯度除法因子（特殊并行组合下需手动指定） |
-| `ep_plan.moonep_config` | `dispatcher: moonep` 时的通信、显存与静态形状调优（`MoonEPConfig`），见 [MoonEP dispatcher](#moonep-dispatcher) |
-| `ep_plan.use_fused_ops` | 使能昇腾融合算子：GEMM、Permute、Unpermute、SwiGLU |
-| `ep_plan.use_swiglu` | 激活函数是否使用SwiGLU |
-| `ep_plan.moe_chunk_size` | 使能chunkmoe时，token所需要chunk成的size，和moe_num_chunks二选一 |
-| `ep_plan.moe_num_chunks` | 使能chunkmoe时，token所需要chunk成的份数，和moe_chunk_size二选一 |
-| `ep_plan.chunk_moe_recompute` | 使能chunkmoe时，是否使能experts部分的重计算 |
-| `ep_plan.enable_ep_balance` | 是否使能EP负载均衡，当前只适用于all2all和allgather dispatcher |
-| `ep_plan.max_dup_experts_num` | 使能EP负载均衡时，每个ep rank上的冗余专家数 |
+| 参数 | 类型 | 是否必填 | 默认值 | 取值范围/约束 | 说明 |
+|---|---|---|---|---|---|
+| `expert_parallel_size` | int | 可选 | `1` | 正整数；专家总数须能被其整除（EP初始化时断言）；与`expert_fully_shard_parallel_size`的乘积须整除进程总数 | 专家并行度，将experts模块按专家维切分到EP组；大于1时启用EP |
+| `expert_fully_shard_parallel_size` | int | 可选 | `1` | 正整数；与`expert_parallel_size`的乘积须整除进程总数；`dispatcher: moonep`时为`1`须留空`ep_plan.apply_efsdp_modules`、大于`1`须非空 | 专家FSDP2（EFSDP）并行度，对专家参数进一步全分片 |
+| `ep_plan.apply_modules` | 字符串列表 | 启用EP时必填 | `[]` | 模块名模式列表，支持`model.language_model.layers.{*}.mlp.experts`通配符；`dispatcher: mega_moe`强制非空 | 应用EP的模块列表 |
+| `ep_plan.dispatcher` | 字符串或callable | 可选 | `all2all` | 取值见下表；不支持的名称在`FSDPTurboConfig`初始化时抛出`ValueError` | 专家计算dispatcher |
+| `ep_plan.fixed_router` | bool | 可选 | `false` | `true` / `false`；仅在`expert_parallel_size > 1`时生效 | 是否使用固定路由 |
+| `ep_plan.apply_efsdp_modules` | 字符串列表 | 可选 | `[]` | 要求`expert_parallel_size > 1`（EP=1时仅告警、不生效）；`dispatcher: moonep`时EFSDP为`1`须留空、EFSDP大于`1`须非空 | 应用EFSDP的模块列表；未显式配置时自动取`apply_modules`中以`.experts`结尾的项 |
+| `ep_plan.gradient_divide_factor` | float | 可选 | `null` | 未配置时由校验期按`expert_parallel_size × expert_fully_shard_parallel_size × edp`计算 | 专家梯度除法因子（特殊并行组合下需手动指定） |
+| `ep_plan.moonep_config` | `MoonEPConfig` | 可选 | `null` | `dispatcher: moonep`时未配置会自动补齐默认对象；字段见[MoonEP dispatcher](#moonep-dispatcher) | `dispatcher: moonep`时的通信、显存与静态形状调优 |
+| `ep_plan.use_fused_ops` | bool | 可选 | `true` | `true` / `false` | 使能昇腾融合算子：GEMM、Permute、Unpermute、SwiGLU |
+| `ep_plan.use_swiglu` | bool | 可选 | `true` | `true` / `false` | 激活函数是否使用SwiGLU |
+| `ep_plan.moe_chunk_size` | int | 可选 | `0` | `0`表示不切分（整段token为一个chunk）；与`moe_num_chunks`二选一，两者同时大于0时`moe_num_chunks`优先并告警 | 使能chunkmoe时，token所需要chunk成的size |
+| `ep_plan.moe_num_chunks` | int | 可选 | `0` | `0`表示不切分；与`moe_chunk_size`二选一，两者同时大于0时本项优先并告警 | 使能chunkmoe时，token所需要chunk成的份数 |
+| `ep_plan.chunk_moe_recompute` | bool | 可选 | `false` | `true` / `false`；仅在使能chunkmoe时生效 | 是否使能experts部分的重计算 |
+| `ep_plan.enable_ep_balance` | bool | 可选 | `false` | 仅支持`all2all`与`allgather` dispatcher，其他取值在配置构造时报错 | 是否使能EP负载均衡 |
+| `ep_plan.max_dup_experts_num` | int | 可选 | `2` | 整数且`≥0`（负值在配置构造时报错）；仅`enable_ep_balance`开启时生效 | 使能EP负载均衡时，每个ep rank上的冗余专家数 |
 
 ## Dispatcher类型
 
@@ -49,7 +49,7 @@ distributed:
 | `chunkmoe` | chunkmoe调度实现 |
 | `custom_ep_forward_eager` | 自定义EP forward（eager语义），模型需实现`ep_forward_eager`接口 |
 | `custom_ep_forward_fused` | 自定义EP forward（fused语义），模型需实现`ep_forward_fused`接口 |
-| `moonep` | 基于对称内存的EP后端（BF16），要求`expert_parallel_size > 1`且`expert_fully_shard_parallel_size: 1`，详见 [MoonEP dispatcher](#moonep-dispatcher) |
+| `moonep` | 基于对称内存的EP后端（BF16），要求`expert_parallel_size > 1`，详见 [MoonEP dispatcher](#moonep-dispatcher) |
 | `mega_moe` | 基于DeepEP的MegaMoE BF16融合专家训练后端（未融合MoonEP），配置及约束见[MegaMoE](#megamoe) |
 
 ## 自定义EP forward
@@ -58,11 +58,26 @@ distributed:
 
 ```python
 def ep_forward_eager(self, hidden_states, top_k_index, top_k_weights, *, ep_group, fixed_router):
+    """Run the expert computation with eager semantics.
+
+    Args:
+        hidden_states: Expert inputs, passed through as the model provides them.
+        top_k_index: Expert indices selected by the router.
+        top_k_weights: Routing weights of the selected experts.
+        ep_group: Expert parallel process group.
+        fixed_router: Value of ep_plan.fixed_router.
+
+    Returns:
+        The experts module output; FSDPTurbo uses it as the forward result.
+    """
     ...
 
 def ep_forward_fused(self, hidden_states, top_k_index, top_k_weights, *, ep_group, fixed_router):
+    """Same signature as ep_forward_eager, with fused-operator semantics."""
     ...
 ```
+
+自定义方法在专家模块forward中被调用，替代内置experts forward：输入按模型原样传入，FSDPTurbo不做reshape、top_k归一化与固定路由改写，返回值直接作为该模块的forward输出。量化专家还会额外收到`dispatch_preprocess_fn`、`alltoall_dispatch_fn`、`alltoall_combine_fn`与`fixed_router_fn`四个关键字参数。
 
 普通GLU/SwiGLU结构的MoE模型使用内置 `all2all` / `allgather` / `chunkmoe` / `mc2` / `domino` dispatcher。
 通信调度方式与融合算子开关分开配置：`dispatcher` 默认是 `all2all`，`use_fused_ops` 默认是 `true`。
@@ -79,7 +94,7 @@ def ep_forward_fused(self, hidden_states, top_k_index, top_k_weights, *, ep_grou
 **约束（`FSDPTurboConfig` 校验期强制）：**
 
 - `expert_parallel_size > 1`，且专家总数能被 EP 并行度整除。
-- `expert_fully_shard_parallel_size: 1`（MoonEP 自己持有专家权重，不能与 EFSDP 叠加），`ep_plan.apply_efsdp_modules` 须留空。
+- `expert_fully_shard_parallel_size`为`1`时MoonEP自己持有专家权重，`ep_plan.apply_efsdp_modules`须留空；大于`1`时专家分片由EFSDP持有、MoonEP维护池化镜像，`ep_plan.apply_efsdp_modules`须非空。
 - 专家权重为 BF16 稠密 `nn.Parameter`，两个矩阵维度均为 128 的倍数；与 MoE 量化（`quantize.moe.*` 转换器、`quant_gmm`）互斥。
 - CUDA 后端要求 EP 组同机且支持 NVLink/NVSwitch 多播，依赖 `moonep==0.0.1`；昇腾后端依赖 `npu_patch` 包（同一个 `moonep` 发行包按昇腾后端构建时提供）。
 

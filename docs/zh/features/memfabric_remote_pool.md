@@ -224,25 +224,27 @@ optimizer:
   lr: 3.0e-4
 ```
 
-| 参数 | 说明 |
-|---|---|
-| `dram_pool.enabled` | 远端内存池总开关 |
-| `dram_pool.backend` | `bigmemory`（远端ralloc）；`local`表示不使用远端池，需与`enabled=false`搭配 |
-| `dram_pool.store_url` | 控制面config store地址，与Memfabric`server`及`contributor`一致 |
-| `dram_pool.world_size` | 全world成员数（training + contributor），须与contributor `--world`一致；窗口容量上限，成员经dynamic world动态加入/退出 |
-| `dram_pool.device_id` | 池绑定的逻辑设备号，`0`（默认）表示自动取本进程`LOCAL_RANK` |
-| `dram_pool.max_dram_size` | 单个contributor提供的DRAM容量（也是单rank可预留的最大窗口），必须大于等于per-rank窗口 |
-| `dram_pool.max_hbm_size` | HBM元数据窗口大小，单位字节，需2MB对齐；默认`0`表示不使用；`async_copy=true`且`data_op_type=DEVICE_RDMA`时该值会自动取1GiB |
-| `dram_pool.total_alloc_size` | 所有训练rank的DRAM池总量，各rank均分为`total_alloc_size // LOCAL_WORLD_SIZE` |
-| `dram_pool.region.*` | 按业务切分子窗口，key仅为`activation` / `optimizer`，`size`为世界总量；per-rank子窗口按`size // LOCAL_WORLD_SIZE`向下2MB对齐 |
-| `dram_pool.data_op_type` | 数据操作类型：`HOST_RDMA` / `HOST_TCP` / `HOST_URMA` / `HOST_SHM` / `SDMA` / `DEVICE_RDMA` |
-| `dram_pool.nic` | `DEVICE_RDMA`需要的设备NIC端口，`tcp://<ip>:<port>` |
-| `dram_pool.enable_56bits_gva` | 大地址空间开关（总地址空间`>32TB`时置`true`）；`HOST_URMA`必须为`true` |
-| `dram_pool.register_buffers` | 同步路径：搬运前是否调用ralloc register预注册本地buffer；异步路径始终注册端点 |
-| `dram_pool.batch_copy` | 同步路径：多块是否用`copy_data_batch`聚合（vs逐个copy）；异步路径始终用`device_copy_batch` |
-| `dram_pool.async_copy` | 是否使用异步`device_copy_batch`（默认`true`）；仅在`data_op_type=DEVICE_RDMA`时可用 |
-| `memory.swap_backend` | 激活值卸载后端，`bigmemory`或`local` |
-| `optimizer.backend` | 优化器状态卸载后端，`bigmemory`或`local` |
+下表的必填性在`dram_pool.enabled=true`时由配置校验强制；`enabled=false`时`dram_pool`各项不做校验。
+
+| 参数 | 类型 | 是否必填 | 取值范围/单位 | 默认值 | 说明 |
+|---|---|---|---|---|---|
+| `dram_pool.enabled` | bool | 可选 | `true` / `false` | `false` | 远端内存池总开关 |
+| `dram_pool.backend` | 字符串枚举 | 可选 | `bigmemory` / `local` | `local` | `bigmemory`（远端ralloc）；`local`表示不使用远端池，需与`enabled=false`搭配 |
+| `dram_pool.store_url` | 字符串 | `backend=bigmemory`时必填 | `tcp://<ip>:<port>` | `""` | 控制面config store地址，与Memfabric`server`及`contributor`一致 |
+| `dram_pool.world_size` | int | 可选 | 正整数，须与contributor `--world`一致 | `1` | 全world成员数（training + contributor）；窗口容量上限，成员经dynamic world动态加入/退出 |
+| `dram_pool.device_id` | int | 可选 | 逻辑设备号，`0`表示自动取本进程`LOCAL_RANK` | `0` | 池绑定的逻辑设备号 |
+| `dram_pool.max_dram_size` | int | `backend=bigmemory`时必填 | 单位字节，`>0`且2MB对齐 | `0` | 单个contributor提供的DRAM容量（也是单rank可预留的最大窗口），必须大于等于per-rank窗口 |
+| `dram_pool.max_hbm_size` | int | 可选 | 单位字节，`>0`时需2MB对齐 | `0` | HBM元数据窗口大小；`0`表示不使用，`async_copy=true`且`data_op_type=DEVICE_RDMA`时该值会自动取1GiB |
+| `dram_pool.total_alloc_size` | int | `backend=bigmemory`时必填 | 单位字节，`>0`且2MB对齐 | `0` | 所有训练rank的DRAM池总量，各rank均分为`total_alloc_size // LOCAL_WORLD_SIZE` |
+| `dram_pool.region.*` | 映射（key为字符串，值为`{size: int}`） | 可选 | key仅为`activation` / `optimizer`；`size`为世界总量，单位字节，需`>0`且2MB对齐 | `{}` | 按业务切分子窗口；per-rank子窗口按`size // LOCAL_WORLD_SIZE`向下2MB对齐 |
+| `dram_pool.data_op_type` | 字符串枚举 | 可选 | `HOST_RDMA` / `HOST_TCP` / `HOST_URMA` / `HOST_SHM` / `SDMA` / `DEVICE_RDMA` | `HOST_RDMA` | 数据操作类型 |
+| `dram_pool.nic` | 字符串 | `data_op_type=DEVICE_RDMA`时必填 | `tcp://<ip>:<port>` | `""` | `DEVICE_RDMA`需要的设备NIC端口 |
+| `dram_pool.enable_56bits_gva` | bool | 可选 | `true` / `false`；`data_op_type=HOST_URMA`时必须为`true` | `false` | 大地址空间开关（总地址空间`>32TB`时置`true`） |
+| `dram_pool.register_buffers` | bool | 可选 | `true` / `false` | `true` | 同步路径：搬运前是否调用ralloc register预注册本地buffer；异步路径始终注册端点 |
+| `dram_pool.batch_copy` | bool | 可选 | `true` / `false` | `true` | 同步路径：多块是否用`copy_data_batch`聚合（vs逐个copy）；异步路径始终用`device_copy_batch` |
+| `dram_pool.async_copy` | bool | 可选 | `true` / `false`；仅`data_op_type=DEVICE_RDMA`可用 | `true` | 是否使用异步`device_copy_batch` |
+| `memory.swap_backend` | 字符串枚举 | 可选 | `bigmemory` / `local` | `local` | 激活值卸载后端 |
+| `optimizer.backend` | 字符串枚举 | 可选 | `bigmemory` / `local` | `local` | 优化器状态卸载后端 |
 
 ### 配置约束
 

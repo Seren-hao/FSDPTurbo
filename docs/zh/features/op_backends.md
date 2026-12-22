@@ -61,8 +61,10 @@ import torch
 from fsdp_turbo.ops import set_ops_backend_config
 from fsdp_turbo.ops.my_op import my_op
 
+# Pin my_op to the eager backend; an explicit backend disables fallback by default.
 set_ops_backend_config({"my_op": "eager"})
 x = torch.randn(2, 16, requires_grad=True)
+# The semantic entry dispatches to the configured backend; no backend argument is passed.
 y = my_op(x)
 y.sum().backward()
 ```

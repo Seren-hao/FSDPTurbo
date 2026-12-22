@@ -236,11 +236,13 @@ from fsdp_turbo.optimizer.muon.algorithm import zeropower_via_newtonschulz5_batc
 
 @register_muon_param_group
 class RowBlockParamGroup(MuonParamGroup):
+    # Re-plan when row_block changes; waves share one column width and move by row index.
     PLAN_OPTIONS = (*MuonParamGroup.PLAN_OPTIONS, "row_block")
     indexed_exchange = True
 
     @classmethod
     def match(cls, spec, options):
+        # Claim 2-D weights whose param group sets row_block.
         return bool(options.get("row_block")) and spec.param.ndim == 2
 
     def describe(self, specs):
@@ -249,6 +251,7 @@ class RowBlockParamGroup(MuonParamGroup):
             group, _ = self.shard_of(spec)
             rows, cols = spec.param.shape
             block, steps = self.options(spec.param_id)["row_block"], self.options(spec.param_id)["ns_steps"]
+            # One unit per fixed row block of the sharded matrix.
             units.extend(
                 ParamUnit(spec.param_id, block, cols, rows, steps, row0=row0, process_group=group)
                 for row0 in range(0, rows, block)
@@ -256,11 +259,13 @@ class RowBlockParamGroup(MuonParamGroup):
         return units
 
     def compute(self, matrices, steps, options):
+        # matrices is [count, rows, cols]; steps is the NS iteration count.
         return zeropower_via_newtonschulz5_batched(
             matrices, steps, options.hybrid_ns, options.gram_ns, options.gram_reset_steps
         )
 
     def effective_lr(self, param, options):
+        # Live param-group lr; the base class applies decoupled weight decay per write-back region.
         return options["lr"]
 ```
 

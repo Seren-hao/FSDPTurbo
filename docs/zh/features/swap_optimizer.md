@@ -42,12 +42,20 @@ optimizer:
 | `param_prefetch` | 可选，参与交换的参数预加载配置，缺省使用AdamWSwap内部默认（不提前加载） |
 | `prefetch_states_at_backward` | 可选，触发states提前回装的module名模式（backward pre-hook），缺省为`null`（仅在`step()`内回装） |
 | `swap_chunk_numel` | 块预算上限（numel），实际取`min(swap_chunk_numel, swap_numel // 2)`（ping-pong双缓冲）；碎参数聚成多参数块、状态拷贝合并下发，大参数独占一块；缺省`null`（4M numel） |
-| `resident_states_ratio` | 可选，半驻留比例：按numel升序收编最小参数，其states恒驻device、不建host副本、不参与交换与预取，降低碎参数场景的host调用次数；缺省`null`（关闭） |
-| `swap_prefetch_budget_ratio` | 可选，backward预取预算占触发点空闲显存的比例，其余留给后继backward的梯度/中间张量分配；触发点通常在视觉塔附近、空闲显存已显著低于峰值，缺省`null`（0.7） |
+| `resident_states_ratio` | 可选，float类型，取值范围`[0.0, 1.0]`，半驻留比例：按numel升序收编最小参数，其states恒驻device、不建host副本、不参与交换与预取，降低碎参数场景的host调用次数；缺省`null`（关闭）；大于0时与`fsdp_plan.cpu_offload`互斥，配置校验直接拒绝 |
+| `swap_prefetch_budget_ratio` | 可选，float类型，取值范围`(0.0, 1.0]`，backward预取预算占触发点空闲显存的比例，其余留给后继backward的梯度/中间张量分配；触发点通常在视觉塔附近、空闲显存已显著低于峰值，缺省`null`（0.7） |
 | `swap_prefetch_batches` | 可选，backward预取切分的子批数，每子批各记一个事件，`step()`只等待当前块消费到的子批事件；缺省`null`（8） |
 | `clip_grad_keep_on_device` | 可选，在cpu_offload和AdamWSwap同时开启时，clip_grad对梯度更新后保留梯度在device侧，缺省使用AdamWSwap内部默认（梯度在host侧） |
 
 `step()`内的默认回装曾与计算**串行**：H2D完成→fused adamw→D2H，逐param流水。由于优化器状态字节数约为参数的2~3倍，这段搬运在大模型上相当可观。现在H2D可通过backward预取提前（见[backward期states预取](#backward期states预取)），D2H则在专用`swap_to_host_stream`上**异步**执行（见[异步D2H](#异步d2hrecord_stream模式)），两者都不再串行阻塞step。
+
+## 版本说明
+
+- `optimizer_type: "AdamWSwap"`自26.2.0起提供。
+- `optimizer.backend: "bigmemory"`（远端DRAM池）与顶层`dram_pool`配置段自26.3.0起提供；`config.yaml`不含`dram_pool`段时按默认`enabled: false`处理，不启用远端池。
+- 26.3.0同时新增`param_prefetch`、`clip_grad_keep_on_device`、`prefetch_states_at_backward`、`swap_chunk_numel`、`resident_states_ratio`、`swap_prefetch_budget_ratio`、`swap_prefetch_batches`，缺省时沿用`AdamWSwap`实现默认值。
+- 升级兼容：26.2.0的`optimizer`段配置键在26.3.0全部保留且默认值不变，26.2.0的`config.yaml`无需改动即可在26.3.0运行；顶层未识别的配置键只打印告警，不会报错。
+- 使用`bigmemory`时须同时新增`dram_pool`配置段并置`dram_pool.enabled: true`；只设`optimizer.backend: "bigmemory"`而不启用`dram_pool`会被配置校验拒绝。
 
 ## backward期states预取
 

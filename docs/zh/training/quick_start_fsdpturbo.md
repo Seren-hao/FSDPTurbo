@@ -269,20 +269,20 @@ cd ..
 
 **表1** 训练配置参数说明
 
-| 参数名 | 说明 | 配置示例                          |
-|---|---|-------------------------------|
-| `model_name_or_path` | HuggingFace权重目录路径，替换为实际模型路径 | `./model_from_hf/qwen3_5_hf/` |
-| `dataset_path` | 训练数据集路径，支持本地文件或HuggingFace数据集名 | `./data/multimodal_data.json` |
-| `text_column` / `conversation_column` | 文本列名 / 对话列名 | `text` / `messages`           |
-| `max_seq_length` | 训练序列最大长度 | `4096`                        |
-| `fully_shard_parallel_size` | FSDP2全分片数据并行大小 | `16`                          |
-| `tensor_parallel_size` | 张量并行大小 | `1`                           |
-| `ulysses_parallel_size` | Ulysses上下文并行大小 | `1`                           |
-| `expert_parallel_size` | 专家并行大小（Dense模型配置为`1`） | `1`                           |
-| `recompute` | 是否启用激活重计算，以计算开销换取显存空间 | `true`                        |
-| `batch_size` | 单卡训练批处理大小 | `1`                           |
-| `gradient_accumulation_steps` | 梯度累积步数 | `1`                           |
-| `max_steps` | 最大训练步数 | `2000`                        |
+| 参数名 | 类型 | 是否必填 | 说明 | 取值范围/约束 | 配置示例 |
+|---|---|---|---|---|---|
+| `model_name_or_path` | str | 条件必填 | HuggingFace权重目录路径，替换为实际模型路径 | 默认`""`；`load_pretrained_weights: true`时必须非空，否则配置构造报错 | `./model_from_hf/qwen3_5_hf/` |
+| `dataset_path` | str | 可选 | 训练数据集路径，支持本地文件或HuggingFace数据集名 | 默认`""`；配置校验不检查该项，训练时须指向实际数据集 | `./data/multimodal_data.json` |
+| `text_column` / `conversation_column` | str | 可选 | 文本列名 / 对话列名 | 默认`text` / `messages`；`is_multimodal: true`时`conversation_column`必须非空 | `text` / `messages` |
+| `max_seq_length` | int | 可选 | 训练序列最大长度 | 默认`4096`，必须为正整数；KV-AllGather上下文并行下须能被`2 × kv_allgather_parallel_size × ulysses_parallel_size`整除 | `4096` |
+| `fully_shard_parallel_size` | int | 可选 | FSDP2全分片数据并行大小 | 默认`1`，正整数；各并行度乘积须整除进程总数（`WORLD_SIZE`），否则进程网格初始化报错 | `16` |
+| `tensor_parallel_size` | int | 可选 | 张量并行大小 | 默认`1`；KDA状态上下文并行（`kcp_parallel_size > 1`或hybrid CP）下必须为`1` | `1` |
+| `ulysses_parallel_size` | int | 可选 | Ulysses上下文并行大小 | 默认`1`；packed-TND（`sfa_layout: TND`）上下文并行下必须为`1` | `1` |
+| `expert_parallel_size` | int | 可选 | 专家并行大小（Dense模型配置为`1`） | 默认`1`，正整数；大于`1`时须配置`ep_plan.apply_modules` | `1` |
+| `recompute` | bool | 可选 | 是否启用激活重计算，以计算开销换取显存空间 | 默认`false`；与`memory.uam`互斥，配置校验直接拒绝同时开启 | `true` |
+| `batch_size` | int | 可选 | 单卡训练批处理大小 | 默认`1`；`balance_sample_lengths: true`时须为大于`1`的整数；packed-TND、KV-AllGather与KDA状态上下文并行下必须为`1` | `1` |
+| `gradient_accumulation_steps` | int | 可选 | 梯度累积步数 | 默认`1`，正整数 | `1` |
+| `max_steps` | int | 可选 | 最大训练步数 | 默认`-1`，即不按步数截断，由数据集批次数、`num_train_epochs`与`gradient_accumulation_steps`推导总步数 | `2000` |
 
 ## MoE模型训练
 

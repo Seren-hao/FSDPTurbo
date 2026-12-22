@@ -34,7 +34,7 @@ NNODES=2 GPUS_PER_NODE=16 MASTER_ADDR=10.0.0.1 MASTER_PORT=29500 bash run.sh
 | `SKIP_MOE_PAD_TOKENS` | 默认`0`。设为`1`时，EP跳过`seq_mask == 0`的token，调用方必须传入`seq_mask`。在配置校验和EP初始化前设置，运行期间保持不变。MegaMoE要求设为`0` |
 | `DEEPEP_SHMEM_ENDPOINT` | MegaMoE通常无需手动设置，使用`ep_plan.mega_moe_endpoint`配置；预设值应与解析后的端点一致。见[专家并行](./expert_parallel.md#megamoe) |
 
-Kimi 路由诊断已迁到 `ep_plan.router_debug`（`apply_custom_router`、`target_max_vio`、`router_mode`、`record_load_balance`），默认关闭。见[专家并行](./expert_parallel.md)。
+Kimi路由诊断自26.3.0起由`ep_plan.router_debug`提供（`apply_custom_router`、`target_max_vio`、`router_mode`、`record_load_balance`），默认关闭；26.2.0及更早版本未提供对应的环境变量，升级无需修改启动脚本。见[专家并行](./expert_parallel.md)。
 
 > [!NOTE]
 >

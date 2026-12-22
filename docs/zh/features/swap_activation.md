@@ -29,6 +29,8 @@ memory:
 | `swap_backend` | 卸载后端：`local`（默认，pinned CPU 内存）或 `bigmemory`（远端 DRAM 池，需同时配置顶层的 `dram_pool`） |
 | `swap_activation_plan.apply_modules` | 应用交换的模块列表，支持`model.layers.{*}`层级通配符。开启交换时该列表不能为空，否则启动报错 |
 | `swap_activation_plan.impl` | `legacy`使用上述`TensorSwapManager`，默认值为`legacy`；`stash`通过autograd保存张量的钩子接入共享交换缓存 |
+| `swap_plan.capacity_mb` | 共享交换缓存的HBM容量预算，float类型，单位MiB，默认`1024.0`；小于0表示不做容量管理（直通、不驱逐），等于0表示每次保存后立即驱逐且计算流等待交换流（确定性、无重叠），大于0表示异步容量管理 |
+| `swap_plan.keep_rate` | 软阈值保留比例，float类型，取值范围`[0.0, 1.0]`，默认`0.0`；软阈值为`capacity_mb × keep_rate`，超过后开始主动驱逐；`0`表示保存后立即换出，`1`表示保留满额容量预算、仅在物理超容量时驱逐 |
 | `swap_plan.eviction_policy` | 共享缓存的驱逐策略：`fifo`（默认）、`belady`或`size_order`；`size_order`优先换出较大的payload，相同大小按保存顺序选择 |
 
 配置后由`FSDPTurbo`初始化流程自动应用，无需额外代码。选择`bigmemory`时，`dram_pool`的连接参数、`region.activation`容量与异步搬运细节见[远端内存池（Memfabric）卸载](./memfabric_remote_pool.md)。

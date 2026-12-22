@@ -50,7 +50,31 @@ build_model_converter(quantization_plan).convert(model)
 
 权重类型和重计算API由torchao-ascend提供，公开入口返回原始类、枚举与函数，
 保持`isinstance()`判断和阶段标记一致。缓存API直接导出`cache.py`中的实现，
-与FSDPTurbo内部共享同一份缓存状态。上层项目必须同步迁移导入路径。
+与FSDPTurbo内部共享同一份缓存状态。上层项目必须同步迁移导入路径，新旧路径对照如下：
+
+| 旧导入路径 | 新导入路径 |
+|---|---|
+| `fsdp_turbo.quantization.converter.model_converter`的`ModelConvertersContainer`、`build_model_converter` | `fsdp_turbo.quantization` |
+| `fsdp_turbo.quantization.core.pre_quant_weight`的`PreQuantWeight` | `fsdp_turbo.quantization` |
+| `fsdp_turbo.quantization.core.post_quant_weight`的`PostQuantWeight` | `fsdp_turbo.quantization` |
+| `fsdp_turbo.quantization.core.recompute_phase`的`MXFP8WeightPhase`、`ensure_mxfp8_backward_phase`、`mark_module_for_recompute`、`mxfp8_recompute_context`、`register_recompute_aware_group`、`resolve_live_post_quant_weight`、`select_recompute_aware_phase` | `fsdp_turbo.quantization` |
+| `fsdp_turbo.quantization.mx_formats.mx_gmm`的`mx_quant_group_gemm` | `fsdp_turbo.quantization.mx_group_gemm` |
+| `fsdp_turbo.quantization.cache`的`cached_weight_quant`、`clear_weight_cache`、`hook_optimizer_step` | 路径不变，也可从`fsdp_turbo.quantization`导入 |
+| `fsdp_turbo.quantization.converter.model_converter`的`ModelConverter`、`register_model_converter` | 已删除，转换由torchao-ascend注册的处理函数完成，不再维护转换器注册表 |
+| `fsdp_turbo.quantization.converter.mx_linear_converter`、`converter.mx_moe_converter`、`mx_formats.mx_linear`、`qat.w4a16`、`qat.w8a16`、`quantize`、`utils`、`mxfp4_config`、`mxfp8_config` | 已删除，改用`fsdp_turbo.quantization`的`apply_quantization_plan`、`get_mxfp8linear_config`与torchao配置类 |
+
+迁移前后的导入方式对比：
+
+```python
+# Before: internal modules of the legacy quantization stack.
+from fsdp_turbo.quantization.converter.model_converter import build_model_converter
+from fsdp_turbo.quantization.core.recompute_phase import ensure_mxfp8_backward_phase
+from fsdp_turbo.quantization.mx_formats.mx_gmm import mx_quant_group_gemm
+
+# After: the package entry points.
+from fsdp_turbo.quantization import build_model_converter, ensure_mxfp8_backward_phase
+from fsdp_turbo.quantization.mx_group_gemm import mx_quant_group_gemm
+```
 
 分组矩阵乘法入口移动到`fsdp_turbo/quantization/mx_group_gemm.py::mx_quant_group_gemm`：
 

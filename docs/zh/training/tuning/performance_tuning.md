@@ -32,7 +32,7 @@ router权重置零，top-k路由退化到固定专家集合，导致专家并行
 
 | 手段 | 配置项 | 说明 |
 |---|---|---|
-| 前向预取 | `fsdp_plan.num_to_forward_prefetch` | 前向时提前AllGather后续N层参数，隐藏通信延迟。建议从1开始递增测试。 |
+| 前向预取 | `fsdp_plan.num_to_forward_prefetch` | int类型，可选，默认`0`（不预取），取值范围为非负整数；开启`prefetch_wait_a2a`且未开启`backward_prefetch_on_moe_input`时要求大于`0`。前向时提前AllGather后续N层参数，隐藏通信延迟。建议从1开始递增测试。 |
 | 反向预取 | `fsdp_plan.num_to_backward_prefetch` | 反向时提前预取参数，与反向计算重叠。 |
 | 细粒度通信调度 | `fsdp_plan.hook_modules` | 指定通信挂钩模块（如`model.layers.{*}`），实现逐层通信调度。 |
 | 自定义FSDP2实现 | `fsdp_plan.fsdp_implementation: custom` | 使用FSDPTurbo自定义FSDP2路径，提供更细的多流通信调度能力。 |
