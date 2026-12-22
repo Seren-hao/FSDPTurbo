@@ -23,6 +23,7 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 from torch.nn import functional as F
+from transformers import initialization as init
 from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
 from transformers.models.glm_moe_dsa import modeling_glm_moe_dsa as hf
 from transformers.models.glm_moe_dsa.configuration_glm_moe_dsa import GlmMoeDsaConfig
@@ -302,6 +303,19 @@ class Glm53Model(hf.GlmMoeDsaModel):
         )
         self.norm = Glm53RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.rotary_emb = Glm53RotaryEmbedding(config)
+
+    @torch.no_grad()
+    def _init_weights(self, module: nn.Module) -> None:
+        """Initialize converted experts here because Transformers dispatches to the nested backbone."""
+        if (
+            not isinstance(module, _HFExperts)
+            and isinstance(getattr(module, "gate_up_proj", None), nn.Parameter)
+            and isinstance(getattr(module, "down_proj", None), nn.Parameter)
+        ):
+            init.normal_(module.gate_up_proj, std=self.config.initializer_range)
+            init.normal_(module.down_proj, std=self.config.initializer_range)
+        else:
+            super()._init_weights(module)
 
     def forward(
         self,
