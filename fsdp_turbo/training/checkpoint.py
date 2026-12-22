@@ -31,9 +31,18 @@ from fsdp_turbo.training.dataset.length_balanced_sampler import LengthBalancedDi
 from fsdp_turbo.utils.log import print_rank
 
 if TYPE_CHECKING:
+    from typing import Protocol
+
     from torch.utils.data import DataLoader
 
     from fsdp_turbo.fsdp_turbo_config import DataConfig
+
+    class _CheckpointState(Protocol):
+        def state_dict(self) -> dict: ...
+
+    class _DcpOptimizer(Protocol):
+        def dcp_state_dict(self, model: torch.nn.Module) -> dict: ...
+
 
 logger = logging.getLogger(__name__)
 
@@ -315,24 +324,32 @@ class Checkpointer:
 
     def save(
         self,
-        model,
-        optimizer,
-        scheduler,
-        global_step,
-        data_cfg=None,
-        dataloader=None,
-        consumed_samples=0,
-    ):
-        """Save training checkpoint.
+        model: torch.nn.Module | None,
+        optimizer: _CheckpointState | _DcpOptimizer | None,
+        scheduler: _CheckpointState | None,
+        global_step: int,
+        data_cfg: DataConfig | None = None,
+        dataloader: DataLoader | None = None,
+        consumed_samples: int = 0,
+    ) -> None:
+        """Save training state and the local sample count at the given optimizer step.
 
-        When DCP is available, every rank participates in the save
-        (each writes its own shard).  All state is wrapped in a
-        ``Stateful`` object and saved in a single ``dcp.save`` call.
+        With DCP, all ranks must call save at the same step with a shared
+        output directory. Rank 0 broadcasts the timestamp so all shards
+        belong to a single checkpoint.
 
-        When DCP is not available, falls back to rank-0-only
-        ``torch.save``.
+        Without DCP, only rank 0 writes via ``torch.save``.
+
+        Raises:
+            RuntimeError: If the optimizer implements ``dcp_state_dict``
+                but DCP is unavailable.
         """
         current_time = datetime.now().strftime("%Y%m%d-%H%M%S")
+        if _HAS_DCP and torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+            # All shards must use the same directory even across a second boundary.
+            timestamps = [current_time]
+            torch.distributed.broadcast_object_list(timestamps, src=0)
+            current_time = timestamps[0]
         ckpt_dir = os.path.join(self.output_dir, f"{current_time}-checkpoint-{global_step}")
         os.makedirs(ckpt_dir, exist_ok=True)
 

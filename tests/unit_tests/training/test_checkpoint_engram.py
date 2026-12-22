@@ -18,7 +18,8 @@ the generic model conversion cannot walk, so model-only saves and loads must kee
 routing the table through the Engram optimizer hooks.
 """
 
-from unittest.mock import Mock
+from datetime import datetime
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -233,8 +234,11 @@ def _check_two_owner_restore(rank, rendezvous, root):
             model.table.weight[0].fill_(rank + 4)
         expected = model.table.weight.detach().clone()
         ckpt = Checkpointer(str(root), save_optim=True, load_optim=False)
-        # Give both writers the same directory, independent of wall-clock timestamps.
-        ckpt._save_dcp(str(root), model, optimizer, None, 1, None, None)
+        with patch("fsdp_turbo.training.checkpoint.datetime") as clock:
+            clock.now.return_value = datetime(2026, 1, 1, 0, 0, rank)
+            ckpt.save(model, optimizer, None, 1)
+        checkpoint_dir = _checkpoint_dir(root)
+        assert checkpoint_dir == str(root / "20260101-000000-checkpoint-1")
         with torch.no_grad():
             model.dense.weight.zero_()
             model.table.weight.zero_()
@@ -247,7 +251,7 @@ def _check_two_owner_restore(rank, rendezvous, root):
             betas=(0.9, 0.95),
             eps=1e-8,
         )
-        ckpt.load(str(root), model, fresh, None, strict=True)
+        ckpt.load(checkpoint_dir, model, fresh, None, strict=True)
         assert torch.equal(model.table.weight, expected)
         assert torch.all(model.dense.weight == 3)
         assert not fresh.sparse_optimizer.state and not fresh.dense_optimizer.state

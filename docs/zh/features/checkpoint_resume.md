@@ -30,6 +30,8 @@ checkpoint:
 
 FSDPTurbo使用PyTorch分布式Checkpoint（`torch.distributed.checkpoint`，简称DCP）格式保存权重，每个rank写入自己的参数分片。当DCP不可用时，自动回退到rank-0的`torch.save`/`torch.load`。
 
+多进程DCP保存时，rank0广播目录时间戳，所有rank将同一步的分片写入同一个`YYYYMMDD-HHMMSS-checkpoint-<step>`目录。请确保各rank的`output_dir`指向同一共享存储路径。
+
 保存的状态包括：
 
 - 模型参数（分片）
