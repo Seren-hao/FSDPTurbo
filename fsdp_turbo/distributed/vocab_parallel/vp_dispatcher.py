@@ -30,12 +30,14 @@ def _local_tensor(tensor: torch.Tensor) -> torch.Tensor:
     return tensor
 
 
-def _exchange_counts(send_counts: torch.Tensor, group: Optional[dist.ProcessGroup]) -> torch.Tensor:
-    if group is None or dist.get_world_size(group) == 1:
-        return send_counts
+def _exchange_counts(owners: torch.Tensor, vp_size: int, group: dist.ProcessGroup) -> tuple[list[int], list[int]]:
+    # Equality and reduction avoid the NPU integer histogram fallback to AI CPU.
+    owner_ids = torch.arange(vp_size, device=owners.device)
+    send_counts = (owners.unsqueeze(-1) == owner_ids).sum(dim=0).to(dtype=torch.int64)
     recv_counts = torch.empty_like(send_counts)
     dist.all_to_all_single(recv_counts, send_counts.contiguous(), group=group)
-    return recv_counts
+    send_counts, recv_counts = torch.stack((send_counts, recv_counts)).tolist()
+    return send_counts, recv_counts
 
 
 def vocab_parallel_embedding_forward(
@@ -51,6 +53,8 @@ def _prepare_lookup(
     module: torch.nn.Embedding,
     input_ids: torch.Tensor,
     vp_group: Optional[dist.ProcessGroup],
+    *,
+    prefetch: bool = False,
 ) -> Callable[[], torch.Tensor]:
     shape = input_ids.shape
     plan = getattr(module, "_vp_plan", None)
@@ -68,29 +72,25 @@ def _prepare_lookup(
         return rows.view(*shape, module.embedding_dim)
 
     vp_size = 1 if vp_group is None else dist.get_world_size(vp_group)
-    chunk_rows = (module.num_embeddings + vp_size - 1) // vp_size
     flat_ids = input_ids.reshape(-1).long()
-    owners = torch.div(flat_ids, chunk_rows, rounding_mode="floor")
-
-    # NPU integer argsort falls back to AI CPU. Owner ranks are exactly
-    # representable in float32 within this bound; vocabulary IDs stay int64.
-    # Ties may be reordered, but the inverse permutation restores input order.
-    sort_keys = owners
-    if owners.device.type == "npu" and vp_size <= 2**24:
-        sort_keys = owners.to(torch.float32)
-    permutation = torch.argsort(sort_keys)
-    sorted_owners = owners[permutation]
-    sorted_local_ids = flat_ids[permutation] - sorted_owners * chunk_rows
-
-    # NPU-safe owner histogram: bincount/histc/scatter_add_ fall back to AI
-    # CPU for integer inputs (and the AICPU ScatterElements kernel fails);
-    # an eq + sum reduction stays on AI cores.
-    owner_ids = torch.arange(vp_size, device=owners.device)
-    send_counts_tensor = (owners.unsqueeze(-1) == owner_ids).sum(dim=0).to(dtype=torch.int64)
-    recv_counts_tensor = _exchange_counts(send_counts_tensor, vp_group)
-    send_counts, recv_counts = torch.stack((send_counts_tensor, recv_counts_tensor)).tolist()
-
-    received_ids = alltoallv(sorted_local_ids, vp_group, send_counts, recv_counts)
+    permutation = None
+    if vp_size == 1:
+        received_ids = flat_ids
+        send_counts = recv_counts = [flat_ids.numel()]
+    else:
+        chunk_rows = (module.num_embeddings + vp_size - 1) // vp_size
+        owners = torch.div(flat_ids, chunk_rows, rounding_mode="floor")
+        local_ids = flat_ids - owners * chunk_rows
+        # Sorted unique IDs already group contiguous vocabulary windows by owner.
+        if inverse is None:
+            sort_keys = owners
+            # Float32 represents these ranks exactly and avoids NPU integer argsort on AI CPU.
+            if owners.device.type == "npu" and vp_size <= 2**24:
+                sort_keys = owners.to(torch.float32)
+            permutation = torch.argsort(sort_keys)
+            local_ids = local_ids[permutation]
+        send_counts, recv_counts = _exchange_counts(owners, vp_size, vp_group)
+        received_ids = alltoallv(local_ids, vp_group, send_counts, recv_counts)
     local_weight = _local_tensor(module.weight)
 
     local_padding_idx = None
@@ -99,10 +99,13 @@ def _prepare_lookup(
         if vocab_start <= module.padding_idx < module._vp_vocab_end_index:
             local_padding_idx = module.padding_idx - vocab_start
 
+    ready = None
     if plan is not None:
+        if prefetch and plan.prefetch_split and plan.async_offload and received_ids.device.type != "cpu":
+            ready = []
         # The lookup's autograd anchor is independent of the table weight.
         with torch.set_grad_enabled(torch.is_grad_enabled() and module.weight.requires_grad):
-            local_embeddings = host_row_lookup(local_weight, received_ids, module._vp_row_grad)
+            local_embeddings = host_row_lookup(local_weight, received_ids, module._vp_row_grad, ready=ready)
     else:
         local_embeddings = F.embedding(
             received_ids,
@@ -115,9 +118,13 @@ def _prepare_lookup(
         )
 
     def finish() -> torch.Tensor:
+        if ready:
+            consumer = torch.accelerator.current_stream()
+            consumer.wait_event(ready[0])
+            local_embeddings.record_stream(consumer)
         return restore(_return_rows(local_embeddings, module, vp_group, recv_counts, send_counts, permutation))
 
-    if plan is not None and plan.prefetch and not plan.prefetch_split:
+    if prefetch and not plan.prefetch_split:
         result = finish()
         return lambda: result
     return finish
@@ -134,6 +141,8 @@ def _return_rows(local_embeddings, module, vp_group, recv_counts, send_counts, p
         send_counts,
         gradient_divide_factor=module._vp_gradient_divide_factor,
     )
+    if permutation is None:
+        return sorted_embeddings
 
     # ``inverse[perm] = arange`` is mathematically ``argsort(perm)``. Integer
     # argsort (and index_put) fall back to AI CPU on NPU, so reuse the

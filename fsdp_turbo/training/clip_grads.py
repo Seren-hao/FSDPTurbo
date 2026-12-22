@@ -191,9 +191,10 @@ def compute_grad_norm(
         global_max = torch.zeros((), dtype=torch.float, device=dev)
         for sig, shard_groups in grouped_groups.items():
             # Each .to() copy dies with the comprehension item: host grads still move one at a time.
-            max_per_grad = [g.abs().max() for g in grouped_grads.get(sig, [])]
-            max_per_grad += [g.to(dev, non_blocking=True).abs().max() for g in grouped_host_grads.get(sig, [])]
-            local_max = max(max_per_grad).float().reshape(())
+            maxima = [g.abs().amax() for g in grouped_grads.get(sig, []) if g.numel()]
+            maxima += [g.to(dev, non_blocking=True).abs().amax() for g in grouped_host_grads.get(sig, []) if g.numel()]
+            # A rank can own an empty shard but must still participate in MAX.
+            local_max = torch.stack(maxima).amax().float() if maxima else global_max.new_zeros(())
             for grp in shard_groups:
                 torch.distributed.all_reduce(local_max, op=torch.distributed.ReduceOp.MAX, group=grp)
             global_max = torch.max(global_max, local_max)

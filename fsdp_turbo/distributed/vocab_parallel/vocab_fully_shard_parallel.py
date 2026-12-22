@@ -81,7 +81,8 @@ def vocab_fully_shard_modules(
     if vp_plan.host_by_cpu:
         from .vocab_parallel import get_vp_modules
 
-        vfsdp_modules = get_vp_modules(model, vp_plan)
+        cached = getattr(model, "_vocab_embeddings", ())
+        vfsdp_modules = [module for module in cached if module._vp_plan is vp_plan] or get_vp_modules(model, vp_plan)
     else:
         vfsdp_modules = get_vfsdp_modules(model, vp_plan)
 

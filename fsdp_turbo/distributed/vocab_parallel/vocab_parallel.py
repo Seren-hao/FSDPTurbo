@@ -34,7 +34,7 @@ from fsdp_turbo.fsdp_turbo_config import VPPlanConfig
 from fsdp_turbo.utils.log import print_rank
 from fsdp_turbo.utils.str_match import module_name_match
 
-from .vocab_sparse_grad import VocabRowGrad
+from .vocab_sparse_grad import VocabRowGrad, add_vocab_grad_norm_stat
 from .vp_dispatcher import _prepare_lookup, vocab_parallel_embedding_forward
 
 logger = logging.getLogger(__name__)
@@ -44,9 +44,10 @@ def get_vp_modules(model: torch.nn.Module, plan: VPPlanConfig) -> list[torch.nn.
     """Resolve each configured embedding once, in plan order."""
     modules = []
     seen = set()
+    named_modules = tuple(model.named_modules())
     for pattern in plan.apply_modules:
         matched = []
-        for name, module in model.named_modules():
+        for name, module in named_modules:
             if module_name_match(pattern, name):
                 if not isinstance(module, torch.nn.Embedding):
                     raise TypeError(f"[Vocabulary Parallel] Module <{name}> must be nn.Embedding.")
@@ -92,7 +93,8 @@ def vocab_parallelize_modules(
             raise ValueError("Host VP requires the same rank ordering as the vdp/vfsdp/vp vocabulary mesh.")
         replica_group = host_mesh.get_group("vdp")
 
-    for module in get_vp_modules(model, plan):
+    embeddings = get_vp_modules(model, plan)
+    for module in embeddings:
         if isinstance(module.weight, DTensor):
             raise RuntimeError("[Vocabulary Parallel] Embedding weight is already distributed.")
         if module.max_norm is not None:
@@ -155,7 +157,7 @@ def vocab_parallelize_modules(
             )
             module._vp_plan = plan
             if plan.prefetch:
-                module.vp_prefetch = partial(_prepare_lookup, module, vp_group=vp_group)
+                module.vp_prefetch = partial(_prepare_lookup, module, vp_group=vp_group, prefetch=True)
             if module.weight.requires_grad:
                 module.custom_clip_grad_norm = _host_vocab_clip_grad_norm
         module._vp_weight_placement = "host" if host_mesh is not None else "device"
@@ -174,6 +176,10 @@ def vocab_parallelize_modules(
             f"[Vocabulary Parallel]: rank={vp_rank}/{vp_size}, local weight shape={local_shape}, "
             f"vocab range=[{module._vp_vocab_start_index}, {module._vp_vocab_end_index})",
         )
+    if host_mesh is not None:
+        # Cache modules rather than parameters: materialization can replace a weight.
+        model._vocab_embeddings = (*getattr(model, "_vocab_embeddings", ()), *embeddings)
+        model._get_sparse_row_grads = host_vocab_row_grads
     return model
 
 
@@ -189,54 +195,27 @@ def _host_vocab_clip_grad_norm(
 ) -> float:
     """Clip dense and host row gradients together and return the norm before clipping.
 
-    All ranks must agree on the trainable embeddings and their order for VDP and VP reductions.
+    All ranks must visit the same trainable embeddings in the same order after the last backward.
+    If more gradients accumulate, repeat clipping on all replicas before the optimizer step.
     """
-    from fsdp_turbo.training.clip_grads import _reduction_device, clip_grad_by_norm, compute_grad_norm
+    from fsdp_turbo.training.clip_grads import clip_grad_by_norm, compute_grad_norm
 
     # A weight may have been frozen after the clipping handler was registered.
     row_grads = {module.weight: module._vp_row_grad for module in modules if module.weight.requires_grad}
     for ledger in row_grads.values():
         ledger.start_replica_sync()
-    dense_parameters = [parameter for parameter in model.parameters() if parameter not in row_grads]
-    dense_tensor = compute_grad_norm(dense_parameters, norm_type, group=group, return_tensor=True)
-
-    device = _reduction_device()
-    norm_type = float(norm_type)
-    sparse_sum = torch.zeros((), dtype=torch.float32, device=device)
-    reduce_op = torch.distributed.ReduceOp.MAX if norm_type == float("inf") else torch.distributed.ReduceOp.SUM
-    # Reuse the original values for clipping so pending() does not synchronize replicas twice.
-    active_values = []
-    for ledger in row_grads.values():
-        local = torch.zeros((), dtype=torch.float32, device=device)
-        gradient = ledger.pending()
-        if gradient is not None and gradient._nnz():
-            row_values = gradient.values()
-            active_values.append(row_values)
-            values = row_values.float()
-            local = values.abs().max() if norm_type == float("inf") else values.norm(norm_type) ** norm_type
-            local = local.to(device)
-        # Empty owners must participate in the same collective as active owners.
-        torch.distributed.all_reduce(local, op=reduce_op, group=ledger.group)
-        if norm_type == float("inf"):
-            sparse_sum = torch.maximum(sparse_sum, local)
-        else:
-            sparse_sum += local
-
-    if norm_type == float("inf"):
-        total_norm = torch.maximum(dense_tensor, sparse_sum)
-    elif norm_type == 2.0:
-        total_norm = torch.sqrt(dense_tensor.square() + sparse_sum)
-    else:
-        total_norm = (dense_tensor.pow(norm_type) + sparse_sum).pow(1.0 / norm_type)
-
-    total_norm = float(total_norm)
+    dense = [parameter for parameter in model.parameters() if parameter not in row_grads]
+    dense_norm = compute_grad_norm(dense, norm_type, group=group, return_tensor=True)
+    total = dense_norm if norm_type == torch.inf else dense_norm.pow(norm_type)
+    total = add_vocab_grad_norm_stat(total, row_grads.values(), norm_type)
+    total_norm = float(total if norm_type == torch.inf else total.pow(1.0 / norm_type))
     if total_norm == 0.0 or max_norm <= 0.0:
         return total_norm
-    clip_coefficient = min(max_norm / (total_norm + 1e-6), 1.0)
-    if clip_coefficient < 1.0:
-        clip_grad_by_norm(dense_parameters, max_norm, total_norm, keep_on_device=keep_on_device)
-        for row_values in active_values:
-            row_values.mul_(clip_coefficient)
+    coefficient = max_norm / (total_norm + 1e-6)
+    if coefficient < 1.0:
+        clip_grad_by_norm(dense, max_norm, total_norm, keep_on_device=keep_on_device)
+        for ledger in row_grads.values():
+            ledger.scale(coefficient)
     return total_norm
 
 

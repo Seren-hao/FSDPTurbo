@@ -39,8 +39,14 @@ class VocabOptimizer(torch.optim.Optimizer):
         return self.dense
 
     def step(self, closure: Callable | None = None) -> torch.Tensor | None:
-        """Run the dense update followed by the active vocabulary rows."""
-        loss = self.dense.step(closure) if closure is not None else self.dense.step()
+        """Update dense parameters, then active rows. Use closures consistently across replicas.
+
+        A closure can recompute gradients, so the sparse step synchronizes rows again.
+        """
+        if closure is not None:
+            # The dense step may run another backward. Refresh rows on every replica.
+            return self.sparse.step(lambda: self.dense.step(closure))
+        loss = self.dense.step()
         self.sparse.step()
         return loss
 

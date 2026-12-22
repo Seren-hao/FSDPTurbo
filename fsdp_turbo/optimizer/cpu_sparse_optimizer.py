@@ -56,7 +56,10 @@ class VocabSparseAdam(torch.optim.Optimizer):
 
     @torch.no_grad()
     def step(self, closure: Callable | None = None) -> torch.Tensor | None:
-        """Apply one bias-corrected Adam update to each active owner-local row."""
+        """Apply one bias-corrected Adam update to each active owner-local row.
+
+        If a closure is supplied, all replicas must supply one and resynchronize rows.
+        """
         with torch.enable_grad():
             loss = closure() if closure is not None else None
         for group in self.param_groups:
@@ -64,7 +67,8 @@ class VocabSparseAdam(torch.optim.Optimizer):
             for param in group["params"]:
                 if not param.requires_grad:
                     continue
-                grad = self._row_grads[param].pending()
+                ledger = self._row_grads[param]
+                grad = ledger.step_gradient() if closure is None else ledger.pending()
                 if grad is None:
                     continue
                 state = self._moments(param)
