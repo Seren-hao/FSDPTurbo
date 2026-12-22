@@ -43,6 +43,8 @@ class OpsConfig:
     flash_attention: Backend | None = None
     transformers_flash_attention: Backend | None = None
     hf32_linear: Backend | None = None
+    ihc_post: Backend | None = None
+    ihc_pre: Backend | None = None
     inplace_rope: Backend | None = None
     lightning_indexer: Backend | None = None
     lightning_indexer_kl_loss: Backend | None = None
@@ -51,6 +53,7 @@ class OpsConfig:
     mhc_post: Backend | None = None
     mhc_pre_sinkhorn: Backend | None = None
     mhc_pre_sinkhorn_premix: Backend | None = None
+    moe_gating_topk: Backend | None = None
     moe_topk_softmax: Backend | None = None
     mx_to_block_mx_quant: Backend | None = None
     nz_linear: Backend | None = None
@@ -63,10 +66,12 @@ class OpsConfig:
     rope: Backend | None = None
     rotary_mul: Backend | None = None
     select_indexer_regions: Backend | None = None
+    sigmoid_gate: Backend | None = None
     sparse_flash_attention: Backend | None = None
     sparse_flash_mla: Backend | None = None
     sparse_lightning_indexer: Backend | None = None
     sparse_lightning_indexer_kl_loss_grad: Backend | None = None
     sqrtsoftplus_router: Backend | None = None
     text_gated_residual: Backend | None = None
+    transpose_batch_matmul: Backend | None = None
     config: OpsPolicyConfig = field(default_factory=OpsPolicyConfig)

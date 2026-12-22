@@ -21,10 +21,18 @@ kv_head_num 1 keeps sparse_indices at 67 MB instead of 4.3 GB), rope head dim
 order within a row is irrelevant, so indices pass through untouched.
 """
 
+from functools import cache
+
 import torch
 import torch_npu
 
 from fsdp_turbo.ops.registry import register_op
+from fsdp_turbo.utils.device import set_accelerator_compatible
+
+try:
+    from ._sink_triton import _sink_grad
+except ImportError:
+    _sink_grad = None
 
 # Fixed by the operator, not by this model.
 SFA_ROPE_DIM = 64
@@ -37,6 +45,18 @@ SFA_SPARSE_MODE_CAUSAL = 3
 _SFA = getattr(torch_npu, "npu_sparse_flash_attention", None)
 _SFA_GRAD = getattr(torch_npu, "npu_sparse_flash_attention_grad", None)
 _HAS_TORCH_NPU_SFA = _SFA is not None and _SFA_GRAD is not None
+_SFA_OP = getattr(torch.ops.npu, "npu_sparse_flash_attention", None)
+_HAS_NATIVE_SINKS = _SFA_OP is not None and any(arg.name == "sinks" for arg in _SFA_OP.default._schema.arguments)
+
+
+@cache
+def _supports_native_sinks(device):
+    # The operator schema is shared across devices, including A2/A3 without native sinks.
+    if not _HAS_NATIVE_SINKS:
+        return False
+    if not hasattr(torch.accelerator, "get_device_name"):
+        set_accelerator_compatible()
+    return torch.accelerator.get_device_name(device).startswith(("Ascend350", "Ascend950", "Ascend960"))
 
 
 def _squeeze_softmax_stat(stat):
@@ -82,7 +102,11 @@ class _SparseFlashAttentionFunction(torch.autograd.Function):
         sparse_mode,
         layout,
         return_softmax_stats,
+        fuse_sinks,
+        sinks,
     ):
+        native = fuse_sinks and sinks is not None and _supports_native_sinks(query.device)
+        logits = sinks.float().contiguous() if native else None
         out, softmax_max, softmax_sum, *_ = _SFA(
             query,
             key,
@@ -100,7 +124,24 @@ class _SparseFlashAttentionFunction(torch.autograd.Function):
             sparse_mode=int(sparse_mode),
             attention_mode=SFA_ATTENTION_MODE,
             return_softmax_lse=True,
+            **({"sinks": logits} if native else {}),
         )
+        ctx.native_sinks = native
+        sink_state = logits
+        if sinks is not None and not native:
+            # Save the renormalized output and statistics for the vendor backward.
+            # Scaling only the returned output would lose part of the Q/K gradient.
+            logits = sinks.float().view(1, 1, -1)
+            maximum = _squeeze_softmax_stat(softmax_max)
+            denominator = _squeeze_softmax_stat(softmax_sum)
+            joint_max = torch.maximum(maximum, logits)
+            mass = denominator * torch.exp(maximum - joint_max)
+            extra = torch.exp(logits - joint_max)
+            joint_sum = mass + extra
+            sink_state = extra / joint_sum
+            out = out * (mass / joint_sum).to(out.dtype).unsqueeze(-1)
+            softmax_max = joint_max.view_as(softmax_max)
+            softmax_sum = joint_sum.view_as(softmax_sum)
         ctx.save_for_backward(
             query,
             key,
@@ -111,6 +152,7 @@ class _SparseFlashAttentionFunction(torch.autograd.Function):
             out,
             softmax_max,
             softmax_sum,
+            sink_state,
         )
         ctx.scale = scale
         ctx.sparse_mode = sparse_mode
@@ -141,13 +183,15 @@ class _SparseFlashAttentionFunction(torch.autograd.Function):
             out,
             softmax_max,
             softmax_sum,
+            sink_state,
         ) = ctx.saved_tensors
+        d_out = d_out.contiguous()
         dq, dk, dv, dq_rope, dk_rope, *_ = _SFA_GRAD(
             query,
             key,
             value,
             sparse_indices,
-            d_out.contiguous(),
+            d_out,
             out,
             softmax_max,
             softmax_sum,
@@ -161,6 +205,23 @@ class _SparseFlashAttentionFunction(torch.autograd.Function):
             sparse_mode=int(ctx.sparse_mode),
             attention_mode=SFA_ATTENTION_MODE,
         )
+        d_sinks = None
+        if sink_state is not None and ctx.needs_input_grad[-1]:
+            if (
+                ctx.native_sinks
+                and _sink_grad is not None
+                and out.size(-1) == SFA_QK_HEAD_DIM
+                and out.size(-2) % 8 == 0
+                and all(tensor.is_contiguous() for tensor in (out, softmax_max, softmax_sum))
+            ):
+                d_sinks = _sink_grad(out, d_out, sink_state, softmax_max, softmax_sum)
+            else:
+                probability = sink_state
+                if ctx.native_sinks:
+                    maximum = _squeeze_softmax_stat(softmax_max)
+                    probability = torch.exp(sink_state - maximum) / _squeeze_softmax_stat(softmax_sum)
+                dot = (out.float() * d_out.float()).sum(-1)
+                d_sinks = -(dot * probability).sum((0, 1))
         # One gradient per positional argument of apply(). The rope gradients are
         # dropped for a no-rope model because its rope tensors are constants.
         return (
@@ -176,6 +237,8 @@ class _SparseFlashAttentionFunction(torch.autograd.Function):
             None,
             None,
             None,
+            None,
+            d_sinks,
         )
 
 
@@ -194,6 +257,8 @@ def sparse_flash_attention_ascendc(
     cu_seqlens: torch.Tensor | None = None,
     return_softmax_stats: bool = False,
     query_offset: int | None = None,
+    sinks: torch.Tensor | None = None,
+    fuse_sinks: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Attention over the indexer's top-k keys, without a dense mask.
 
@@ -275,6 +340,8 @@ def sparse_flash_attention_ascendc(
         sparse_mode,
         layout,
         return_softmax_stats,
+        fuse_sinks,
+        sinks,
     )
 
 

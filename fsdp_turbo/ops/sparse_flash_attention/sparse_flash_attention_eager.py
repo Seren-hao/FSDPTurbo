@@ -42,6 +42,8 @@ def sparse_flash_attention_eager(
     cu_seqlens: torch.Tensor | None = None,
     return_softmax_stats: bool = False,
     query_offset: int | None = None,
+    sinks: torch.Tensor | None = None,
+    fuse_sinks: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Gather-based reference for ``npu_sparse_flash_attention`` (MLA-absorb DSA).
 
@@ -78,7 +80,7 @@ def sparse_flash_attention_eager(
             return tuple(torch.cat(tensors, dim=1).squeeze(0) for tensors in zip(*parts))
         return torch.cat(parts, dim=1).squeeze(0)
 
-    if return_softmax_stats:
+    if return_softmax_stats or sinks is not None:
         # The dense reference avoids materializing an [B,S,topk,D] gather
         # for each latent and retains FP32 weights for the KL reference.
         selected = sparse_attention_selected_mask(topk_indices, key.shape[1])
@@ -88,9 +90,14 @@ def sparse_flash_attention_eager(
                 raise ValueError(f"rope_head_dim={rope_head_dim} but no rope tensors were given.")
             scores = scores + torch.einsum("bshr,bnr->bshn", query_rope.float(), key_rope.squeeze(2).float())
         scores = (scores * softmax_scale).masked_fill(~selected.unsqueeze(2), -torch.inf)
+        if sinks is not None:
+            auxiliary = sinks.float().expand(*scores.shape[:-1]).unsqueeze(-1)
+            scores = torch.cat((scores, auxiliary), dim=-1)
         maximum = scores.amax(-1)
         denominator = (scores - maximum.unsqueeze(-1)).exp().sum(-1)
-        output = torch.einsum("bshn,bnd->bshd", scores.softmax(-1), value.squeeze(2).float())
+        output = torch.einsum("bshn,bnd->bshd", scores.softmax(-1)[..., : key.size(1)], value.squeeze(2).float())
+        if not return_softmax_stats:
+            return output.to(query.dtype)
         return output.to(query.dtype), maximum.detach(), denominator.detach()
 
     batch_size, sequence_length, _, head_dim = query.shape

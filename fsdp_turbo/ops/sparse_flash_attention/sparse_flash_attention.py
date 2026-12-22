@@ -44,6 +44,8 @@ def sparse_flash_attention(
     cu_seqlens: torch.Tensor | None = None,
     return_softmax_stats: bool = False,
     query_offset: int | None = None,
+    sinks: torch.Tensor | None = None,
+    fuse_sinks: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Attend over the indexer's selected keys without building a dense mask.
 
@@ -55,11 +57,15 @@ def sparse_flash_attention(
     are local to its own sequence. Requested stats are returned detached in FP32,
     shaped [B,S,H] (BSND) or [T,H] (TND).
 
+    Optional per-head ``sinks`` add a trainable zero-value key to BSND softmax.
+    ``fuse_sinks`` requests native normalization on backends that support it.
     ``query_offset`` is the global position of the first query row when the
     key block is a longer causal prefix; ``sparse_mode=3`` already aligns the
     kernel, and the reference path validates the suffix alignment. Backend
     selection follows ``register_op`` (override it with the ``ops`` config).
     """
+    if sinks is not None and (cu_seqlens is not None or sinks.shape != (query.size(-2),)):
+        raise ValueError("Learnable sinks require BSND and one logit per query head.")
     return dispatch_op(
         "sparse_flash_attention",
         query,
@@ -74,4 +80,6 @@ def sparse_flash_attention(
         cu_seqlens=cu_seqlens,
         return_softmax_stats=return_softmax_stats,
         query_offset=query_offset,
+        sinks=sinks,
+        **({"fuse_sinks": True} if fuse_sinks else {}),
     )

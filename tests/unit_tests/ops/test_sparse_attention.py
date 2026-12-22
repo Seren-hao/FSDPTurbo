@@ -11,7 +11,7 @@ from fsdp_turbo.ops.sparse_flash_mla.sparse_flash_mla_eager import _indexed_spar
 
 @pytest.fixture(autouse=True)
 def _restore_backend_config():
-    previous = dict(registry._OPS_BACKEND_CONFIG)
+    previous = registry._OPS_BACKEND_CONFIG or {}
     registry.set_ops_backend_config({})
     yield
     registry.set_ops_backend_config(previous)
@@ -172,6 +172,7 @@ def test_sparse_flash_attention_wrapper_forwards_semantic_arguments(monkeypatch)
                 'cu_seqlens': None,
                 'return_softmax_stats': False,
                 'query_offset': None,
+                'sinks': None,
             },
         ),
         (
@@ -184,6 +185,7 @@ def test_sparse_flash_attention_wrapper_forwards_semantic_arguments(monkeypatch)
                 'cu_seqlens': None,
                 'return_softmax_stats': False,
                 'query_offset': None,
+                'sinks': None,
             },
         ),
     ]
@@ -391,7 +393,9 @@ def test_sparse_flash_mla_missing_backward_falls_back_before_forward(monkeypatch
     monkeypatch.setitem(
         registry._BACKEND_REGISTRY["sparse_flash_mla"], "ascendc", {"*": native.sparse_flash_mla_ascendc}
     )
-    registry.set_ops_backend_config({"sparse_flash_mla": "ascendc"})
+    registry.set_ops_backend_config(
+        {"sparse_flash_mla": "ascendc", "config": {"enable_fallback": ["sparse_flash_mla"]}}
+    )
     query = torch.randn(1, 2, 1, 4, requires_grad=True)
     kv = torch.randn(1, 2, 4, requires_grad=True)
     sinks = torch.zeros(1, requires_grad=True)
