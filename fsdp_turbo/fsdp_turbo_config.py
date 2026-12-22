@@ -52,7 +52,8 @@ class ModelConfig:
     # Optional architecture JSON; DeepSeek-V4.1 otherwise reads model_name_or_path/config.json.
     config_path: Optional[str] = None
     tokenizer_name_or_path: str = ""
-    torch_dtype: torch.dtype = torch.bfloat16
+    # FP32 master weights by default; low-precision compute is driven by fsdp_plan.param_dtype.
+    torch_dtype: torch.dtype = torch.float32
     load_pretrained_weights: bool = False
     pretrained_strict: bool = True
     pretrained_engram_rows_per_chunk: int = 65_536

@@ -45,6 +45,10 @@ trainer.setup()
 trainer.train()
 ```
 
+## 精度配置
+
+`model.torch_dtype`决定权重与buffer的精度，默认`fp32`，以保留FP32主权重；前向计算精度由`distributed.fsdp_plan.param_dtype`（如`bf16`）控制，梯度归约精度由`reduce_dtype`控制。需要以BF16权重训练时，显式配置`model.torch_dtype: "bf16"`。
+
 ## 优化器配置
 
 公共学习率、权重衰减和训练控制项位于`optimizer`。需要组合多个优化器时，在`optimizer.optimizers`下按名字列出，每个条目的`type`选择实现，其余键作为构造函数参数；`lr`、`weight_decay`是条目未设置时的默认值。`type: AdamW`的全部可配字段及默认值见`fsdp_turbo/fsdp_turbo_config.py`中的`AdamWOptimizerConfig`，写错字段名会在加载配置时报错。例如开启AdamW的状态交换：
