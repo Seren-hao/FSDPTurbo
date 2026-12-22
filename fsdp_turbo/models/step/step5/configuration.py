@@ -215,6 +215,7 @@ class Step5Config(PretrainedConfig):
         num_nextn_predict_layers: int = 3,
         sparse_config: dict[str, object] | Step5SparseConfig | None = None,
         sparse_indexer_loss_weight: float = 0.01,
+        enable_dsa_aux_loss: bool = False,
         ops: dict[str, Backend | None] | None = None,
         use_dsa_all_select_fast_path: bool = False,
         use_dsa_vectorized_aux_loss: bool = False,
@@ -284,6 +285,7 @@ class Step5Config(PretrainedConfig):
         self.num_nextn_predict_layers = num_nextn_predict_layers
         self.initializer_range = initializer_range
         self.sparse_indexer_loss_weight = sparse_indexer_loss_weight
+        self.enable_dsa_aux_loss = bool(enable_dsa_aux_loss)
         self.ops = {} if ops is None else ops
         self.use_dsa_all_select_fast_path = use_dsa_all_select_fast_path
         self.use_dsa_vectorized_aux_loss = use_dsa_vectorized_aux_loss

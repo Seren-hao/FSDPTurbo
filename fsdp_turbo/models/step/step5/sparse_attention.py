@@ -239,18 +239,6 @@ class Step5SparseAttentionMixin:
         attention_metadata: _Step5AttentionMetadata | None = None,
     ) -> torch.Tensor:
         sparse = self.config.sparse_config
-        index_q, index_k, index_z, index_weights = self._indexer_projections(
-            hidden_states, position_ids, attention_metadata
-        )
-        if isinstance(attention_metadata, _ShardMetadata):
-            # Indexer RoPE uses local positions. K and Z are shared by all head groups.
-            group = attention_metadata.ulysses_group
-            index_q = ulysses_all_to_all(index_q, group)
-            index_k = kv_all_gather_forward_reduce_scatter_backward(index_k, group)
-            index_z = kv_all_gather_forward_reduce_scatter_backward(index_z, group)
-            index_weights = ulysses_all_to_all(index_weights, group)
-            attention_metadata = attention_metadata.full
-            position_ids = attention_metadata.position_ids
         batch_size = query.shape[0]
         sequence_length = query.shape[1]
         valid_lengths = (
@@ -258,11 +246,34 @@ class Step5SparseAttentionMixin:
             if attention_metadata is not None
             else [int(attention_mask[batch_index].sum().item()) for batch_index in range(batch_size)]
         )
+        region_size = sparse.region_block_size
+        prefix_limit = (sparse.topk + 1) * region_size
+        all_regions_selected = all(
+            ((valid_length - 1) // region_size if valid_length else 0) <= sparse.topk for valid_length in valid_lengths
+        )
+        if not self.config.enable_dsa_aux_loss and self.config.use_dsa_all_select_fast_path and all_regions_selected:
+            if isinstance(attention_metadata, _ShardMetadata):
+                attention_metadata = attention_metadata.full
+                position_ids = attention_metadata.position_ids
+            return self._all_select_attention(query, key, value, position_ids, attention_mask, attention_metadata)
+
+        with torch.set_grad_enabled(torch.is_grad_enabled() and self.config.enable_dsa_aux_loss):
+            index_q, index_k, index_z, index_weights = self._indexer_projections(
+                hidden_states, position_ids, attention_metadata
+            )
+            if isinstance(attention_metadata, _ShardMetadata):
+                # Indexer RoPE uses local positions. K and Z are shared by all head groups.
+                group = attention_metadata.ulysses_group
+                index_q = ulysses_all_to_all(index_q, group)
+                index_k = kv_all_gather_forward_reduce_scatter_backward(index_k, group)
+                index_z = kv_all_gather_forward_reduce_scatter_backward(index_z, group)
+                index_weights = ulysses_all_to_all(index_weights, group)
+        if isinstance(attention_metadata, _ShardMetadata):
+            attention_metadata = attention_metadata.full
+            position_ids = attention_metadata.position_ids
         kv_heads = key.size(2)
         index_heads_per_group = index_q.shape[2] // kv_heads
         auxiliary_losses = []
-        region_size = sparse.region_block_size
-        prefix_limit = (sparse.topk + 1) * region_size
         # A forward-local cache preserves the differentiable summary for the
         # auxiliary loss while letting discrete selection reuse its values.
         # Never retain activations across forward/recompute invocations.
@@ -271,11 +282,12 @@ class Step5SparseAttentionMixin:
         def summary_for_batch(batch_index: int) -> torch.Tensor:
             if batch_index not in summary_cache:
                 valid_length = valid_lengths[batch_index]
-                summary_cache[batch_index] = self._region_summaries(
-                    index_k[batch_index, :valid_length, 0],
-                    index_z[batch_index, :valid_length, 0],
-                    region_size,
-                )
+                with torch.set_grad_enabled(torch.is_grad_enabled() and self.config.enable_dsa_aux_loss):
+                    summary_cache[batch_index] = self._region_summaries(
+                        index_k[batch_index, :valid_length, 0],
+                        index_z[batch_index, :valid_length, 0],
+                        region_size,
+                    )
             return summary_cache[batch_index]
 
         use_gbsa_tail = (
@@ -325,18 +337,19 @@ class Step5SparseAttentionMixin:
             and attention_metadata.right_padded
             and self.sliding_window is None
         ):
-            self.aux_loss = self._vectorized_auxiliary_loss(
-                index_q,
-                index_k,
-                index_z,
-                index_weights,
-                query,
-                key,
-                valid_lengths,
-                summary_for_batch,
-            )
-            if self.aux_loss is None:
-                self.aux_loss = hidden_states.sum() * 0.0
+            if self.config.enable_dsa_aux_loss:
+                self.aux_loss = self._vectorized_auxiliary_loss(
+                    index_q,
+                    index_k,
+                    index_z,
+                    index_weights,
+                    query,
+                    key,
+                    valid_lengths,
+                    summary_for_batch,
+                )
+                if self.aux_loss is None:
+                    self.aux_loss = hidden_states.sum() * 0.0
 
             if attention_metadata.no_padding and sequence_length <= prefix_limit:
                 return step5_flash_attention(
@@ -374,33 +387,31 @@ class Step5SparseAttentionMixin:
             return output
 
         region_offsets = torch.arange(region_size, device=query.device, dtype=torch.long)
-        all_regions_selected = all(
-            ((valid_length - 1) // region_size if valid_length else 0) <= sparse.topk for valid_length in valid_lengths
-        )
         if self.config.use_dsa_all_select_fast_path and all_regions_selected:
-            if self.config.use_dsa_vectorized_aux_loss:
-                self.aux_loss = self._vectorized_auxiliary_loss(
-                    index_q,
-                    index_k,
-                    index_z,
-                    index_weights,
-                    query,
-                    key,
-                    valid_lengths,
-                    summary_for_batch,
-                )
-            else:
-                self.aux_loss = self._eager_auxiliary_loss(
-                    index_q,
-                    index_k,
-                    index_z,
-                    index_weights,
-                    query,
-                    key,
-                    valid_lengths,
-                )
-            if self.aux_loss is None:
-                self.aux_loss = hidden_states.sum() * 0.0
+            if self.config.enable_dsa_aux_loss:
+                if self.config.use_dsa_vectorized_aux_loss:
+                    self.aux_loss = self._vectorized_auxiliary_loss(
+                        index_q,
+                        index_k,
+                        index_z,
+                        index_weights,
+                        query,
+                        key,
+                        valid_lengths,
+                        summary_for_batch,
+                    )
+                else:
+                    self.aux_loss = self._eager_auxiliary_loss(
+                        index_q,
+                        index_k,
+                        index_z,
+                        index_weights,
+                        query,
+                        key,
+                        valid_lengths,
+                    )
+                if self.aux_loss is None:
+                    self.aux_loss = hidden_states.sum() * 0.0
             return self._all_select_attention(query, key, value, position_ids, attention_mask)
 
         output = torch.zeros_like(query)
@@ -420,18 +431,19 @@ class Step5SparseAttentionMixin:
                 for prefix_length, valid_length in zip(hybrid_prefix_lengths, valid_lengths)
             )
             if max_prefix_length and has_sparse_tail:
-                self.aux_loss = self._vectorized_auxiliary_loss(
-                    index_q,
-                    index_k,
-                    index_z,
-                    index_weights,
-                    query,
-                    key,
-                    valid_lengths,
-                    summary_for_batch,
-                )
-                if self.aux_loss is None:
-                    self.aux_loss = hidden_states.sum() * 0.0
+                if self.config.enable_dsa_aux_loss:
+                    self.aux_loss = self._vectorized_auxiliary_loss(
+                        index_q,
+                        index_k,
+                        index_z,
+                        index_weights,
+                        query,
+                        key,
+                        valid_lengths,
+                        summary_for_batch,
+                    )
+                    if self.aux_loss is None:
+                        self.aux_loss = hidden_states.sum() * 0.0
                 if not use_batched_gbsa_tail:
                     prefix = slice(0, max_prefix_length)
                     prefix_attention_mask = attention_mask[..., prefix]
@@ -523,7 +535,7 @@ class Step5SparseAttentionMixin:
                         region_scores = torch.einsum("hd,rd->hr", q_proxy, summaries[:visible_regions].float()).relu()
                         head_weights = index_weights[batch_index, query_index, group_index].float()
                         region_scores = (region_scores * head_weights[:, None]).sum(dim=0)
-                        if not auxiliary_loss_precomputed:
+                        if self.config.enable_dsa_aux_loss and not auxiliary_loss_precomputed:
                             history_key = key[
                                 batch_index,
                                 : visible_regions * region_size,
@@ -567,6 +579,6 @@ class Step5SparseAttentionMixin:
                         query_index,
                         group_index * self.heads_per_group : (group_index + 1) * self.heads_per_group,
                     ] = torch.einsum("ht,td->hd", probabilities, selected_value)
-        if not auxiliary_loss_precomputed:
+        if self.config.enable_dsa_aux_loss and not auxiliary_loss_precomputed:
             self.aux_loss = torch.stack(auxiliary_losses).mean() if auxiliary_losses else hidden_states.sum() * 0.0
         return output

@@ -28,7 +28,9 @@ from fsdp_turbo.models.step.step5.layers import Step5MLP
 from fsdp_turbo.models.step.step5.sparse_attention import _supports_gbsa_heads
 
 
-def _build_model(sparse=False):
+def _build_model(sparse=False, *, enable_dsa_aux_loss=None, topk=2):
+    if enable_dsa_aux_loss is None:
+        enable_dsa_aux_loss = sparse
     config = Step5VLConfig(
         text_config=dict(
             vocab_size=32,
@@ -42,12 +44,13 @@ def _build_model(sparse=False):
             use_moe=False,
             layer_types=["sliding_attention", "full_attention"],
             sliding_window=3,
-            sparse_config=dict(proxy_dim=4, sparse_indexer_num_heads=8, region_block_size=2, topk=2)
+            sparse_config=dict(proxy_dim=4, sparse_indexer_num_heads=8, region_block_size=2, topk=topk)
             if sparse
             else None,
             use_dsa_all_select_fast_path=True,
             use_dsa_vectorized_aux_loss=True,
             use_dsa_hybrid_prefix_fast_path=True,
+            enable_dsa_aux_loss=enable_dsa_aux_loss,
             dsa_aux_query_chunk_size=3,
         ),
         vision_config=dict(width=8, layers=1, heads=2, image_size=16, patch_size=4),
@@ -72,9 +75,9 @@ def test_step5_group_binding(monkeypatch):
         bind(cp_group=[0], ulysses_group=[0])
 
 
-def _check_cp_parity(rank, world_size, *, sparse, use_reentrant=False):
+def _check_cp_parity(rank, world_size, *, sparse, use_reentrant=False, enable_dsa_aux_loss=None, topk=2):
     torch.manual_seed(42)
-    model = _build_model(sparse)
+    model = _build_model(sparse, enable_dsa_aux_loss=enable_dsa_aux_loss, topk=topk)
     ids = torch.tensor([[1, 31, 2, 3, 4, 5, 6, 7, 8, 9, 0]])
     mask = ids.ne(0)
     batch = dict(
@@ -101,7 +104,11 @@ def _check_cp_parity(rank, world_size, *, sparse, use_reentrant=False):
     assert output.logits.size(1) == width
     torch.testing.assert_close(output.logits[:, : stop - start], reference.logits[:, start:stop])
     torch.testing.assert_close(output.loss, reference.loss)
-    torch.testing.assert_close(output.aux_loss, reference.aux_loss)
+    if sparse and (enable_dsa_aux_loss is None or enable_dsa_aux_loss):
+        assert reference.aux_loss is not None
+        torch.testing.assert_close(output.aux_loss, reference.aux_loss)
+    else:
+        assert reference.aux_loss is None and output.aux_loss is None
     for name, param in model.named_parameters():
         expected = gradients[name]
         assert (param.grad is None) == (expected is None), name
@@ -124,6 +131,8 @@ def _distributed_cp_worker(rank, world_size, init_method):
         _check_cp_parity(rank, world_size, sparse=False)
         _check_cp_parity(rank, world_size, sparse=True)
         _check_cp_parity(rank, world_size, sparse=True, use_reentrant=True)
+        _check_cp_parity(rank, world_size, sparse=True, enable_dsa_aux_loss=False)
+        _check_cp_parity(rank, world_size, sparse=True, enable_dsa_aux_loss=False, topk=5)
     finally:
         dist.destroy_process_group()
 
