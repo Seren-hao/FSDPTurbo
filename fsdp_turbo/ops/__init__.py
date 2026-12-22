@@ -24,7 +24,6 @@ from fsdp_turbo.ops.flash_attention import transformers_flash_attention
 from fsdp_turbo.ops import (
     flash_attention,
     block_sparse_attention,
-    qsa_indexer,
     csa_compress_regions,
     region_attention_logsumexp,
     select_indexer_regions,
@@ -86,7 +85,6 @@ __all__ = [
     'dispatch_op',
     'set_ops_backend_config',
     '_OPERATOR_REGISTRY',
-    'qsa_indexer',
     'rms_norm_gated',
     'text_gated_residual',
     'qsa_id2mask',

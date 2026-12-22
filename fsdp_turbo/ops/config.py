@@ -55,7 +55,7 @@ class OpsConfig:
     mx_to_block_mx_quant: Backend | None = None
     nz_linear: Backend | None = None
     partial_rope: Backend | None = None
-    qsa_indexer: Backend | None = None
+    qsa_id2mask: Backend | None = None
     quant_lightning_indexer_v2: Backend | None = None
     quant_sparse_lightning_indexer: Backend | None = None
     region_attention_logsumexp: Backend | None = None

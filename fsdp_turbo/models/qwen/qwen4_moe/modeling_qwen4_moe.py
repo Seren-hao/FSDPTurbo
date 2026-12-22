@@ -76,6 +76,7 @@ from transformers.models.qwen4_moe.configuration_qwen4_moe import (
 from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextTopKRouter as HFQwen4MoeTextTopKRouter
 
 from fsdp_turbo.ops.flash_attention import transformers_flash_attention
+from fsdp_turbo.ops.lightning_indexer_v2 import lightning_indexer_v2
 from fsdp_turbo.ops.qsa_id2mask import qsa_id2mask
 from fsdp_turbo.ops.rope import rope
 from fsdp_turbo.distributed.context_parallel.batch import pad_tensor_to_group
@@ -524,6 +525,7 @@ class Qwen4MoeTextGatedDeltaNet(nn.Module):
         self.value_dim = self.head_v_dim * self.num_v_heads
 
         self.gdn_implementation = getattr(config, "gdn_implementation", "eager")
+        self.gdn_qk_l2norm_mode = getattr(config, "gdn_qk_l2norm_mode", "fused")
         self.causal_conv1d_implementation = getattr(config, "causal_conv1d_implementation", "eager")
         self.conv_kernel_size = config.linear_conv_kernel_dim
         self.layer_idx = layer_idx
@@ -668,8 +670,12 @@ class Qwen4MoeTextGatedDeltaNet(nn.Module):
         if cache is None and self.gdn_implementation == "ascendc":
             from fsdp_turbo.ops.chunk_gated_delta_rule import chunk_gated_delta_rule
 
-            if self.num_v_heads != self.num_k_heads:
-                groups = self.num_v_heads // self.num_k_heads
+            # Only the non-sharded, fixed-length external path uses native grouped heads.
+            use_grouped_heads = (
+                self.gdn_qk_l2norm_mode == "external" and group is None and kwargs.get("cu_seq_lens_q") is None
+            )
+            if not use_grouped_heads and num_v != num_k:
+                groups = num_v // num_k
                 query = query.repeat_interleave(groups, dim=2)
                 key = key.repeat_interleave(groups, dim=2)
             core_attn_out, _ = chunk_gated_delta_rule(
@@ -679,6 +685,7 @@ class Qwen4MoeTextGatedDeltaNet(nn.Module):
                 g,
                 beta,
                 use_qk_l2norm_in_kernel=True,
+                qk_l2norm_mode=self.gdn_qk_l2norm_mode,
                 cu_seqlens=kwargs.get("cu_seq_lens_q"),
             )
         elif recurrent_state is not None and seq_len == 1:
@@ -1354,7 +1361,6 @@ def select_compression_indices(
     budget: int,
     group_size: int,
     include_tail: bool = True,
-    mask_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """
     Select causal groups, excluding incomplete groups from the top-k selection.
@@ -1393,21 +1399,6 @@ def select_compression_indices(
 
     group_budget = budget // group_size
     groups = select_topk_indices(scores, group_budget)
-
-    if mask_dtype is not None:
-        length = scores.shape[-2]
-        prefix = min(length, budget + group_size - 1)
-        sparse_groups = groups[:, prefix:]
-        if sparse_groups.shape[-1] < group_budget:
-            sparse_groups = F.pad(sparse_groups, (0, group_budget - sparse_groups.shape[-1]), value=-1)
-        return qsa_id2mask(
-            sparse_groups,
-            query_length=length,
-            kv_length=length,
-            token_budget=budget,
-            compress_ratio=group_size,
-            dtype=mask_dtype,
-        )
 
     # Expand groups into valid-token ranks, preserving -1 for invalid selections
     offsets = torch.arange(group_size, device=scores.device)
@@ -1498,11 +1489,6 @@ class Qwen4MoeTextQSAIndexer(nn.Module):
         self.index_n_heads = config.indexer_n_heads
         self.index_kv_heads = config.indexer_kv_heads
         self.index_head_dim = config.indexer_head_dim
-        self.implementation = getattr(config, "qsa_indexer_implementation", "eager")
-        self.id2mask_implementation = getattr(config, "qsa_id2mask_implementation", "eager")
-        self.return_token_ids = (
-            self.implementation == "ascendc" and getattr(config, "qsa_implementation", "eager") != "flash_attention_2"
-        )
         self.token_budget = config.indexer_budget
         self.compress_ratio = config.indexer_compress_ratio
         self.index_qk_proj = nn.Linear(
@@ -1547,39 +1533,6 @@ class Qwen4MoeTextQSAIndexer(nn.Module):
         k = k.reshape(*hidden_shape).squeeze(2)
 
         # Retain group-start M-RoPE across decoding steps.
-        prefix_mask = kwargs.get("qsa_prefix_mask")
-        if prefix_mask is not None and self.implementation == "ascendc":
-            from fsdp_turbo.ops.qsa_indexer import qsa_indexer
-
-            return qsa_indexer(
-                q,
-                k,
-                cos,
-                sin,
-                prefix_mask,
-                self.k_layernorm,
-                rms_norm_eps=self.k_layernorm.eps,
-                token_budget=self.token_budget,
-                compress_ratio=self.compress_ratio,
-                id2mask_implementation=self.id2mask_implementation,
-                return_token_ids=self.return_token_ids,
-            )
-        if prefix_mask is not None:
-            from fsdp_turbo.ops.qsa import qsa_selected_token_mask
-
-            return qsa_selected_token_mask(
-                q,
-                k,
-                cos,
-                sin,
-                prefix_mask,
-                self.k_layernorm.weight,
-                rms_norm_eps=self.k_layernorm.eps,
-                token_budget=self.token_budget,
-                compress_ratio=self.compress_ratio,
-                validate_prefix_mask=False,
-            )
-
         rope_dim = cos.shape[-1]
         states = torch.cat((k, cos.expand(batch_size, -1, -1), sin.expand(batch_size, -1, -1)), dim=-1)
 
@@ -1599,20 +1552,23 @@ class Qwen4MoeTextQSAIndexer(nn.Module):
                 k, self.layer_idx, attention_mask, seq_length, group_size=group_size, tail=tail, groups=groups
             )
 
-        if self.implementation == "lightning" and kwargs.get("qsa_block_mask"):
-            from fsdp_turbo.ops.lightning_indexer_v2 import lightning_indexer_v2
-
+        if kwargs.get("qsa_block_mask"):
             topk = self.token_budget // group_size
             prefix = min(seq_length, self.token_budget + group_size - 1)
             if prefix < seq_length:
-                weights = torch.full(q.shape[:3], self.index_head_dim**-0.5, device=q.device, dtype=torch.float32)
+                sparse_queries = q[:, prefix:].contiguous()
+                weights = torch.full(
+                    sparse_queries.shape[:3], self.index_head_dim**-0.5, device=q.device, dtype=torch.float32
+                )
                 block_ids = lightning_indexer_v2(
-                    q,
-                    k[:, : seq_length // group_size],
+                    sparse_queries,
+                    k[:, : seq_length // group_size].contiguous(),
                     weights,
                     topk=topk,
                     compress_ratio=group_size,
-                )[:, prefix:]
+                    kv_sequence_length=seq_length,
+                    score_dtype=q.dtype,
+                )
             else:
                 block_ids = torch.empty((batch_size, 0, topk), device=q.device, dtype=torch.int32)
             return qsa_id2mask(
@@ -1633,7 +1589,6 @@ class Qwen4MoeTextQSAIndexer(nn.Module):
             attention_mask,
             self.token_budget,
             group_size=group_size,
-            mask_dtype=q.dtype if kwargs.get("qsa_block_mask") else None,
         )
 
 
@@ -1726,11 +1681,7 @@ class Qwen4MoeTextAttention(nn.Module):
             start = 0
             for length in lengths:
                 end = start + length
-                doc_kwargs = {
-                    k: v for k, v in kwargs.items() if k not in ("cu_seq_lens_q", "seq_idx", "qsa_prefix_mask")
-                }
-                if kwargs.get("qsa_prefix_mask") is not None:
-                    doc_kwargs["qsa_prefix_mask"] = kwargs["qsa_prefix_mask"][..., start:end, start:end].contiguous()
+                doc_kwargs = {k: v for k, v in kwargs.items() if k not in ("cu_seq_lens_q", "seq_idx")}
                 mask = attention_mask[:, start : end + 1] - attention_mask[:, start : start + 1]
                 part, _ = self.forward(
                     hidden_states[:, start:end],
@@ -1766,9 +1717,7 @@ class Qwen4MoeTextAttention(nn.Module):
             cache=cache,
             **kwargs,
         )
-        if kwargs.get("qsa_block_mask") or (
-            kwargs.get("qsa_prefix_mask") is not None and not self.indexer.return_token_ids
-        ):
+        if topk_indices.ndim == 4:
             attention_mask = topk_indices
         else:
             attention_mask = build_attention_mask_from_topk(
@@ -2067,28 +2016,10 @@ class Qwen4MoeTextModel(Qwen4MoePreTrainedModel):
                     prefetched[idx] = lookup(ids)
 
         block_mask = False
-        use_triton_block_mask = (
-            getattr(self.config, "qsa_id2mask_implementation", "eager") == "triton"
-            and cache is None
-            and inputs_embeds.device.type == "npu"
-            and self.config._attn_implementation == "eager"
-            and getattr(self.config, "qsa_implementation", "eager") == "eager"
-        )
-        if use_triton_block_mask and self.config.indexer_budget % self.config.indexer_compress_ratio == 0:
+        if cache is None and self.config.indexer_budget % self.config.indexer_compress_ratio == 0:
             batch, length = inputs_embeds.shape[:2]
             positions = torch.arange(length + 1, device=inputs_embeds.device)
             block_mask = torch.equal(causal_mask_mapping["indexed_attention"], positions.expand(batch, -1))
-
-        qsa_mask = None
-        indexer_impl = getattr(self.config, "qsa_indexer_implementation", "eager")
-        if cache is None and (
-            (indexer_impl == "ascendc" and inputs_embeds.device.type == "npu")
-            or (indexer_impl == "triton" and getattr(self.config, "qsa_implementation", "eager") == "flash_attention_2")
-        ):
-            batch, length = inputs_embeds.shape[:2]
-            positions = torch.arange(length + 1, device=inputs_embeds.device)
-            if torch.equal(causal_mask_mapping["indexed_attention"], positions.expand(batch, -1)):
-                qsa_mask = (positions[:-1, None] >= positions[None, :-1]).expand(batch, 1, length, length)
 
         for layer_idx, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
             layer_kwargs = kwargs
@@ -2096,9 +2027,7 @@ class Qwen4MoeTextModel(Qwen4MoePreTrainedModel):
                 layer_kwargs = dict(
                     kwargs, prefetched_ple_rows=prefetched.pop(layer_idx)().to(ple_input_ids.device).flatten(-2)
                 )
-            if qsa_mask is not None and decoder_layer.layer_type != "linear_attention":
-                layer_kwargs = dict(layer_kwargs, qsa_prefix_mask=qsa_mask)
-            elif block_mask and decoder_layer.layer_type != "linear_attention":
+            if block_mask and decoder_layer.layer_type != "linear_attention":
                 layer_kwargs = dict(layer_kwargs, qsa_block_mask=True)
             hidden_states = decoder_layer(
                 hidden_states,
