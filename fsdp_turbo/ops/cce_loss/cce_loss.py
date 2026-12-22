@@ -33,6 +33,7 @@ def cce_loss(
     vocab_tile_size: int = 4096,
     ignore_index: int = -100,
     store_logits: bool = False,
+    enable_dynamic_weight_grad_tiling: bool = False,
 ) -> torch.Tensor:
     """Compute summed linear cross-entropy for flattened, already-shifted tokens.
 
@@ -46,6 +47,9 @@ def cce_loss(
             recomputing vocabulary tiles. This trades ``N * V * element_size`` bytes
             of device memory for one fewer projection pass. No logits are saved when
             gradients are disabled or neither input requires gradients.
+        enable_dynamic_weight_grad_tiling: Opt into in-place Triton scaling with at most
+            8192 rows per 192 MiB target tile and FP32 hidden scaling before casting.
+            False preserves the original full-matrix multiply. Ignored by eager.
 
     Returns:
         Scalar summed cross-entropy loss.
@@ -61,4 +65,5 @@ def cce_loss(
         vocab_tile_size=vocab_tile_size,
         ignore_index=ignore_index,
         store_logits=store_logits,
+        enable_dynamic_weight_grad_tiling=enable_dynamic_weight_grad_tiling,
     )

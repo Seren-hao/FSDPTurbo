@@ -26,6 +26,7 @@ def chunk_loss_cce_fused(
     ignore_index: int = -100,
     seq_chunk_size: int | None = None,
     store_logits: bool = False,
+    enable_dynamic_weight_grad_tiling: bool = False,
 ) -> torch.Tensor:
     """Return summed cross-entropy with optional token and vocabulary chunking.
 
@@ -35,6 +36,11 @@ def chunk_loss_cce_fused(
     ``seq_chunk_size`` limits valid tokens per invocation; None or <= 0 disables
     this limit. The NPU implementation uses Triton and does not materialize full
     logits by default. The eager fallback uses ordinary PyTorch cross-entropy.
+
+    By default Triton casts the hidden gradient before scaling and multiplies the
+    full weight gradient out of place. With ``enable_dynamic_weight_grad_tiling=True``,
+    it scales before casting and scales weights in place with a 192 MiB target
+    and at most 8192 rows per tile. This may change hidden-gradient rounding.
 
     If ``store_logits`` is true, the fused backend retains full logits in the
     hidden dtype for backward instead of recomputing vocabulary tiles. This adds
@@ -59,6 +65,22 @@ def chunk_loss_cce_fused(
         loss = hidden.new_zeros((), dtype=torch.float32)
         for start in range(0, hidden.shape[0], seq_chunk_size):
             stop = start + seq_chunk_size
-            loss = loss + cce_loss(hidden[start:stop], head_weight, labels[start:stop], vt, ignore_index, store_logits)
+            loss = loss + cce_loss(
+                hidden[start:stop],
+                head_weight,
+                labels[start:stop],
+                vt,
+                ignore_index,
+                store_logits,
+                enable_dynamic_weight_grad_tiling=enable_dynamic_weight_grad_tiling,
+            )
         return loss
-    return cce_loss(hidden, head_weight, labels, vt, ignore_index, store_logits)
+    return cce_loss(
+        hidden,
+        head_weight,
+        labels,
+        vt,
+        ignore_index,
+        store_logits,
+        enable_dynamic_weight_grad_tiling=enable_dynamic_weight_grad_tiling,
+    )

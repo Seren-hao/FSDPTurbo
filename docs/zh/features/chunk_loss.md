@@ -32,8 +32,11 @@ loss = chunk_loss_cce_fused(
     vt=4096,
     seq_chunk_size=1024,
     store_logits=False,
+    enable_dynamic_weight_grad_tiling=False,
 )
 ```
+
+`enable_dynamic_weight_grad_tiling`默认关闭。关闭时，NPU Triton后端保留原始整表非原地乘法，隐藏梯度先转为输入类型再缩放。设为`True`后，隐藏梯度先在FP32下缩放再转换，舍入结果可能略有不同。权重梯度按行原地缩放，按192 MiB单块数据预算、隐藏维度和乘法提升后的数据类型计算行数，最少1行、最多8192行。该预算不限制后端总临时显存。此选项独立于`vt`和`seq_chunk_size`，不改变eager后端。
 
 `store_logits`默认值为`False`。开启后，前向以hidden states的dtype保存完整logits，反向直接读回并跳过词表tile重算，以减少矩阵乘。该模式额外占用`N_valid * vocab_size * element_size`字节显存，其中`N_valid`为过滤忽略标签后的token数。使用`seq_chunk_size`时，各分块logits均保留到反向，因此减小分块不会降低这部分总显存占用。
 

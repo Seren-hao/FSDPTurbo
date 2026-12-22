@@ -12,28 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import math
 from typing import Callable, Optional, Tuple
 import torch
 import torch.nn.functional as F
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor.placement_types import Replicate
 
-
-def _weight_grad_tile_rows(grad_weight, budget_mb):
-    if budget_mb is None:
-        return None
-    if (
-        isinstance(budget_mb, bool)
-        or not isinstance(budget_mb, (int, float))
-        or budget_mb <= 0
-        or (isinstance(budget_mb, float) and not math.isfinite(budget_mb))
-    ):
-        raise ValueError("weight_grad_tile_mb must be a finite positive number in MiB, or None.")
-    if grad_weight is None or budget_mb >= grad_weight.nbytes / (1024 * 1024):
-        return None
-    row_bytes = grad_weight.size(1) * grad_weight.element_size()
-    return max(1, int(budget_mb * (1024 * 1024)) // row_bytes)
+from fsdp_turbo.utils.weight_grad import weight_grad_tile_rows as _weight_grad_tile_rows
 
 
 def _accumulate_weight_gradient(grad_weight, grad_logits, accumulation_hidden, rows):

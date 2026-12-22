@@ -26,9 +26,13 @@ import triton
 import triton.language as tl
 
 from fsdp_turbo.ops.registry import register_op
+from fsdp_turbo.utils.weight_grad import weight_grad_tile_rows
 
 
 BUFFER_COUNT = 3
+_MAX_GRAD_WEIGHT_SCALE_ROWS = 8192
+# 192 MiB holds 8192 FP32 rows at hidden size 6144.
+_GRAD_WEIGHT_SCALE_TILE_MB = 192
 
 # Stream creation on Ascend is expensive; events are lightweight and created on demand.
 _VECTOR_STREAMS = {}
@@ -238,11 +242,28 @@ def _bwd_tile_kernel(
         )
 
 
+def _scale_grad_weight_(grad_weight, grad_output):
+    # A full matrix may fit the byte budget and still exceed the row cap.
+    budget_rows = weight_grad_tile_rows(
+        grad_weight,
+        _GRAD_WEIGHT_SCALE_TILE_MB,
+        compute_dtype=torch.promote_types(grad_weight.dtype, grad_output.dtype),
+    )
+    tile_rows = min(_MAX_GRAD_WEIGHT_SCALE_ROWS, budget_rows or grad_weight.size(0))
+    if tile_rows >= grad_weight.size(0):
+        grad_weight.mul_(grad_output)
+        return
+    for chunk in grad_weight.split(tile_rows, dim=0):
+        chunk.mul_(grad_output)
+
+
 class _ChunkLossCceFused(torch.autograd.Function):
     """Stream vocabulary tiles through a dual-stream CCE autograd function."""
 
     @staticmethod
-    def forward(ctx, hidden_states, head_weight, shift_labels, vt, ignore_index=-100, store_logits=False):
+    def forward(
+        ctx, hidden_states, head_weight, shift_labels, vt, ignore_index, store_logits, enable_dynamic_weight_grad_tiling
+    ):
         hidden = hidden_states.contiguous()
         weight = head_weight.contiguous()
         labels = shift_labels.contiguous()
@@ -321,6 +342,7 @@ class _ChunkLossCceFused(torch.autograd.Function):
         ctx.vt = vt
         ctx.ignore_index = ignore_index
         ctx.store_logits = store_logits
+        ctx.enable_dynamic_weight_grad_tiling = enable_dynamic_weight_grad_tiling
         return loss
 
     @staticmethod
@@ -413,10 +435,20 @@ class _ChunkLossCceFused(torch.autograd.Function):
             if store_logits:
                 gradient_events[index].record(current_stream)
 
-        grad_hidden = grad_hidden.to(hidden.dtype)
-        grad_hidden = grad_hidden * grad_output
-        grad_weight = grad_weight * grad_output
-        return grad_hidden, grad_weight, None, None, None, None
+        if ctx.enable_dynamic_weight_grad_tiling:
+            # Drop the prefetch alias as well as the rotating buffers before scaling.
+            if not store_logits and len(tiles) > 1:
+                del slot
+            del tile, slots
+            grad_hidden.mul_(grad_output)
+            grad_hidden = grad_hidden.to(hidden.dtype)
+            _scale_grad_weight_(grad_weight, grad_output)
+        else:
+            # Preserve the original rounding order and out-of-place scaling.
+            grad_hidden = grad_hidden.to(hidden.dtype)
+            grad_hidden = grad_hidden * grad_output
+            grad_weight = grad_weight * grad_output
+        return grad_hidden, grad_weight, None, None, None, None, None
 
 
 @register_op("cce_loss", "triton", devices=("npu",))
@@ -427,6 +459,7 @@ def cce_loss_triton(
     vocab_tile_size: int = 4096,
     ignore_index: int = -100,
     store_logits: bool = False,
+    enable_dynamic_weight_grad_tiling: bool = False,
 ) -> torch.Tensor:
     """Compute summed CCE with dual-stream vocabulary tiles on NPU."""
     return _ChunkLossCceFused.apply(
@@ -436,4 +469,5 @@ def cce_loss_triton(
         vocab_tile_size,
         ignore_index,
         store_logits,
+        enable_dynamic_weight_grad_tiling,
     )

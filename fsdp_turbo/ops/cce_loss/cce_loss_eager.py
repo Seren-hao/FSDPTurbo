@@ -28,11 +28,11 @@ def cce_loss_eager(
     vocab_tile_size: int = 4096,
     ignore_index: int = -100,
     store_logits: bool = False,
+    enable_dynamic_weight_grad_tiling: bool = False,
 ) -> torch.Tensor:
     """Compute summed linear cross-entropy with materialized FP32 logits.
 
-    ``vocab_tile_size`` and ``store_logits`` only tune fused backends and do not
-    change this reference implementation.
+    Vocabulary tiling, logits storage and dynamic weight-gradient tiling only tune fused backends.
     """
     logits = F.linear(hidden_states, head_weight).float()
     return F.cross_entropy(logits, shift_labels, ignore_index=ignore_index, reduction="sum")
