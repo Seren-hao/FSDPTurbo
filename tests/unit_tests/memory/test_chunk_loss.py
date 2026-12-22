@@ -203,3 +203,30 @@ def test_frozen_head_skips_weight_gradient(monkeypatch, budget_mb):
     (actual * 2).backward()
     torch.testing.assert_close(hidden.grad, expected_grad)
     assert weight.grad is None
+
+
+@pytest.mark.parametrize("budget_mb", [None, 48 / 2**20])
+@pytest.mark.parametrize("train_head", [False, True])
+def test_frozen_hidden_skips_input_gradient(monkeypatch, budget_mb, train_head):
+    torch.manual_seed(7)
+    hidden = torch.randn(1, 7, 4)
+    weight = torch.randn(11, 4, requires_grad=train_head)
+    labels = torch.tensor([[1, 2, -100, 4, 5, 6, -100]])
+    expected = F.cross_entropy(F.linear(hidden, weight).flatten(0, 1), labels.flatten())
+    arguments = [dict(shift_labels=labels, alpha=labels.ne(-100).sum(), reduction="sum")]
+
+    def unexpected_gradient(*args, **kwargs):
+        pytest.fail("Unexpected gradient computation for frozen inputs")
+
+    with monkeypatch.context() as guard:
+        guard.setattr(torch.Tensor, "matmul", unexpected_gradient)
+        if not train_head:
+            guard.setattr(torch.autograd, "grad", unexpected_gradient)
+        actual = chunk_loss(hidden, weight, None, calculate_lm_loss, arguments, 3, weight_grad_tile_mb=budget_mb)
+
+    torch.testing.assert_close(actual, expected)
+    assert actual.requires_grad == train_head
+    if train_head:
+        assert actual.grad_fn.saved_tensors[0] is None
+        (actual * 2).backward()
+        torch.testing.assert_close(weight.grad, torch.autograd.grad(expected * 2, weight)[0])

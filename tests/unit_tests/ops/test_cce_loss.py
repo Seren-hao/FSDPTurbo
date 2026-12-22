@@ -15,6 +15,7 @@
 """Numerical, allocation, and stream-ordering tests for CCE loss."""
 
 import os
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -162,6 +163,41 @@ def _run_npu_torch(hidden_states, head_weight, shift_labels):
     loss.backward()
     torch.accelerator.synchronize()
     return loss.detach().float().cpu(), hidden.grad.float().cpu(), weight.grad.float().cpu()
+
+
+@pytest.mark.skipif(not env_flag("RUN_NPU_TESTS"), reason="requires an idle NPU and compatible CANN")
+@pytest.mark.parametrize("store_logits", [False, True])
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize("need_hidden,need_weight", [(True, False), (False, True), (False, False)])
+def test_npu_frozen_inputs_skip_tile_gradients(store_logits, dynamic, need_hidden, need_weight, npu_device):
+    """Check saved tensors and gradient matmuls for frozen inputs and a partial vocabulary tile."""
+    hidden, weight, labels = _make_npu_inputs(npu_device)
+    expected, grad_hidden, grad_weight = _run_npu_fused(
+        hidden, weight, labels, store_logits, enable_dynamic_weight_grad_tiling=dynamic
+    )
+    hidden.requires_grad_(need_hidden)
+    weight.requires_grad_(need_weight)
+    loss = chunk_loss_cce_fused(
+        hidden, weight, labels, vt=1024, store_logits=store_logits, enable_dynamic_weight_grad_tiling=dynamic
+    )
+    actual = loss / labels.ne(IGNORE_INDEX).sum()
+    torch.testing.assert_close(actual.detach().cpu(), expected)
+    if not need_hidden and not need_weight:
+        assert not actual.requires_grad
+        return
+
+    saved_hidden, saved_weight = loss.grad_fn.saved_tensors[:2]
+    assert (saved_hidden is not None) == (not store_logits or need_weight)
+    assert (saved_weight is not None) == (not store_logits or need_hidden)
+    with patch.object(torch, "mm", wraps=torch.mm) as mm, patch.object(torch, "addmm", wraps=torch.addmm) as addmm:
+        actual.backward()
+    assert addmm.called == need_hidden
+    assert any(call.args[1].size(1) == hidden.size(-1) for call in mm.call_args_list) == need_weight
+    for tensor, reference in ((hidden, grad_hidden), (weight, grad_weight)):
+        if tensor.requires_grad:
+            torch.testing.assert_close(tensor.grad.float().cpu(), reference)
+        else:
+            assert tensor.grad is None
 
 
 @pytest.mark.skipif(os.environ.get("RUN_NPU_TESTS") != "1", reason="requires an idle NPU and compatible CANN")

@@ -338,7 +338,17 @@ class _ChunkLossCceFused(torch.autograd.Function):
         valid = labels != ignore_index
         loss = torch.where(valid, logsumexp - correct, torch.zeros_like(logsumexp)).sum()
 
-        ctx.save_for_backward(hidden, weight, labels, logsumexp, logits_buffer)
+        ctx.save_for_backward(
+            hidden if not store_logits or ctx.needs_input_grad[1] else None,
+            weight if not store_logits or ctx.needs_input_grad[0] else None,
+            labels,
+            logsumexp,
+            logits_buffer,
+        )
+        ctx.hidden_shape = hidden.shape
+        ctx.hidden_dtype = hidden.dtype
+        ctx.weight_shape = weight.shape
+        ctx.weight_dtype = weight.dtype
         ctx.vt = vt
         ctx.ignore_index = ignore_index
         ctx.store_logits = store_logits
@@ -348,10 +358,10 @@ class _ChunkLossCceFused(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         hidden, weight, labels, logsumexp, logits_buffer = ctx.saved_tensors
-        token_count, _ = hidden.shape
-        vocab_size = weight.shape[0]
+        token_count, hidden_size = ctx.hidden_shape
+        vocab_size = ctx.weight_shape[0]
         vt = ctx.vt
-        device = hidden.device
+        device = labels.device
         store_logits = ctx.store_logits
 
         tiles = _tile_ranges(vocab_size, vt)
@@ -361,9 +371,17 @@ class _ChunkLossCceFused(torch.autograd.Function):
             start_event = torch.accelerator.Event()
             start_event.record(current_stream)
 
-        grad_hidden = torch.zeros(token_count, hidden.shape[1], dtype=torch.float32, device=device)
-        grad_weight = torch.empty(vocab_size, hidden.shape[1], dtype=weight.dtype, device=device)
-        slots = [torch.empty(token_count, vt, dtype=hidden.dtype, device=device) for _ in range(BUFFER_COUNT)]
+        grad_hidden = (
+            torch.zeros(token_count, hidden_size, dtype=torch.float32, device=device)
+            if ctx.needs_input_grad[0]
+            else None
+        )
+        grad_weight = (
+            torch.empty(vocab_size, hidden_size, dtype=ctx.weight_dtype, device=device)
+            if ctx.needs_input_grad[1]
+            else None
+        )
+        slots = [torch.empty(token_count, vt, dtype=ctx.hidden_dtype, device=device) for _ in range(BUFFER_COUNT)]
         matmul_events = None if store_logits else [torch.accelerator.Event() for _ in tiles]
         kernel_events = [torch.accelerator.Event() for _ in tiles]
         gradient_events = [torch.accelerator.Event() for _ in tiles] if store_logits else None
@@ -430,8 +448,10 @@ class _ChunkLossCceFused(torch.autograd.Function):
             tile = slots[index % BUFFER_COUNT]
             if stop - start < vt:
                 tile = tile[:, : stop - start]
-            torch.mm(tile.t(), hidden, out=grad_weight[start:stop])
-            torch.addmm(grad_hidden, tile, weight[start:stop], out=grad_hidden)
+            if grad_weight is not None:
+                torch.mm(tile.t(), hidden, out=grad_weight[start:stop])
+            if grad_hidden is not None:
+                torch.addmm(grad_hidden, tile, weight[start:stop], out=grad_hidden)
             if store_logits:
                 gradient_events[index].record(current_stream)
 
@@ -440,14 +460,18 @@ class _ChunkLossCceFused(torch.autograd.Function):
             if not store_logits and len(tiles) > 1:
                 del slot
             del tile, slots
-            grad_hidden.mul_(grad_output)
-            grad_hidden = grad_hidden.to(hidden.dtype)
-            _scale_grad_weight_(grad_weight, grad_output)
+            if grad_hidden is not None:
+                grad_hidden.mul_(grad_output)
+                grad_hidden = grad_hidden.to(ctx.hidden_dtype)
+            if grad_weight is not None:
+                _scale_grad_weight_(grad_weight, grad_output)
         else:
             # Preserve the original rounding order and out-of-place scaling.
-            grad_hidden = grad_hidden.to(hidden.dtype)
-            grad_hidden = grad_hidden * grad_output
-            grad_weight = grad_weight * grad_output
+            if grad_hidden is not None:
+                grad_hidden = grad_hidden.to(ctx.hidden_dtype)
+                grad_hidden = grad_hidden * grad_output
+            if grad_weight is not None:
+                grad_weight = grad_weight * grad_output
         return grad_hidden, grad_weight, None, None, None, None, None
 
 

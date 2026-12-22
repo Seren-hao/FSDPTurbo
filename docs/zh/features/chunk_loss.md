@@ -4,7 +4,7 @@
 
 ## 功能原理
 
-大词表模型中，`lm_head`的完整logits形状为`[batch, seq_len, vocab_size]`。普通`chunk_loss`按`chunk_size`分块计算logits和损失。冻结`lm_head.weight`时（例如仅训练LoRA适配器），每块仍计算传回隐藏层的梯度，但跳过输出层权重梯度的分配和累加。此优化仅适用于普通`chunk_loss`路径。
+大词表模型中，`lm_head`的完整logits形状为`[batch, seq_len, vocab_size]`。普通`chunk_loss`按`chunk_size`分块计算logits和损失。冻结`lm_head.weight`时（例如仅训练LoRA适配器），每块仍计算传回隐藏层的梯度，但跳过输出层权重梯度的分配和累加。此优化适用于普通`chunk_loss`和CCE融合实现。
 
 ## 配置方法
 
