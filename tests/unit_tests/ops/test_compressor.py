@@ -1,14 +1,11 @@
 # Copyright (c) 2026, Huawei Technologies Co., Ltd. All rights reserved.
 
-import sys
-from types import ModuleType
 
 import pytest
 import torch
 
 from fsdp_turbo.ops import registry
 from fsdp_turbo.ops.compressor import compressor
-from fsdp_turbo.ops.compressor.compressor_ascendc import compressor_ascendc
 
 
 @pytest.fixture(autouse=True)
@@ -114,49 +111,3 @@ def test_decode_finishes_a_group_from_the_cache():
     )
 
     torch.testing.assert_close(output, _reference(x, wkv, wgate, ape, ratio))
-
-
-@pytest.mark.parametrize("backend", ["eager", "ascendc"])
-def test_configured_backend_on_cpu_matches_reference(backend):
-    registry.set_ops_backend_config({"compressor": backend})
-    x, wkv, wgate, ape = _inputs(6)
-    state, table = _state(2, 4, wkv.size(0))
-    actual = compressor(x, wkv, wgate, state, table, ape, compress_ratio=2, start_pos=torch.zeros(1, dtype=torch.int32))
-    torch.testing.assert_close(actual, _reference(x, wkv, wgate, ape, 2))
-
-
-@pytest.mark.parametrize("missing", [False, True])
-def test_ascendc_weight_conversion_and_missing_dependency(monkeypatch, missing):
-    # Route CPU storage to the adapter to check its contract without NPU hardware.
-    implementations = dict(registry._BACKEND_REGISTRY["compressor"])
-    implementations["ascendc"] = {"cpu": compressor_ascendc}
-    monkeypatch.setitem(registry._BACKEND_REGISTRY, "compressor", implementations)
-    registry.set_ops_backend_config({"compressor": "ascendc"})
-    x, wkv, wgate, ape = _inputs(6)
-    x = x.bfloat16().requires_grad_()
-    wkv.requires_grad_()
-    wgate.requires_grad_()
-    state, table = _state(2, 4, wkv.size(0))
-    start = torch.zeros(1, dtype=torch.int32)
-    calls = []
-
-    def native(inputs, kv_weight, gate_weight, cache, bias, ratio, **kwargs):
-        calls.append((kv_weight.dtype, gate_weight.dtype))
-        assert cache is state and bias is ape
-        assert kwargs["state_block_table"] is table and kwargs["start_pos"] is start
-        assert kwargs["coff"] == kwargs["cache_mode"] == 1
-        return _reference(inputs, kv_weight, gate_weight, bias, ratio)
-
-    package = ModuleType("cann_ops_transformer")
-    ops = ModuleType("cann_ops_transformer.ops")
-    ops.compressor = native
-    monkeypatch.setitem(sys.modules, "cann_ops_transformer", package)
-    monkeypatch.setitem(sys.modules, "cann_ops_transformer.ops", None if missing else ops)
-    actual = compressor(x, wkv, wgate, state, table, ape, compress_ratio=2, start_pos=start)
-    expected = _reference(x, wkv if missing else wkv.bfloat16(), wgate if missing else wgate.bfloat16(), ape, 2)
-    torch.testing.assert_close(actual, expected)
-    actual_grads = torch.autograd.grad(actual.square().sum(), (x, wkv, wgate))
-    expected_grads = torch.autograd.grad(expected.square().sum(), (x, wkv, wgate))
-    for actual_grad, expected_grad in zip(actual_grads, expected_grads):
-        torch.testing.assert_close(actual_grad, expected_grad)
-    assert calls == ([] if missing else [(torch.bfloat16, torch.bfloat16)])

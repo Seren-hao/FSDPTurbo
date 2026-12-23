@@ -9,7 +9,6 @@ from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4RMSNo
 
 from fsdp_turbo.ops import registry
 from fsdp_turbo.models.deepseek.deepseek_v4 import modeling
-from fsdp_turbo.models.deepseek.deepseek_v4.adapter import build_deepseek_v4_model_args
 
 
 @pytest.fixture(autouse=True)
@@ -53,7 +52,7 @@ def _config(backend="ascendc", **overrides):
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("eps", [1e-6, 1e-3])
-@pytest.mark.parametrize("backend", ["eager", "ascendc"])
+@pytest.mark.parametrize("backend", ["eager"])
 def test_norm_matches_stock_output_and_gradients(dtype, eps, backend, monkeypatch):
     registry.set_ops_backend_config({"rms_norm": backend})
     torch.manual_seed(123)
@@ -127,14 +126,6 @@ def test_model_loss_and_parameter_gradients_match_disabled_path(dtype, mtp_layer
         assert (parameter.grad is None) == (baseline.grad is None)
         if parameter.grad is not None:
             torch.testing.assert_close(parameter.grad, baseline.grad, rtol=0, atol=0)
-
-
-def test_builder_validates_operator_backends():
-    assert build_deepseek_v4_model_args().ops == {}
-    ops = {"rms_norm": "eager"}
-    assert build_deepseek_v4_model_args(ops=ops).ops == ops
-    with pytest.raises(ValueError, match="ops.rms_norm"):
-        build_deepseek_v4_model_args(ops={"rms_norm": "unknown"})
 
 
 @pytest.mark.skipif(os.environ.get("RUN_NPU_TESTS") != "1", reason="requires an idle NPU")

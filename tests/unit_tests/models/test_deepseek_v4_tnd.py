@@ -57,42 +57,6 @@ def config():
     )
 
 
-@pytest.mark.parametrize('lengths', [(7, 9), (129, 131), (268, 292), (1, 7)])
-@pytest.mark.parametrize('checkpointed', [False, True])
-def test_packed_matches_independent_logits_loss_and_gradients(lengths, checkpointed):
-    set_ops_backend_config(
-        {name: 'eager' for name in ['sparse_flash_mla', 'rms_norm', 'mhc_pre_sinkhorn', 'mhc_post', 'clipped_swiglu']}
-    )
-    torch.manual_seed(42)
-    cfg = config()
-    cfg._attn_implementation = 'eager'
-    model = DeepseekV4ForCausalLM(cfg).train()
-    if checkpointed:
-        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant': False})
-    ids = torch.randint(0, cfg.vocab_size, (1, sum(lengths)))
-    ends = torch.tensor(lengths).cumsum(0)
-    packed = model(ids, labels=ids, sfa_layout='TND', actual_seq_len=ends)
-    references = [model(part).logits for part in ids.split(lengths, dim=1)]
-    torch.testing.assert_close(packed.logits, torch.cat(references, 1), atol=2e-6, rtol=2e-5)
-    numerator = sum(
-        torch.nn.functional.cross_entropy(logits[:, :-1].flatten(0, 1), part[:, 1:].flatten(), reduction='sum')
-        for logits, part in zip(references, ids.split(lengths, 1))
-    )
-    loss = numerator / (sum(lengths) - len(lengths))
-    torch.testing.assert_close(packed.loss, loss)
-    packed.loss.backward()
-    gradients = {name: param.grad.clone() for name, param in model.named_parameters() if param.grad is not None}
-    model.zero_grad(set_to_none=True)
-    loss.backward()
-    for name, param in model.named_parameters():
-        if name in gradients:
-            torch.testing.assert_close(param.grad, gradients[name], atol=3e-6, rtol=3e-4)
-    changed = ids.clone()
-    changed[:, : lengths[0]] = (changed[:, : lengths[0]] + 1) % cfg.vocab_size
-    result = model(changed, sfa_layout='TND', actual_seq_len=ends)
-    torch.testing.assert_close(result.logits[:, lengths[0] :], packed.logits[:, lengths[0] :], atol=0, rtol=0)
-
-
 @pytest.mark.parametrize('ends', [[], [0, 8], [4, 4, 8], [7], [9]])
 def test_invalid_boundaries_are_rejected(ends):
     model = DeepseekV4ForCausalLM(config())

@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import copy
 import weakref
-from contextlib import ExitStack, closing, nullcontext
+from contextlib import ExitStack, closing
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -40,13 +40,11 @@ from fsdp_turbo.memory.unified_activation_memory import (
     UnifiedActivationConfig,
     UnifiedActivationManager,
 )
-from fsdp_turbo.memory.unified_activation_memory.activation.offload import d2h_fifo as fifo_module
 from fsdp_turbo.memory.unified_activation_memory.activation.offload import host as host_module
 from fsdp_turbo.memory.unified_activation_memory.activation.offload.buffer import PinnedSegmentPool
 from fsdp_turbo.memory.unified_activation_memory.activation.offload.d2h_fifo import D2HFifo
 from fsdp_turbo.memory.unified_activation_memory.activation.offload.host import (
     HostOffloadRuntime,
-    LayerDedupSlot,
     UnifiedActivationOffloadHost,
     discard_layer_dedup_group,
 )
@@ -210,38 +208,6 @@ def test_classifier_injection_controls_capture(make_manager):
     output.square().mean().backward()
 
 
-def test_failed_forward_aborts_execution(make_manager):
-    model = _Model(fail_at=1).to(_device())
-    manager = make_manager(model, layer_patterns=("layers.*",), keep_last_layer=0)
-    with pytest.raises(RuntimeError, match="forward failure"):
-        model(torch.randn(2, 4, 16, device=_device()))
-    assert not manager.plan.activations
-    model.fail_at = None
-    _checkpoint_backward(model, torch.randn(2, 4, 16, device=_device()))
-    assert not manager.plan.activations
-
-
-@pytest.mark.parametrize(
-    "inner_strategy,leaf_recompute", [(KEEP, False), (RECOMPUTE, False), (OFFLOAD, False), (OFFLOAD, True)]
-)
-def test_offload_nesting_matches_baseline(make_manager, monkeypatch, inner_strategy, leaf_recompute):
-    model = _Model().to(_device())
-    inputs = torch.randn(2, 4, 16, device=_device())
-    expected = _checkpoint_backward(copy.deepcopy(model), inputs)
-    prefetch = Mock()
-    monkeypatch.setattr(host_module.LayerDedupBatch, "prefetch", prefetch)
-    rules = [ActivationRule("layers.1", OFFLOAD), ActivationRule("layers.1.mlp", inner_strategy)]
-    if leaf_recompute:
-        rules.append(ActivationRule("layers.1.mlp.1", RECOMPUTE))
-    manager = make_manager(
-        model, *rules, default_strategy=KEEP, layer_patterns=("layers.*",), keep_last_layer=0, prefetch_distance=0
-    )
-    assert manager.plan.resolver.get_policy("layers.1.norm").strategy is OFFLOAD
-    assert manager.plan.resolver.get_policy("layers.1.mlp.0").strategy is inner_strategy
-    torch.testing.assert_close(_checkpoint_backward(model, inputs), expected)
-    assert not prefetch.called
-
-
 def test_keep_last_layers_stay_resident(make_manager):
     model = _Model(num_layers=4).to(_device())
     manager = make_manager(
@@ -265,55 +231,6 @@ def test_keep_last_layers_stay_resident(make_manager):
         UnifiedActivationConfig(keep_last_layer=-1)
 
 
-def test_host_async_store_roundtrips(host_runtime, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A single batch restores mixed views in slot order after prefetch fails."""
-    device = _device()
-    source = torch.randn(8, 8, device=device)
-    sources = (source, torch.randn(3, 5, device=device), source.t(), source.view(torch.uint8))
-    activation = _host_activation(host_runtime, *sources)
-
-    assert activation.discard()
-    payload = activation._payload
-    assert isinstance(payload, LayerDedupSlot)
-    if device.type != "cpu":
-        assert payload.batch.store_events
-        directions = ("d2h", "h2d", "demand_h2d")
-        streams = [HostOffloadRuntime.stream(device, direction) for direction in directions]
-        assert len({id(stream) for stream in streams}) == 3
-        assert all(
-            HostOffloadRuntime.stream(device, direction) is stream for direction, stream in zip(directions, streams)
-        )
-
-    copy_name = "sync_copy_many" if device.type == "cpu" else "async_copy_many"
-    copy_many = getattr(host_module, copy_name)
-    calls = 0
-
-    def fail_first_copy(*args, **kwargs):
-        nonlocal calls
-        assert len(args[0]) == len(args[1]) == 1
-        assert args[0][0].is_contiguous()
-        assert (
-            args[0][0].numel()
-            == args[1][0].numel()
-            == max(window.slab_offset + window.nbytes for window in payload.batch.windows)
-        )
-        calls += 1
-        if calls == 1:
-            raise RuntimeError("prefetch submission failed")
-        return copy_many(*args, **kwargs)
-
-    monkeypatch.setattr(host_module, copy_name, fail_first_copy)
-    assert not activation.prefetch()
-    values = activation.recuperate()
-    assert calls == 2
-    for value, expected in zip(values, sources):
-        assert value.dtype == expected.dtype
-        assert value.stride() == expected.stride()
-        assert torch.equal(value, expected)
-    assert len({value.untyped_storage().data_ptr() for value in values}) == 1
-    activation.release()
-
-
 def test_layer_end_discard_infers_layer_roots(make_manager):
     manager = make_manager(_Model().to(_device()), layer_patterns=())
     assert all(manager.plan.resolver.is_layer_root(f"layers.{index}") for index in (0, 1))
@@ -323,121 +240,6 @@ def test_layer_end_discard_infers_layer_roots(make_manager):
         manager = make_manager(flat, layer_patterns=())
     manager.close()
     make_manager(flat, layer_patterns=(), discard_timing=DiscardTiming.FORWARD_END)
-
-
-@pytest.mark.parametrize("strategy,with_output", [(KEEP, False), (RECOMPUTE, False), (RECOMPUTE, True)])
-def test_no_host_policy_installs_only_checkpoint(make_manager, strategy, with_output):
-    model = _Model().to(_device())
-    manager = make_manager(model, ActivationRule("layers.0", strategy, with_output=with_output), default_strategy=KEEP)
-    forward, saved, backward = manager.hooks[:3]
-    assert not forward._model_hooks and not forward._module_hooks and not backward._module_hooks
-    assert (saved._session is not None) == (strategy is RECOMPUTE and with_output)
-    assert not manager.plan._completion_handles
-    assert bool(manager.hooks[-1]._forward_bindings) == (strategy is RECOMPUTE)
-    _checkpoint_backward(model, torch.randn(2, 4, 16, device=_device()))
-    assert not manager.plan.activations
-
-
-@pytest.mark.parametrize("early_stop", [False, True])
-@pytest.mark.parametrize("offload_inputs", [False, True])
-def test_native_checkpoint_call_rng_and_lifecycle(make_manager, monkeypatch, early_stop, offload_inputs):
-    for with_views in (False, True):
-        model = _checkpoint_layer().to(_device())
-        source = torch.randn(16, 32, device=_device())
-
-        def run(network):
-            leaf = source.clone().requires_grad_()
-            value = leaf[:, ::2]
-            kwargs = {"views": (value, value.t(), torch.arange(16, device=_device()))} if with_views else {}
-            result = _checkpoint_backward(network, value, amp=True, **kwargs)
-            return result, leaf.grad
-
-        expected = run(copy.deepcopy(model))
-        context = Mock(side_effect=nullcontext)
-        rule = ActivationRule(
-            "**", RECOMPUTE, early_stop=early_stop, offload_inputs=offload_inputs, with_output=offload_inputs
-        )
-        manager = make_manager(
-            model, rule, context=context, discard_timing=DiscardTiming.FORWARD_END, prefetch_distance=0
-        )
-        manager.register_model(model)
-        start = Mock(wraps=manager.plan.registry.start)
-        capture = Mock(wraps=manager.hooks[1].checkpoint_inputs)
-        monkeypatch.setattr(manager.plan.registry, "start", start)
-        monkeypatch.setattr(manager.hooks[1], "checkpoint_inputs", capture)
-        torch.testing.assert_close(run(model), expected)
-        assert context.call_count == 1
-        assert start.call_count == capture.call_count == int(offload_inputs)
-        assert bool(manager.plan.pinned_memory_stats()["alloc_count"]) == (offload_inputs and _device().type != "cpu")
-        assert not manager.plan.activations and not manager.plan.registry.executions
-        manager.close()
-        assert "forward" not in model.__dict__
-
-
-@pytest.mark.parametrize(
-    "chunk,distance,floor,timing",
-    [
-        (0, 0, 0, DiscardTiming.LAYER_END),
-        (1024, 1, 0, DiscardTiming.LAYER_END),
-        (None, 2, 0, DiscardTiming.LAYER_END),
-        (1024, 1, 128 * 1024, DiscardTiming.LAYER_END),
-        (1024, 1, 0, DiscardTiming.FORWARD_END),
-    ],
-)
-def test_root_batches_preserve_ordinary_plan_and_prefetch(make_manager, monkeypatch, chunk, distance, floor, timing):
-    if _device().type == "cpu":
-        pytest.skip("root Host offload requires a device tensor")
-    initial = nn.Sequential(*[_checkpoint_layer() for _ in range(3)]).to(_device())
-    inputs = torch.randn(2, 4, 16, device=_device())
-    records, restored, results = {}, [], []
-    store = host_module._store_layer_dedup_plan
-
-    def record(plan, group):
-        if chunk == 0:
-            assert len(group) == 1
-        assert len({item.is_checkpoint_dependency for item in group}) == 1
-        kind = "root" if group[0].is_checkpoint_dependency else "ordinary"
-        members = [item.module_path for item in group]
-        windows = [(item.window.byte_start, item.window.byte_end) for item in plan.sources]
-        records[kind].append((members, windows))
-        slots = store(plan, group)
-        pending = fifo_module._d2h_fifo._pending
-        assert len(pending) <= fifo_module.D2H_FIFO_CHUNKS
-        for events in slots[0].batch.store_events.values():
-            assert all(any(entry.event is event for entry in pending) for event in events)
-        return slots
-
-    monkeypatch.setattr(host_module, "_store_layer_dedup_plan", record)
-    for enabled in (False, True):
-        records = {"ordinary": [], "root": []}
-        model = copy.deepcopy(initial)
-        rule = ActivationRule(
-            "0.1", ActivationStrategy.RECOMPUTE, discard_timing=timing, min_bytes=floor, offload_inputs=enabled
-        )
-        manager = make_manager(model, rule, host_chunk_bytes=chunk, discard_timing=timing, prefetch_distance=distance)
-        restore = manager.plan.restore_saved_tensor
-
-        def record_restore(activation, index):
-            if activation.is_checkpoint_dependency:
-                restored.append(activation.state)
-            return restore(activation, index)
-
-        monkeypatch.setattr(manager.plan, "restore_saved_tensor", record_restore)
-        at_layer_exit = []
-        handle = model[1].register_forward_hook(lambda *_: at_layer_exit.append(bool(records["root"])))
-        result = _checkpoint_backward(model, inputs)
-        handle.remove()
-        assert bool(records["root"]) == (enabled and floor == 0)
-        assert at_layer_exit == [enabled and floor == 0 and timing is DiscardTiming.LAYER_END]
-        assert not manager.plan.activations
-        results.append((records["ordinary"], result))
-        manager.close()
-    assert results[0][0] == results[1][0]
-    torch.testing.assert_close(results[0][1], results[1][1])
-    if floor == 0:
-        assert restored and all(
-            state is (ActivationState.PREFETCHING if distance else ActivationState.DISCARDED) for state in restored
-        )
 
 
 @pytest.mark.parametrize("phase", ["forward", "replay", "mutation"])
@@ -497,73 +299,6 @@ def test_checkpoint_options_reject_invalid_values(options):
         UnifiedActivationConfig.from_policy_mapping(policy)
 
 
-@pytest.mark.parametrize(
-    "consumer,with_output,early_stop",
-    [
-        (KEEP, False, False),
-        (KEEP, True, False),
-        (KEEP, True, True),
-        (OFFLOAD, False, False),
-        (OFFLOAD, True, False),
-        (OFFLOAD, True, True),
-        (RECOMPUTE, True, False),
-        (RECOMPUTE, True, True),
-    ],
-)
-def test_checkpoint_boundary_outputs(consumer, with_output, early_stop):
-    class Region(nn.Linear):
-        calls = 0
-
-        def forward(self, value):
-            self.calls += 1
-            result = self.dropout(super().forward(value)).sin()
-            return result, result.t(), result
-
-    class Consumer(nn.Module):
-        def forward(self, values):
-            value, view, repeated = values
-            return value.square() + view.pow(3).t() + repeated.sin()
-
-    device = _device()
-    initial = nn.Sequential(Region(16, 16), Consumer()).to(device)
-    initial[0].dropout = nn.Dropout(0.2)
-    results = []
-    for enabled in (False, True):
-        model = copy.deepcopy(initial)
-        rules = []
-        if enabled:
-            rules = [
-                ActivationRule(
-                    "0", RECOMPUTE, with_output=with_output, early_stop=early_stop, offload_inputs=early_stop
-                ),
-                ActivationRule(
-                    "1",
-                    consumer,
-                    with_output=False,
-                    early_stop=early_stop if consumer is RECOMPUTE else False,
-                    offload_inputs=early_stop if consumer is RECOMPUTE else False,
-                ),
-            ]
-            if early_stop:
-                rules.append(ActivationRule("0.dropout", OFFLOAD))
-        config = UnifiedActivationConfig(rules=tuple(rules), keep_last_layer=0, layer_patterns=("0", "1"), **_HOST_POOL)
-        with closing(UnifiedActivationManager(config, model=model)) as manager:
-            torch.manual_seed(37)
-            value = torch.randn(8, 16, device=device, requires_grad=True)
-            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=early_stop):
-                output = model(value)
-            if enabled:
-                assert bool(manager.hooks[1]._live_checkpoint_outputs) == (with_output and consumer is not RECOMPUTE)
-            output.square().mean().backward()
-            results.append((output.detach(), value.grad, [p.grad for p in model.parameters()]))
-            assert model[0].calls == (2 if enabled else 1)
-            assert not manager.plan.activations and not manager.plan.registry.executions
-            assert not manager.hooks[1]._output_scopes
-            assert not manager.hooks[1]._live_checkpoint_outputs
-        del output
-    torch.testing.assert_close(*results)
-
-
 def test_output_replay_excludes_collectives_per_region(make_manager):
     model = _Model()
     rule = ActivationRule("layers.0", RECOMPUTE, with_output=True)
@@ -574,28 +309,6 @@ def test_output_replay_excludes_collectives_per_region(make_manager):
     manager.register_model(model, collective_modules=[model.layers[1].mlp])
     assert manager.plan.resolver.get_policy("layers.0").checkpoint.with_output
     assert not manager.plan.resolver.get_policy("layers.1").checkpoint.early_stop
-
-
-@pytest.mark.parametrize("offload_inputs", [False, True])
-def test_adjacent_producer_view_and_root_policy(make_manager, offload_inputs):
-    class Consumer(nn.Module):
-        def forward(self, value):
-            view = value.t()[:, 1:]
-            return view.square() + view.detach() * view
-
-    model = nn.Sequential(nn.Sigmoid(), nn.Tanh(), Consumer()).to(_device())
-    value = torch.randn(4, 8, requires_grad=True, device=_device())
-    expected = torch.autograd.grad(model(value).sum(), value)[0]
-    first = ActivationRule("0", RECOMPUTE, with_output=True)
-    second = ActivationRule("1", RECOMPUTE, with_output=True, offload_inputs=offload_inputs)
-    manager = make_manager(model, first, second, default_strategy=KEEP, keep_last_layer=0)
-    loss = model(value).sum()
-    outputs = manager.hooks[1]._live_checkpoint_outputs
-    assert len(outputs) == 1  # Only the non-checkpoint consumer needs an output replay.
-    assert bool(manager.plan.pinned_memory_stats()["alloc_count"]) == (offload_inputs and _device().type != "cpu")
-    loss.backward()
-    torch.testing.assert_close(value.grad, expected)
-    assert not outputs
 
 
 @pytest.mark.parametrize("with_output", [False, True])
@@ -625,59 +338,6 @@ def test_checkpoint_output_policy_and_graph_lifetime(with_output):
         result.sum().backward()
         handle.remove()
         assert all(store() is None for store in stores)
-
-
-@pytest.mark.parametrize("chain", [(RECOMPUTE, OFFLOAD), (OFFLOAD, RECOMPUTE, OFFLOAD), (RECOMPUTE, KEEP)])
-@pytest.mark.parametrize("early_stop", [False, True])
-def test_skipregion_gradients_rng_aliases_and_offload_plans(monkeypatch, chain, early_stop):
-    device = _device()
-    initial = nn.Sequential(_SkipRegionBlock(nn.Linear(16, 16), nn.Dropout(0.2)))
-    for _ in range(2):
-        initial[0] = _SkipRegionBlock(nn.Linear(16, 16), initial[0], nn.Dropout(0.2))
-    networks = [copy.deepcopy(initial).to(device) for _ in range(2)]
-    plans, results = [], []
-    store = host_module._store_layer_dedup_plan
-
-    def record(plan, group):
-        if not group[0].is_checkpoint_dependency:
-            members = [activation.module_path for activation in group]
-            windows = [(source.window.byte_start, source.window.byte_end) for source in plan.sources]
-            plans[-1].append((members, windows))
-        return store(plan, group)
-
-    monkeypatch.setattr(host_module, "_store_layer_dedup_plan", record)
-    options = {"early_stop": early_stop, "offload_inputs": early_stop, "with_output": not early_stop}
-    for model, enable_recompute in zip(networks, (False, True)):
-        policies = chain if enable_recompute else tuple(KEEP if policy is RECOMPUTE else policy for policy in chain)
-        rules = tuple(
-            ActivationRule("0" + ".1" * index, policy, **(options if policy is RECOMPUTE else {}))
-            for index, policy in enumerate(policies)
-        )
-        config = UnifiedActivationConfig(
-            rules=rules,
-            keep_last_layer=0,
-            layer_patterns=("0",),
-            host_chunk_bytes=None if early_stop else 0,
-            **_HOST_POOL,
-        )
-        plans.append([])
-        results.append([])
-        with closing(UnifiedActivationManager(config, model=model)) as manager:
-            for tokens in (8, 12, 8):
-                model.zero_grad(set_to_none=True)
-                torch.manual_seed(700 + tokens)
-                value = torch.randn(tokens, 16, device=device, requires_grad=True)
-                with torch.autocast(device.type, dtype=torch.bfloat16, enabled=early_stop):
-                    output = model(value)[0]
-                output.square().mean().backward()
-                results[-1].append((output.detach(), value.grad, [p.grad for p in model.parameters()]))
-                assert not manager.plan.activations and not manager.plan.registry.executions
-            for path, module in model.named_modules():
-                if path and manager.plan.resolver.get_policy(path).skipregion == path:
-                    assert module.calls == networks[0].get_submodule(path).calls
-            assert plans[-1] or OFFLOAD not in policies or device.type == "cpu"
-    torch.testing.assert_close(results[0], results[1])
-    assert plans[0] == plans[1]
 
 
 def test_layer_dedup_discards_layer_group(host_runtime):

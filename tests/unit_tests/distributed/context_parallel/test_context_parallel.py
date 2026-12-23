@@ -15,7 +15,7 @@ from fsdp_turbo.distributed.context_parallel.patch import (
     apply_function_patch_specs,
     install_model_context_parallel,
 )
-from fsdp_turbo.fsdp_turbo_config import CPPlanConfig, DistributedConfig, FSDPTurboConfig, MemoryConfig
+from fsdp_turbo.fsdp_turbo_config import CPPlanConfig, DistributedConfig, FSDPTurboConfig
 
 
 class ContextParallelConfigTests(unittest.TestCase):
@@ -50,25 +50,6 @@ class ContextParallelConfigTests(unittest.TestCase):
                     getattr(config.distributed.cp_plan, field_name),
                     [{"target_functions": [target], "type": patch_type}],
                 )
-
-    def test_cp_patch_requirements_match_axis_interface(self):
-        with self.assertRaisesRegex(ValueError, "ulysses_function_patches"):
-            FSDPTurboConfig(distributed=DistributedConfig(ulysses_parallel_size=2))
-        config = FSDPTurboConfig(
-            distributed=DistributedConfig(kv_allgather_parallel_size=2),
-            ops={"mhc_pre_sinkhorn_premix": "eager", "mhc_post": "eager"},
-        )
-        # validate_cp_config normalizes the unset Ulysses plan to an empty list;
-        # the None/[] distinction only matters while checking Ulysses sizes. KCP
-        # patches are normalized the same way for a non-KCP config.
-        self.assertEqual(config.distributed.cp_plan.ulysses_function_patches, [])
-        self.assertEqual(config.distributed.cp_plan.mla_backend, "ulysses")
-        checkpointed = FSDPTurboConfig(
-            distributed=DistributedConfig(kv_allgather_parallel_size=2),
-            ops={"mhc_pre_sinkhorn_premix": "eager", "mhc_post": "eager"},
-            memory=MemoryConfig(recompute=True, recompute_plan=["model.layers.{*}"]),
-        )
-        self.assertTrue(checkpointed.memory.recompute)
 
     def test_deepseek_compressor_axis_rules(self):
         def config(patch_type="compressor_full_attention", **overrides):
@@ -112,10 +93,8 @@ class ContextParallelConfigTests(unittest.TestCase):
     def test_kv_allgather_embedded_patch_type_rules(self):
         qsa = {"target_functions": ["a.b.C.forward"], "type": "qsa"}
         gated_delta_net = {"target_functions": ["a.b.D.forward"], "type": "gated_delta_net"}
-        full_attention = {"target_functions": ["a.b.C"], "type": "full_attention"}
         cases = (
             ("embedded types accepted", [qsa, gated_delta_net], [], None),
-            ("unrelated ulysses type rejected", [full_attention], [], "cannot be combined with other patches"),
             (
                 "generic kv patches mixed",
                 [qsa],

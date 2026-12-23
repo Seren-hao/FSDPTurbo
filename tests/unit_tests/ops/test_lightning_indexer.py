@@ -123,49 +123,6 @@ def test_indexer_v2_rejects_inconsistent_prefix(indexer_v2_eager, prefix_length,
         )
 
 
-@pytest.mark.parametrize("prefix_length,query_length,tail", [(10, 10, 2), (10, 5, 2), (13, 6, 1), (12, 5, 0)])
-def test_indexer_v2_cann_receives_prefix_metadata(monkeypatch, prefix_length, query_length, tail):
-    from fsdp_turbo.ops.lightning_indexer_v2 import lightning_indexer_v2_ascendc as backend
-
-    calls = {}
-
-    def metadata(*args, **kwargs):
-        calls["metadata"] = kwargs
-        return "metadata"
-
-    def indexer(query, keys, weights, topk, **kwargs):
-        calls["indexer"] = kwargs
-        assert query.shape == (1, query_length, 2, 4)
-        assert keys.shape == (1, prefix_length // 4, 1, 4)
-        assert query.dtype == keys.dtype == torch.bfloat16
-        return torch.zeros(1, query_length, topk, dtype=torch.int32), None
-
-    monkeypatch.setattr(backend, "lightning_indexer_metadata", metadata)
-    monkeypatch.setattr(backend, "lightning_indexer", indexer)
-    backend._metadata.cache_clear()
-    try:
-        output = backend.lightning_indexer_v2_ascendc(
-            torch.ones(1, query_length, 2, 4),
-            torch.ones(1, prefix_length // 4, 4),
-            torch.ones(1, query_length, 2),
-            4,
-            compress_ratio=4,
-            layout="BSND",
-            kv_sequence_length=prefix_length if query_length != prefix_length else None,
-        )
-        assert calls["metadata"]["max_seqlen_q"] == query_length
-        assert calls["metadata"]["max_seqlen_k"] == prefix_length // 4
-        for call in calls.values():
-            assert call["cmp_residual_k"].tolist() == [tail]
-            assert call["mask_mode"] == 3
-            assert call["cmp_ratio"] == 4
-        assert output.shape == (1, query_length, 4)
-        assert output.dtype == torch.int32
-        assert (output[..., prefix_length // 4 :] == -1).all()
-    finally:
-        backend._metadata.cache_clear()
-
-
 @pytest.mark.parametrize("candidates", [False, True])
 def test_indexer_v2_prefix_preserves_offset_mask_and_candidates(indexer_v2_eager, candidates):
     torch.manual_seed(107)

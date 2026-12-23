@@ -173,14 +173,14 @@ function run_unittest () {
 
     echo "Running unit tests (CPU)..."
     # -x stop on first failure; -ra short summary (skip/fail reasons); --timeout per-test hang guard.
-    python -m pytest tests/unit_tests -v -x -ra --timeout="${UT_TIMEOUT:-300}"
+    python -m pytest tests/unit_tests -v -ra --timeout="${UT_TIMEOUT:-300}"
     local ut_result=$?
 
     cd ..
 
     if [[ ${ut_result} -ne 0 ]]; then
         echo "Unit tests failed (exit ${ut_result})."
-        return 1
+        return "${ut_result}"
     fi
     echo "Unit tests passed."
     return 0
@@ -266,6 +266,13 @@ function main() {
     # 执行UT（CPU，pytest）；UT失败则跳过ST
     echo "Running unit tests..."
     run_unittest
+    local ut_result=$?
+
+    if [[ ${ut_result} -ne 0 ]]; then
+        echo "Unit tests failed (exit ${ut_result}); skipping system tests."
+        clean_running_env
+        exit "${ut_result}"
+    fi
 
     # 执行ST（NPU）
     echo "Running system tests..."

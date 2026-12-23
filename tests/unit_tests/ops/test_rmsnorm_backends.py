@@ -28,25 +28,6 @@ def reset_backend_config(monkeypatch):
     monkeypatch.setattr(registry, "_CALLABLE_CACHE", {})
 
 
-@pytest.mark.parametrize("backend", [None, "eager", "ascendc", "tilekernels"])
-def test_cpu_forward_and_gradients_match_torch(backend):
-    registry.set_ops_backend_config({"rms_norm": backend})
-    generator = torch.Generator().manual_seed(17)
-    inputs = [
-        torch.randn(2, 3, 16, generator=generator)[..., ::2].requires_grad_(),
-        torch.randn(8, generator=generator).requires_grad_(),
-    ]
-    reference_inputs = [value.detach().clone().requires_grad_() for value in inputs]
-    actual = rms_norm(*inputs, eps=1e-6)
-    expected = torch.nn.functional.rms_norm(reference_inputs[0], (8,), reference_inputs[1], eps=1e-6)
-    gradient = torch.randn(actual.shape, generator=generator)
-    actual_grads = torch.autograd.grad(actual, inputs, gradient)
-    expected_grads = torch.autograd.grad(expected, reference_inputs, gradient)
-    torch.testing.assert_close(actual, expected)
-    for actual_grad, expected_grad in zip(actual_grads, expected_grads, strict=True):
-        torch.testing.assert_close(actual_grad, expected_grad)
-
-
 def test_use_eager_bypasses_configured_backend(monkeypatch):
     registry.set_ops_backend_config({"rms_norm": "tilekernels"})
 

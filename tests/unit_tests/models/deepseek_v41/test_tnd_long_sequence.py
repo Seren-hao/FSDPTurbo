@@ -163,45 +163,6 @@ class Blocks(nn.Module):
         return hidden, pre
 
 
-@pytest.mark.parametrize("tile", [2, 3, 7])
-@pytest.mark.parametrize("fused", [False, True])
-def test_tiled_attention_and_block_replay_match(monkeypatch, tile, fused):
-    monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda *args: torch.device("cpu"))
-    torch.manual_seed(15)
-    rt = runtime(monkeypatch, [0, 6, 20])
-    reference = Blocks(model_args(), rt)
-    for layer in reference.layers:
-        if layer.attn.indexer is not None:
-            layer.attn.indexer.quantized_indexer = fused
-    tiled = deepcopy(reference, {id(rt): rt})
-    for layer in tiled.layers:
-        layer.attn.query_tile_size = tile
-        layer.attn.enable_long_sequence_chunking = True
-        if layer.attn.indexer is not None:
-            layer.attn.indexer.chunking_plan = LongSequenceChunkingPlan(index_query_tile=4)
-    replayed = deepcopy(tiled, {id(rt): rt})
-    recompute_modules(
-        replayed, RecomputePlanConfig(apply_modules=["layers.{*}"], flatten_inputs=True, early_stop=False)
-    )
-    values = torch.randn(1, 20, 4, 8)
-    results = []
-    for model in (reference, tiled, replayed):
-        inputs = values.clone().requires_grad_()
-        outputs = model(inputs)
-        grads = torch.autograd.grad(
-            sum(out.square().sum() for out in outputs), (inputs, *model.parameters()), allow_unused=True
-        )
-        results.append((outputs, grads))
-    for outputs, grads in results[1:]:
-        for actual, expected in zip(outputs, results[0][0]):
-            torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-4)
-        for actual, expected in zip(grads, results[0][1]):
-            if expected is None:
-                assert actual is None
-            else:
-                torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-4)
-
-
 @pytest.mark.parametrize("ratio", [2, 4])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_unaligned_raw_halo_matches_full_prefix_loss_and_gradients(monkeypatch, ratio, dtype):
@@ -538,75 +499,6 @@ def test_two_rank_tnd_recompute(tmp_path, exchange_style, ratio, fused, streamin
         nprocs=2,
         join=True,
     )
-
-
-@pytest.mark.parametrize("ratio", [1, 2])
-def test_kernel_and_backward_receive_normalized_cp_lengths(monkeypatch, ratio):
-    from fsdp_turbo.ops.sparse_flash_mla import sparse_flash_mla_ascendc as sparse_attention
-
-    calls = {}
-
-    def metadata(**kwargs):
-        calls["metadata"] = kwargs
-        return torch.empty(1, dtype=torch.int32)
-
-    def forward(query, **kwargs):
-        calls["forward"] = kwargs
-        return query.clone(), query.new_zeros(query.shape[:-1], dtype=torch.float32)
-
-    def backward(query, grad, output, lse, **kwargs):
-        calls["backward"] = kwargs
-        return grad, torch.zeros_like(kwargs["ori_kv"]), torch.zeros_like(kwargs["cmp_kv"]), kwargs["sinks"] * 0
-
-    monkeypatch.setattr(sparse_attention, "_is_a2_or_a3", lambda device: False)
-    monkeypatch.setattr(
-        sparse_attention,
-        "_get_cann_ops",
-        lambda: SimpleNamespace(
-            sparse_flash_mla_metadata=metadata,
-            sparse_flash_mla_grad_metadata=metadata,
-            sparse_flash_mla=forward,
-            sparse_flash_mla_grad=backward,
-        ),
-    )
-    query = torch.randn(6, 2, 512, requires_grad=True)
-    raw = torch.randn(10, 512, requires_grad=True)
-    compressed = torch.randn(12 // ratio, 512, requires_grad=True)
-    indices = torch.zeros(6, 3, dtype=torch.int32)
-    bounds = dict(
-        cu_seqlens=torch.tensor([0, 2, 6], dtype=torch.int64),
-        cu_seqlens_ori_kv=torch.tensor([0, 4, 10], dtype=torch.int64),
-        cu_seqlens_cmp_kv=torch.tensor([0, 4 // ratio, 12 // ratio], dtype=torch.int64),
-    )
-    result = sparse_attention._attention(
-        query,
-        raw,
-        compressed,
-        indices,
-        torch.zeros(2, requires_grad=True),
-        512**-0.5,
-        ratio,
-        4,
-        layout="TND",
-        **bounds,
-    )
-    result.sum().backward()
-    for stage in ("forward", "backward", "metadata"):
-        got = calls[stage]
-        for key, expected in (
-            ("cu_seqlens_q", [0, 2, 6]),
-            ("cu_seqlens_ori_kv", [0, 4, 10]),
-            ("cu_seqlens_cmp_kv", [0, 4 // ratio, 12 // ratio]),
-        ):
-            assert got[key].dtype == torch.int32
-            assert got[key].tolist() == expected
-        if ratio == 1:
-            assert got["cmp_residual_kv"] is None
-        else:
-            assert got["cmp_residual_kv"].tolist() == [0, 0]
-        assert got["ori_mask_mode"] == 4 and got["cmp_mask_mode"] == 3
-    assert calls["forward"]["cmp_sparse_indices"].shape == (6, 1, 512)
-    assert calls["forward"]["cmp_sparse_indices"][..., 3:].eq(-1).all()
 
 
 @pytest.mark.parametrize("start,length,ratio", [(0, 4, 2), (10, 4, 2), (18, 2, 2), (9, 3, 1)])

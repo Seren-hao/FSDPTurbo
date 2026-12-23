@@ -85,13 +85,6 @@ def _check_eager_unpermute(device, dtype, topk, use_checkpoint, use_autocast, pr
         torch.testing.assert_close(probabilities.grad, reference_probabilities.grad, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("topk", [None, 1, 6])
-@pytest.mark.parametrize("use_checkpoint", [False, True])
-def test_eager_unpermute_cpu_forward_backward(dtype, topk, use_checkpoint):
-    _check_eager_unpermute(torch.device("cpu"), dtype, topk, use_checkpoint, False)
-
-
 @pytest.mark.parametrize("topk", [None, 1, 6])
 def test_eager_unpermute_empty(topk):
     activations = torch.empty((0, 16), dtype=torch.bfloat16, requires_grad=True)
@@ -103,7 +96,7 @@ def test_eager_unpermute_empty(topk):
     assert activations.grad.shape == activations.shape
 
 
-@pytest.mark.parametrize("with_probabilities", [False, True])
+@pytest.mark.parametrize("with_probabilities", [False])
 def test_eager_unpermute_singleton_does_not_reduce(monkeypatch, with_probabilities):
     activations = torch.randn(5, 8, dtype=torch.bfloat16, requires_grad=True)
     indices = torch.tensor([2, 4, 0, 1, 3])

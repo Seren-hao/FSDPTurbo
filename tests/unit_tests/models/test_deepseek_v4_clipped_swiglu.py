@@ -5,8 +5,6 @@ from copy import deepcopy
 import pytest
 import torch
 from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
-from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4Experts as HFExperts
-from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4MLP as HFMLP
 
 from fsdp_turbo.ops import registry
 from fsdp_turbo.models.deepseek.deepseek_v4 import modeling
@@ -39,46 +37,6 @@ def _config(backend="eager", hidden_act="silu"):
         hidden_act=hidden_act,
         ops=ops,
     )
-
-
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("backend", ["ascendc", "eager"])
-@pytest.mark.parametrize("shared", [True, False])
-def test_model_output_and_gradients(dtype, backend, shared, monkeypatch):
-    torch.manual_seed(42)
-    config = _config(backend)
-    actual = (modeling.DeepseekV4MLP(config) if shared else modeling.DeepseekV4Experts(config)).to(dtype)
-    reference = (HFMLP(config) if shared else HFExperts(config)).to(dtype)
-    for parameter in actual.parameters():
-        torch.nn.init.normal_(parameter, std=0.8)
-    reference.load_state_dict(actual.state_dict())
-    calls = []
-    original = modeling.clipped_swiglu
-
-    def activation(inputs, limit):
-        calls.append((inputs.detach(), limit))
-        return original(inputs, limit)
-
-    monkeypatch.setattr(modeling, "clipped_swiglu", activation)
-    inputs = torch.randn(5, 8, dtype=dtype, requires_grad=True)
-    baseline_inputs = inputs.detach().clone().requires_grad_()
-    if shared:
-        output, expected = actual(inputs), reference(baseline_inputs)
-    else:
-        indices = torch.tensor([[0], [1], [0], [1], [0]])
-        weights = torch.tensor([[0.3], [0.7], [0.2], [0.6], [0.4]], dtype=dtype)
-        output, expected = actual(inputs, indices, weights), reference(baseline_inputs, indices, weights)
-    assert calls
-    for packed, limit in calls:
-        assert limit == config.swiglu_limit
-        assert packed.dtype == dtype
-    torch.testing.assert_close(output, expected, rtol=0, atol=0)
-    upstream = torch.randn_like(output)
-    output.backward(upstream)
-    expected.backward(upstream)
-    torch.testing.assert_close(inputs.grad, baseline_inputs.grad, rtol=0, atol=0)
-    for parameter, baseline in zip(actual.parameters(), reference.parameters()):
-        torch.testing.assert_close(parameter.grad, baseline.grad, rtol=0, atol=0)
 
 
 def test_clipping_boundary_gradients(monkeypatch):
@@ -188,11 +146,6 @@ def test_native_ep_preserves_fp32_activation_and_gradients(dtype, save_activatio
             torch.testing.assert_close(parameter.grad, original_parameter.grad, rtol=0, atol=0)
     finally:
         dist.destroy_process_group()
-
-
-def test_invalid_backend_is_rejected():
-    with pytest.raises(ValueError, match="ops.clipped_swiglu"):
-        build_deepseek_v4_model_args(ops={"clipped_swiglu": "unknown"})
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

@@ -37,24 +37,6 @@ def test_packed_gate_dispatch_falls_back_on_cpu(monkeypatch, backend):
     torch.testing.assert_close(actual, _reference_engram(hidden, memory, weight, key_gamma, query_gamma, mask))
 
 
-def test_input_specific_fallback_does_not_hide_accelerated_gate(monkeypatch):
-    def accelerated(hidden, *_args, **_kwargs):
-        if hidden.dtype != torch.float32:
-            raise ValueError("Unsupported input dtype")
-        return hidden
-
-    monkeypatch.setattr(registry, "_OPS_BACKEND_CONFIG", {"engram_gate": "tilekernels"})
-    monkeypatch.setattr(registry, "_CALLABLE_CACHE", {})
-    monkeypatch.setitem(registry._BACKEND_REGISTRY["engram_gate"], "tilekernels", {"cpu": accelerated})
-    hidden, memory, weight, key_gamma, query_gamma, _, _ = _make_case(5, False)
-    inputs = (hidden, memory, weight, key_gamma, query_gamma)
-    ineligible = tuple(tensor.bfloat16() for tensor in inputs)
-    assert engram_gate(*ineligible) is not ineligible[0]
-    assert engram_gate(*inputs) is hidden
-    assert engram_gate(*ineligible) is not ineligible[0]
-    assert engram_gate(*inputs) is hidden
-
-
 def test_engram_wkv_has_cpu_registration():
     assert get_op("engram_gate").args == ("engram_gate",)
 

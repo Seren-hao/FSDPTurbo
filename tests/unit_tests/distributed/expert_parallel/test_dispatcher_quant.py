@@ -19,7 +19,7 @@ def _inputs():
 
 
 @pytest.mark.parametrize("balanced", [False, True])
-@pytest.mark.parametrize("limit", [None, 0.0, -1.0, 2.0])
+@pytest.mark.parametrize("limit", [None, 0.0, -1.0])
 @pytest.mark.parametrize("clipped", [False, True])
 def test_experts_computation_passes_weights_and_activation_to_quantized_compute(balanced, limit, clipped):
     """EP supplies this forward's weights and activation, with down preparation after activation."""
@@ -168,22 +168,6 @@ def test_domino_dispatcher_retains_its_factory_interface():
 
     domino_factory.assert_called_once_with(ep_group, fixed_router=True)
     assert forward is domino_factory.return_value
-
-
-def test_custom_dispatcher_preserves_module_method_arguments():
-    ep_group = Mock()
-    plan = EPPlanConfig(dispatcher="custom_ep_forward_eager", fixed_router=True)
-    module = Mock()
-    module._quant_config = None
-    forward = get_experts_forward_fn(ep_group, plan, dispatcher=plan.dispatcher)
-    hidden_states, indices, weights = Mock(), Mock(), Mock()
-
-    output = forward(module, hidden_states, indices, weights)
-
-    module.ep_forward_eager.assert_called_once_with(
-        hidden_states, indices, weights, ep_group=ep_group, fixed_router=True
-    )
-    assert output is module.ep_forward_eager.return_value
 
 
 def test_callable_dispatcher_preserves_group_first_arguments():

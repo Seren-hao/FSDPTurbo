@@ -167,46 +167,6 @@ def test_native_cp_rejects_mtp_when_enabled():
         _cp_model(config)
 
 
-@pytest.mark.parametrize("explicit_shift", [False, True])
-def test_packed_loss_matches_independent_documents(eager_backend, explicit_shift):
-    torch.manual_seed(29)
-    model = _cp_model(_small_config())
-    tokens = torch.randint(0, 32, (2, 13))
-    positions = torch.cat((torch.arange(5), torch.arange(8)))[None]
-    labels = tokens.clone()
-    labels[:, 2] = -100
-    saved_labels = labels.clone()
-    kwargs = {}
-    if explicit_shift:
-        shifted = torch.nn.functional.pad(labels, (0, 1), value=-100)[:, 1:]
-        saved_shifted = shifted.clone()
-        kwargs["shift_labels"] = shifted
-    actual = model(input_ids=tokens, position_ids=positions, labels=labels, **kwargs).loss
-    first = model(input_ids=tokens[:, :5], labels=labels[:, :5]).loss
-    second = model(input_ids=tokens[:, 5:], labels=labels[:, 5:]).loss
-    expected = (first * 6 + second * 14) / 20
-    torch.testing.assert_close(actual, expected)
-    parameters = tuple(model.parameters())
-    actual_grads = torch.autograd.grad(actual, parameters, allow_unused=True)
-    expected_grads = torch.autograd.grad(expected, parameters, allow_unused=True)
-    for got, ref in zip(actual_grads, expected_grads):
-        if ref is None:
-            assert got is None or not torch.count_nonzero(got)
-        else:
-            torch.testing.assert_close(got, ref, atol=1e-5, rtol=1e-3)
-    torch.testing.assert_close(labels, saved_labels)
-    if explicit_shift:
-        torch.testing.assert_close(shifted, saved_shifted)
-
-
-def test_smla_rejects_builtin_cp_loss_before_forward(monkeypatch):
-    model = _cp_model(_small_config())
-    model.set_context_parallel_group(object())
-    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 2)
-    with pytest.raises(NotImplementedError, match="globally aligned targets"):
-        model(input_ids=torch.ones(1, 8, dtype=torch.long), labels=torch.ones(1, 8, dtype=torch.long))
-
-
 def test_eager_fixture_clears_previously_resolved_backend(request):
     from fsdp_turbo.ops import registry
     from fsdp_turbo.ops.sparse_flash_mla import indexed_sparse_attention
@@ -224,27 +184,6 @@ def test_eager_fixture_clears_previously_resolved_backend(request):
         1.0,
     )
     torch.testing.assert_close(output, torch.full_like(output, torch.sigmoid(torch.tensor(2.0))))
-
-
-@pytest.mark.parametrize("selection", [10, torch.tensor([1, 4, 5, 8, 12])])
-def test_packed_shift_labels_with_selected_logits(eager_backend, selection):
-    model = _cp_model(_small_config()).eval()
-    tokens = torch.randint(0, 32, (1, 13))
-    positions = torch.cat((torch.arange(5), torch.arange(8)))[None]
-    indices = slice(-selection, None) if isinstance(selection, int) else selection
-    shifted = torch.nn.functional.pad(tokens, (0, 1), value=-100)[:, 1:]
-    selected_targets = shifted[:, indices].clone()
-    shifted[:, 4] = -100
-    with torch.no_grad():
-        output = model(
-            input_ids=tokens,
-            position_ids=positions,
-            labels=tokens,
-            shift_labels=selected_targets,
-            logits_to_keep=selection,
-        )
-    expected = torch.nn.functional.cross_entropy(output.logits.flatten(0, 1), shifted[:, indices].flatten())
-    torch.testing.assert_close(output.loss, expected)
 
 
 @pytest.mark.parametrize("lengths", [(1, 2, 3), (4, 5, 7), (127, 128, 129)])

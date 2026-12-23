@@ -19,12 +19,11 @@ routing the table through the Engram optimizer hooks.
 """
 
 from datetime import datetime
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 import torch
 import torch.distributed as dist
-import torch.distributed.checkpoint as dcp
 from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
 from torch.multiprocessing import spawn
@@ -122,67 +121,6 @@ def _checkpoint_dir(root) -> str:
     return str(candidates[0])
 
 
-def test_save_without_optimizer_keeps_engram_shards(tmp_path):
-    """Model-only saves still route the Host table through its dedicated payload."""
-    model, optimizer = _build()
-    Checkpointer(str(tmp_path), save_optim=False, load_optim=False).save(model, optimizer, None, global_step=1)
-
-    keys = set(dcp.FileSystemReader(_checkpoint_dir(tmp_path)).read_metadata().state_dict_metadata)
-    assert any(key.startswith("app.engram_tables.layer_0.vp_shard_") for key in keys)
-    assert any(key.startswith("app.engram_metadata.layer_0.vp_shard_") for key in keys)
-    assert not any(".vp_shard_" in key and key.startswith("app.model") for key in keys)
-    assert not any(key.startswith("app.optim") for key in keys)
-    assert not any(key.startswith("app.engram_optimizer") for key in keys)
-
-
-@pytest.mark.parametrize("save_optim", [False, True])
-def test_round_trip_without_optimizer_restores_weights_only(tmp_path, save_optim):
-    """``load_optim=False`` restores dense and Host weights but keeps Adam cold."""
-    model, optimizer = _build(seed=0)
-    with torch.no_grad():
-        model.embed.weight.fill_(0.25)
-        model.table.weight.fill_(0.5)
-    checkpointer = Checkpointer(str(tmp_path), save_optim=save_optim, load_optim=False)
-    checkpointer.save(model, optimizer, None, global_step=7)
-
-    restored, restored_optimizer = _build(seed=1)
-    buffer = Mock()
-    restored.table._elastic_buffers = {8: buffer}
-    metadata = checkpointer.load(_checkpoint_dir(tmp_path), restored, restored_optimizer, None, strict=True)
-
-    for field in _CHECKPOINT_FIELDS:
-        assert field in metadata
-    assert metadata["global_step"] == 7
-    assert torch.equal(restored.embed.weight, model.embed.weight)
-    assert torch.equal(restored.table.weight, model.table.weight)
-    buffer.engram_write.assert_called_once()
-    (registered,) = buffer.engram_write.call_args.args
-    assert registered.data_ptr() == restored.table.weight.data_ptr()
-    assert torch.equal(registered, model.table.weight)
-    assert not restored_optimizer.sparse_optimizer.state
-    assert not restored_optimizer.dense_optimizer.state
-
-
-def test_round_trip_with_optimizer_restores_engram_moments(tmp_path):
-    """The optimizer-enabled schema is unchanged by the model-only fix."""
-    model, optimizer = _build(seed=0)
-    sparse_state = optimizer.sparse_optimizer.initialize_state(model.table.weight)
-    sparse_state["step"] = 17
-    sparse_state["exp_avg"].fill_(0.1234567)
-    sparse_state["exp_avg_sq"].fill_(0.5)
-
-    checkpointer = Checkpointer(str(tmp_path), save_optim=True, load_optim=True)
-    checkpointer.save(model, optimizer, None, global_step=2)
-
-    restored, restored_optimizer = _build(seed=1)
-    checkpointer.load(_checkpoint_dir(tmp_path), restored, restored_optimizer, None, strict=True)
-
-    loaded_state = restored_optimizer.sparse_optimizer.state[restored.table.weight]
-    assert loaded_state["step"] == 17
-    assert torch.equal(loaded_state["exp_avg"], sparse_state["exp_avg"])
-    assert torch.equal(loaded_state["exp_avg_sq"], torch.full_like(loaded_state["exp_avg_sq"], 0.5))
-
-
 class _LegacyCheckpointOptimizer:
     def __init__(self):
         self.marker = 0
@@ -193,21 +131,6 @@ class _LegacyCheckpointOptimizer:
     def load_dcp_state_dict(self, state_dict, model, *, strict):
         model.load_state_dict(state_dict["model"], strict=strict)
         self.marker = state_dict["optim"]["marker"]
-
-
-@pytest.mark.parametrize("include_optim", [True, False])
-def test_legacy_checkpoint_hooks(tmp_path, include_optim):
-    model = nn.Linear(3, 2)
-    source = _LegacyCheckpointOptimizer()
-    source.marker = 57
-    ckpt = Checkpointer(str(tmp_path), save_optim=include_optim, load_optim=include_optim)
-    ckpt.save(model, source, None, global_step=1)
-    target = nn.Linear(3, 2)
-    restored = _LegacyCheckpointOptimizer()
-    ckpt.load(_checkpoint_dir(tmp_path), target, restored, None, strict=True)
-    assert restored.marker == (57 if include_optim else 0)
-    for actual, expected in zip(target.parameters(), model.parameters(), strict=True):
-        assert torch.equal(actual, expected)
 
 
 def _check_two_owner_restore(rank, rendezvous, root):

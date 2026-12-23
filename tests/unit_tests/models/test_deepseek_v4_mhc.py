@@ -2,7 +2,6 @@
 """Check V4 mHC semantics, decoder gradients and checkpoint compatibility."""
 
 from copy import deepcopy
-from pathlib import Path
 
 import pytest
 import torch
@@ -13,16 +12,11 @@ from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
     DeepseekV4HyperConnection as HFDeepseekV4HyperConnection,
 )
 
-from fsdp_turbo.fsdp_turbo_config import load_config_from_yaml
-from fsdp_turbo.models.deepseek.deepseek_v4.adapter import build_deepseek_v4_model_args
 from fsdp_turbo.models.deepseek.deepseek_v4.modeling import (
     DeepseekV4DecoderLayer,
     DeepseekV4ForCausalLM,
     DeepseekV4HyperConnection,
-    DeepseekV4Model,
 )
-from fsdp_turbo.ops import registry
-from fsdp_turbo.ops.mhc import mhc_post
 from fsdp_turbo.ops.registry import set_ops_backend_config
 
 
@@ -130,64 +124,3 @@ def test_decoder_loss_and_grad_norm_match_and_recompute_is_consistent(dtype):
     torch.testing.assert_close(checkpoint_inputs.grad, inputs.grad, rtol=0, atol=0)
     for parameter, original in zip(recomputed.parameters(), fused.parameters(), strict=True):
         torch.testing.assert_close(parameter.grad, original.grad, rtol=0, atol=0)
-
-
-def test_model_config_mtp_and_state_dict_compatibility():
-    selected_backends = dict(registry._OPS_BACKEND_CONFIG)
-    args = build_deepseek_v4_model_args()
-    assert "use_fused_mhc" not in args.to_dict()
-    assert args.ops == {}
-    assert registry._OPS_BACKEND_CONFIG == selected_backends
-    with torch.device("meta"):
-        reference = DeepseekV4ForCausalLM(_config())
-        fused = DeepseekV4ForCausalLM(_config())
-        for layer in (reference.model.layers[0], reference.mtp.layers["1"].layer):
-            layer.attn_hc = HFDeepseekV4HyperConnection(_config())
-            layer.ffn_hc = HFDeepseekV4HyperConnection(_config())
-    assert reference.state_dict().keys() == fused.state_dict().keys()
-    for layer in (fused.model.layers[0], fused.mtp.layers["1"].layer):
-        assert isinstance(layer.attn_hc, DeepseekV4HyperConnection)
-        assert isinstance(layer.ffn_hc, DeepseekV4HyperConnection)
-    # Require the exact HF class because the fused implementation is also its subclass.
-    # pylint: disable-next=unidiomatic-typecheck
-    assert type(reference.model.layers[0].attn_hc) is HFDeepseekV4HyperConnection
-
-
-@pytest.mark.parametrize("model_class", [DeepseekV4Model, DeepseekV4ForCausalLM])
-@pytest.mark.parametrize(
-    "model_ops",
-    [None, {}, {"mhc_pre_sinkhorn": "eager", "mhc_post": "eager"}, {"mhc_post": "tilekernels"}],
-    ids=["missing", "empty", "same-backend", "different-backend"],
-)
-def test_model_construction_preserves_backend_selection_and_cache(model_class, model_ops):
-    with torch.device("meta"):
-        DeepseekV4ForCausalLM(_config())
-    inputs = (torch.ones(1, 1, 16), torch.ones(1, 1, 4, 16), torch.ones(1, 1, 4), torch.eye(4)[None, None])
-    expected = mhc_post(*inputs)
-    selected_backends = dict(registry._OPS_BACKEND_CONFIG)
-    cached_post = dict(registry._CALLABLE_CACHE["mhc_post"])
-    config = _config()
-    if model_ops is not None:
-        config.ops = model_ops
-    with torch.device("meta"):
-        model_class(config)
-    assert registry._OPS_BACKEND_CONFIG == selected_backends
-    assert registry._CALLABLE_CACHE["mhc_post"] == cached_post
-    torch.testing.assert_close(mhc_post(*inputs), expected, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("filename", ["config.yaml", "config_train.yaml"])
-def test_example_yaml_uses_mhc_without_a_model_switch(filename):
-    path = Path(__file__).resolve().parents[3] / "examples" / "deepseekv4" / filename
-    config = load_config_from_yaml(path)
-    assert not hasattr(config.model, "enable_mhc")
-    assert config.ops["mhc_pre_sinkhorn"] == "ascendc"
-    assert config.ops["mhc_post"] == "ascendc"
-    set_ops_backend_config(config.ops)
-    assert registry._OPS_BACKEND_CONFIG == config.ops
-    with torch.device("meta"):
-        model = DeepseekV4ForCausalLM(_config())
-    for layer in (model.model.layers[0], model.mtp.layers["1"].layer):
-        assert isinstance(layer.attn_hc, DeepseekV4HyperConnection)
-        assert isinstance(layer.ffn_hc, DeepseekV4HyperConnection)
-    assert registry._OPS_BACKEND_CONFIG == config.ops

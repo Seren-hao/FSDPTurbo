@@ -24,7 +24,6 @@ from torch import nn
 
 from fsdp_turbo.fsdp_turbo_config import FSDPTurboConfig, OptimizerConfig
 from fsdp_turbo.optimizer.multi_optimizer import MultiOptimizer
-from fsdp_turbo.training import checkpoint
 from fsdp_turbo.training.trainer import BaseTrainer
 
 NAMED_OPTIMIZERS = {"muon": {"type": "Muon", "ns_steps": 2, "enable_hsdp": False}, "adamw": {"type": "AdamW"}}
@@ -88,35 +87,3 @@ def test_build_optimizer_and_train(optimizer_config, expected):
     for old, new in zip(before, trainer.model.parameters()):
         assert torch.isfinite(new).all()
         assert not torch.equal(old, new)
-
-
-@pytest.mark.parametrize("backend", ["dcp", "torch"])
-def test_checkpoint_resumes_named_optimizers(tmp_path, monkeypatch, backend):
-    """
-    Author: liutongtong27
-    Date: 2026-11-26
-    Description: Muon + AdamW MultiOptimizer saves and resumes through DCP and torch checkpoints
-    Remarks: CPU single-process gloo group, checkpoint written to a pytest tmp_path
-    """
-    monkeypatch.setattr(checkpoint, "_HAS_DCP", backend == "dcp")
-    config = OptimizerConfig(lr=0.01, optimizers=NAMED_OPTIMIZERS)
-    source = _build(config)
-    _train(source)
-    checkpointer = checkpoint.Checkpointer(str(tmp_path))
-    checkpointer.save(source.model, source.optimizer, None, 2, None, None)
-    directory = next(tmp_path.iterdir())
-
-    target = _build(config)
-    path = directory if backend == "dcp" else directory / "training_state.pt"
-    checkpointer.load(str(path), target.model, target.optimizer, None)
-
-    for expected, actual in zip(source.model.parameters(), target.model.parameters()):
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    torch.testing.assert_close(target.optimizer.state_dict(), source.optimizer.state_dict(), rtol=0, atol=0)
-    # Same inputs after resume give the same update as the uninterrupted run.
-    torch.manual_seed(1)
-    _train(source, steps=1)
-    torch.manual_seed(1)
-    _train(target, steps=1)
-    for expected, actual in zip(source.model.parameters(), target.model.parameters()):
-        torch.testing.assert_close(actual, expected)

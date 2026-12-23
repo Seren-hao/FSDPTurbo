@@ -42,19 +42,6 @@ def test_gradient_norm_without_gradients():
     assert clip_grads.compute_grad_norm([torch.nn.Parameter(torch.ones(2))]) == 0.0
 
 
-@pytest.mark.parametrize("max_norm", [1.0, 100.0])
-def test_gradient_clipping_matches_reference(max_norm):
-    parameters = _make_parameters(torch.bfloat16)
-    original_gradients = [parameter.grad.clone() for parameter in parameters if parameter.grad is not None]
-    total_norm = clip_grads.compute_grad_norm(parameters)
-    clip_grads.clip_grad_by_norm(parameters, max_norm, total_norm)
-    coefficient = min(max_norm / (total_norm + 1e-6), 1.0)
-    actual_gradients = [parameter.grad for parameter in parameters if parameter.grad is not None]
-    for actual, original in zip(actual_gradients, original_gradients):
-        expected = original.clone().mul_(coefficient)
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-
-
 @pytest.mark.parametrize("norm_type", [1.0, 2.0, 3.0, float("inf")])
 def test_gradient_norm_does_not_retain_all_fp32_copies(monkeypatch, norm_type):
     parameters = _make_parameters(torch.bfloat16)

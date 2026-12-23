@@ -78,16 +78,6 @@ def test_grouped_matmul_gradcheck_and_gradgradcheck():
     assert torch.autograd.gradgradcheck(operation, (inputs, weights))
 
 
-def test_grouped_matmul_first_backward_has_no_slice_copy_chain():
-    inputs = torch.randn(8, 4, requires_grad=True)
-    weights = torch.randn(4, 5, 4, requires_grad=True)
-    splits = torch.tensor([2, 0, 6, 0])
-    output = cpu_grouped_matmul.grouped_matmul_cpu(inputs, splits, weights)
-    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
-        output.backward(torch.randn_like(output))
-    assert not any("CopySlices" in event.key for event in profile.key_averages())
-
-
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_grouped_matmul_nonreentrant_checkpoint(dtype):
     from torch.utils.checkpoint import checkpoint

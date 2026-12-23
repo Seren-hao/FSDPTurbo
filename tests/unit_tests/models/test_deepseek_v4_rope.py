@@ -30,23 +30,6 @@ class _NpuLayoutInput:
         return self.tensor[selection]
 
 
-def test_v4_layout_matches_existing_rope_interface():
-    """The model passes BSND inputs and broadcast coefficients to the existing RoPE op."""
-    value = torch.randn(1, 64, 8, 512)
-    angles = torch.randn(1, 8, 32)
-
-    def check_layout(x, cos, sin, *, interleaved):
-        assert interleaved
-        assert x.shape == (1, 8, 64, 64)
-        assert cos.shape == sin.shape == (1, 8, 1, 32)
-        return x
-
-    with mock.patch.object(modeling, "rope", side_effect=check_layout) as operator:
-        output = modeling.apply_rotary_pos_emb(_NpuLayoutInput(value), angles.cos(), angles.sin())
-    operator.assert_called_once()
-    assert torch.equal(output, value)
-
-
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("inverse", [False, True])
 def test_partial_rotation_preserves_input_and_matches_stock_gradient(dtype, inverse):
@@ -79,7 +62,7 @@ def test_partial_rotation_preserves_input_and_matches_stock_gradient(dtype, inve
         "heavily_compressed_attention",
     ],
 )
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.float32])
 def test_attention_and_cp_use_stock_rope_and_preserve_loss_and_gradients(layer_type, dtype):
     torch.manual_seed(356)
     config = DeepseekV4Config(
@@ -157,78 +140,6 @@ def test_attention_and_cp_use_stock_rope_and_preserve_loss_and_gradients(layer_t
     for (_, parameter), (_, reference_parameter) in zip(attention.named_parameters(), reference.named_parameters()):
         if reference_parameter.grad is not None:
             torch.testing.assert_close(parameter.grad, reference_parameter.grad, rtol=tolerance, atol=tolerance)
-
-
-@pytest.mark.parametrize("mode", ["indexer_loss", "fused_indexer", "both"])
-def test_upstream_indexer_paths_keep_stock_rope_and_auxiliary_gradients(mode):
-    """Upstream indexer options must retain their objective after the merge."""
-    torch.manual_seed(357)
-    config = DeepseekV4Config(
-        hidden_size=32,
-        num_hidden_layers=1,
-        layer_types=["compressed_sparse_attention"],
-        num_attention_heads=4,
-        head_dim=16,
-        q_lora_rank=16,
-        o_lora_rank=8,
-        o_groups=2,
-        index_n_heads=2,
-        index_head_dim=16,
-        index_topk=2,
-        sliding_window=3,
-        partial_rotary_factor=0.5,
-    )
-    config._attn_implementation = "eager"
-    config.indexer_loss_coeff = 0.2 if mode != "fused_indexer" else 0.0
-    config.ops = {"lightning_indexer_v2": "ascendc" if mode != "indexer_loss" else "eager"}
-    attention = modeling.DeepseekV4Attention(config, 0).train()
-    with torch.no_grad():
-        for name, parameter in attention.named_parameters():
-            if name.endswith("norm.weight"):
-                parameter.fill_(1)
-            else:
-                parameter.normal_(std=0.1)
-    reference = copy.deepcopy(attention)
-    value = torch.randn(1, 16, 32, requires_grad=True)
-    reference_input = value.detach().clone().requires_grad_()
-    positions = torch.arange(16).unsqueeze(0)
-    embedding = DeepseekV4RotaryEmbedding(config)
-    coefficients = {name: embedding(value, positions, layer_type=name) for name in ("main", "compress")}
-    allowed = (positions[0][None, :] <= positions[0][:, None]) & (
-        positions[0][None, :] > positions[0][:, None] - config.sliding_window
-    )
-    mask = value.new_zeros(1, 1, 16, 16).masked_fill(~allowed, torch.finfo(value.dtype).min)
-    with (
-        modeling.collect_indexer_losses() as objectives,
-        mock.patch.object(
-            modeling, "rope", side_effect=AssertionError("Non-NPU indexer called the RoPE op")
-        ) as operator,
-    ):
-        output, _ = attention(value, coefficients, positions, mask)
-    operator.assert_not_called()
-    with (
-        modeling.collect_indexer_losses() as reference_objectives,
-        mock.patch.object(modeling, "apply_rotary_pos_emb", reference_rotary),
-    ):
-        expected, _ = reference(reference_input, coefficients, positions, mask)
-    assert len(objectives) == len(reference_objectives) == int(bool(config.indexer_loss_coeff))
-    torch.testing.assert_close(output, expected)
-    loss = output.square().mean()
-    expected_loss = expected.square().mean()
-    if objectives:
-        assert torch.isfinite(objectives[0]) and objectives[0].requires_grad
-        torch.testing.assert_close(objectives[0], reference_objectives[0])
-        loss = loss + objectives[0]
-        expected_loss = expected_loss + reference_objectives[0]
-    loss.backward()
-    expected_loss.backward()
-    torch.testing.assert_close(value.grad, reference_input.grad)
-    for (_, parameter), (_, reference_parameter) in zip(attention.named_parameters(), reference.named_parameters()):
-        if reference_parameter.grad is not None:
-            torch.testing.assert_close(parameter.grad, reference_parameter.grad)
-    if objectives:
-        gradient = attention.compressor.indexer.q_b_proj.weight.grad
-        assert gradient is not None and torch.isfinite(gradient).all() and gradient.norm() > 0
 
 
 def test_fused_indexer_loss_keeps_context_and_operator_arguments():

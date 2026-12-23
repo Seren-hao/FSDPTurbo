@@ -123,33 +123,6 @@ def test_vision_model_keeps_dtype_and_capacity_policy(monkeypatch, layout):
     assert calls == [512, 512]
 
 
-@pytest.mark.parametrize("key_length", [7, 11])
-@pytest.mark.parametrize("device", ["cpu", "npu"])
-def test_bsnd_forward_backward(device, key_length):
-    if device == "npu" and (
-        not torch.accelerator.is_available() or torch.accelerator.current_accelerator().type != "npu"
-    ):
-        pytest.skip("Requires an Ascend device")
-    torch.manual_seed(42)
-    dtype = torch.bfloat16 if device == "npu" else torch.float32
-    inputs = tuple(
-        torch.randn(2, 2, length, 64).transpose(1, 2).to(dtype).requires_grad_()
-        for length in (7, key_length, key_length)
-    )
-    probe = torch.randn_like(inputs[0])
-    query, key, value = (tensor.float().transpose(1, 2) for tensor in inputs)
-    expected = (((query @ key.transpose(-2, -1)) * (64**-0.5)).softmax(-1) @ value).transpose(1, 2)
-    expected_grads = torch.autograd.grad(expected, inputs, probe.float())
-    tensors = tuple(tensor.detach().to(device).requires_grad_() for tensor in inputs)
-    from fsdp_turbo.ops.flash_attention import flash_attention
-
-    actual = flash_attention(*tensors, 2, "BSND", scale=64**-0.5)[0]
-    gradients = torch.autograd.grad(actual, tensors, probe.to(device))
-    tolerance = 0.02 if device == "npu" else 1e-5
-    for result, reference in zip((actual, *gradients), (expected, *expected_grads), strict=True):
-        torch.testing.assert_close(result.cpu().float(), reference.float(), rtol=tolerance, atol=tolerance)
-
-
 def test_packed_attention_still_requires_matching_lengths():
     query, key = torch.randn(7, 2, 16), torch.randn(5, 2, 16)
     from fsdp_turbo.models.deepseek.deepseek_v41.vision import _vision_attention

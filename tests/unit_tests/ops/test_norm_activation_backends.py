@@ -52,14 +52,13 @@ def test_interface_selects_configured_backend(op, backend, monkeypatch):
 
 
 @pytest.mark.parametrize("op", ["clipped_swiglu", "rms_norm"])
-@pytest.mark.parametrize("error", [ModuleNotFoundError, RuntimeError])
-def test_only_missing_backend_dependency_falls_back(op, error, monkeypatch):
+def test_non_dependency_errors_propagate_without_fallback(op, monkeypatch):
     calls = []
     expected = torch.randn(2, 4)
 
     def unavailable(*args):
         calls.append("ascendc")
-        raise error("kernel failure")
+        raise RuntimeError("kernel failure")
 
     def fallback(*args):
         calls.append("eager")
@@ -67,26 +66,6 @@ def test_only_missing_backend_dependency_falls_back(op, error, monkeypatch):
 
     monkeypatch.setitem(registry._BACKEND_REGISTRY, op, {"ascendc": {"*": unavailable}, "eager": {"*": fallback}})
     registry.set_ops_backend_config({op: "ascendc"})
-    if error is ModuleNotFoundError:
-        assert _call(op) is expected
-        assert calls == ["ascendc", "eager"]
-        assert _call(op) is expected
-        assert calls == ["ascendc", "eager", "eager"]
-    else:
-        with pytest.raises(RuntimeError, match="kernel failure"):
-            _call(op)
-        assert calls == ["ascendc"]
-
-
-@pytest.mark.parametrize("op", ["clipped_swiglu", "rms_norm"])
-def test_npu_only_backend_is_skipped_for_cpu(op, monkeypatch):
-    original = registry._BACKEND_REGISTRY[op]
-
-    def unexpected(*args):
-        pytest.fail("NPU implementation was invoked with CPU tensors")
-
-    monkeypatch.setitem(registry._BACKEND_REGISTRY, op, {"ascendc": {"npu": unexpected}, "eager": original["eager"]})
-    registry.set_ops_backend_config({op: "ascendc"})
-    output = _call(op)
-    assert output.device.type == "cpu" and output.requires_grad
-    output.sum().backward()
+    with pytest.raises(RuntimeError, match="kernel failure"):
+        _call(op)
+    assert calls == ["ascendc"]

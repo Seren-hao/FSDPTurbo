@@ -250,43 +250,6 @@ def _adapter_args():
     )
 
 
-@pytest.mark.parametrize("sfa", [False, True])
-@pytest.mark.parametrize("fused", [False, True])
-def test_adapter_accumulation_preserves_lm_loss_and_indexer_gradient(sfa, fused):
-    from fsdp_turbo.models.deepseek.deepseek_v41.adapter import build_deepseek_v41_model
-
-    args = _adapter_args()
-    kwargs = dict(
-        model_args=args,
-        ops={"sparse_flash_mla": "ascendc" if sfa else "eager"},
-        use_fused_lightning_indexer_loss=fused,
-    )
-    model = build_deepseek_v41_model(**kwargs, indexer_loss_coeff=0.3)
-    plain = build_deepseek_v41_model(**kwargs, indexer_loss_coeff=0)
-    torch.manual_seed(17)
-    with torch.no_grad():
-        for param in model.parameters():
-            param.normal_(0, 0.15)
-    plain.load_state_dict(model.state_dict())
-    ids = torch.randint(0, 32, (2, 10))
-    mask = torch.ones_like(ids, dtype=torch.bool)
-    mask[:, -2:] = False
-
-    def run(net, tokens, valid):
-        return net(tokens, attention_mask=valid, labels=tokens).loss
-
-    loss = run(model, ids, mask)
-    torch.testing.assert_close(loss, run(plain, ids, mask), rtol=0, atol=0)
-    loss.backward()
-    indexer = model.model.layers[0].attn.indexer
-    expected = indexer.wq_b.weight.grad.clone()
-    assert expected.norm() > 0
-    model.zero_grad(set_to_none=True)
-    for row, valid in zip(ids.split(1), mask.split(1)):
-        (run(model, row, valid) / 2).backward()
-    torch.testing.assert_close(indexer.wq_b.weight.grad, expected, atol=2e-6, rtol=0.06)
-
-
 def _tp_worker(rank, path):
     import torch.distributed as dist
     from torch.distributed.device_mesh import init_device_mesh

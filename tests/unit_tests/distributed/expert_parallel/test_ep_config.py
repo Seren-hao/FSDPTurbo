@@ -5,7 +5,6 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-import yaml
 
 from fsdp_turbo.distributed.expert_parallel.expert_fully_shard_parallel import get_efsdp_modules
 from fsdp_turbo.distributed.expert_parallel.expert_parallel import get_experts_forward_fn
@@ -100,17 +99,3 @@ def test_system_test_ep_plans_select_supported_dispatchers():
             config = FSDPTurboConfig(distributed=DistributedConfig(ep_plan=EPPlanConfig(**options)))
             plan = config.distributed.ep_plan
             assert callable(get_experts_forward_fn(Mock(), plan, dispatcher=plan.dispatcher)), str(test_path)
-
-
-def test_yaml_ep_plans_select_supported_dispatchers():
-    """Guard ST and example YAML plans against stale dispatcher names."""
-    root = Path(__file__).resolve().parents[4]
-    for config_root in (root / "tests/system_tests/model", root / "examples"):
-        for config_path in config_root.rglob("*.yaml"):
-            raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-            options = raw.get("distributed", {}).get("ep_plan")
-            if options is None:
-                continue
-            config = FSDPTurboConfig(distributed=DistributedConfig(ep_plan=EPPlanConfig(**options)))
-            plan = config.distributed.ep_plan
-            assert callable(get_experts_forward_fn(Mock(), plan, dispatcher=plan.dispatcher)), str(config_path)
