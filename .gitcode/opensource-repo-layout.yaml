@@ -5,6 +5,10 @@ directories:
 files:
   - path: "./fsdp_turbo/distributed/vocab_parallel/frozen.py"
     type: upstream
+  - path: "./fsdp_turbo/models/qwen/qwen_image21/configuration_qwenimage21.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/qwen/qwen_image21/modeling_qwenimage21.py"
+    type: upstream
   - path: "./fsdp_turbo/models/ltx/ltx2_5/ltx2_dit.py"
     type: upstream
   - path: "./fsdp_turbo/models/ltx/ltx2_5/ltx2_common.py"

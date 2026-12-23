@@ -27,6 +27,7 @@ CI 门禁用例看护仓库重点模型和基础特性，覆盖冒烟测试场�
 | UT | ops | Clipped SwiGLU 参考实现、梯度、边界与接口约束；可选真实 NPU 前反向 | [test_clipped_swiglu.py](unit_tests/ops/test_clipped_swiglu.py) | Y | | |
 | UT | ops | CCE eager参考、logits保存/重算、序列分块及跨流梯度初始化时序；可选真实NPU前反向 | [test_cce_loss.py](unit_tests/ops/test_cce_loss.py) | Y | | |
 | UT | ops | DeepGEMM wo_a 可选后端、参考梯度、非连续输入、重算及配置校验；可选真实 NPU 前反向 | [test_attention_projection.py](unit_tests/ops/test_attention_projection.py) | Y | | |
+| UT | Qwen-Image 2.1 | 配置保存与加载、密集掩码参考、图像块与RoPE坐标、KV缓存、激活重算及打包隔离与梯度对照 | [test_qwen_image21.py](unit_tests/models/test_qwen_image21.py) | Y | | |
 
 Clipped SwiGLU 用例使用合成张量，无权重或数据集依赖。默认执行 CPU 用例；真实 NPU
 用例需在空闲设备和兼容 CANN 环境中显式设置 `RUN_NPU_TESTS=1`，不属于 CPU UT

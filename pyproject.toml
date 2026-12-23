@@ -48,3 +48,6 @@ Homepage = "https://gitcode.com/Ascend/FSDPTurbo"
 
 [tool.setuptools.packages.find]
 include = ["fsdp_turbo", "fsdp_turbo.*"]
+
+[tool.setuptools.package-data]
+"fsdp_turbo.models.qwen.qwen_image21" = ["LICENSE.DiffSynth-Studio"]
