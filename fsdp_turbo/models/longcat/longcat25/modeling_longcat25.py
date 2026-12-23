@@ -45,7 +45,8 @@ from fsdp_turbo.distributed.context_parallel.sequence_partition import SequenceP
 from fsdp_turbo.distributed.context_parallel.ulysses.utils import ulysses_all_to_all
 from fsdp_turbo.utils.log import print_rank
 
-from fsdp_turbo.ops.moe import grouped_matmul, permute, swiglu, unpermute
+from fsdp_turbo.ops.grouped_matmul import grouped_matmul
+from fsdp_turbo.ops.moe import permute, swiglu, unpermute
 from fsdp_turbo.ops.rope import rope as apply_rope
 from fsdp_turbo.ops.rms_norm import rms_norm
 from fsdp_turbo.ops.nz_linear import nz_linear

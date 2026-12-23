@@ -1,15 +1,24 @@
 # Copyright (c) 2026, Huawei Technologies Co., Ltd.
 # Licensed under the Apache License, Version 2.0 (the "License");
 
+import importlib.util
+import sys
 import types
 from unittest import mock
 
 import pytest
 import torch
 
-from fsdp_turbo.ops import moe
-from fsdp_turbo.ops.cpu.grouped_matmul import grouped_matmul_cpu
-from fsdp_turbo.ops.npu import grouped_matmul as gm
+from fsdp_turbo.ops import registry
+from fsdp_turbo.ops.grouped_matmul import grouped_matmul
+from fsdp_turbo.ops.grouped_matmul.grouped_matmul_eager import grouped_matmul_eager
+
+with pytest.MonkeyPatch.context() as _monkeypatch:
+    _monkeypatch.setitem(sys.modules, "torch_npu", types.ModuleType("torch_npu"))
+    _monkeypatch.setattr(registry, "register_op", lambda *args, **kwargs: lambda func: func)
+    _spec = importlib.util.find_spec("fsdp_turbo.ops.grouped_matmul.grouped_matmul_ascendc")
+    gm = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(gm)
 
 
 class _FakeNpuGroupedMatmul:
@@ -69,7 +78,7 @@ def _run_grouped_matmul(x, weights, counts, grad_out, weights_layout):
 def _run_cpu_reference(x, weights, counts, grad_out, weights_layout):
     x = x.detach().clone().requires_grad_(True)
     weights = weights.detach().clone().requires_grad_(True)
-    y = grouped_matmul_cpu(x, counts, weights, weights_layout=weights_layout)
+    y = grouped_matmul_eager(x, counts, weights, weights_layout=weights_layout)
     dx, dw = torch.autograd.grad(y, (x, weights), grad_out)
     return y, dx, dw
 
@@ -161,10 +170,9 @@ def test_four_dim_legacy_layout_is_supported():
 
 def test_invalid_weights_layout_is_rejected():
     with pytest.raises(ValueError, match="weights_layout"):
-        moe.grouped_matmul(
+        grouped_matmul(
             torch.randn(4, 3),
             [2, 2],
             torch.randn(2, 3, 3),
-            use_eager=True,
             weights_layout="KN",
         )

@@ -17,6 +17,9 @@ model:
   # ep_plan.fixed_router for MoE models to keep the a2a load balanced.
   skip_weight_load: false
 
+ops:
+  grouped_matmul: eager
+
 # --- Optimizer Configuration ---
 optimizer:
   optimizer_type: "AdamWSwap"

@@ -82,7 +82,8 @@ from fsdp_turbo.distributed.parallel_state import get_parallel_state
 from fsdp_turbo.memory.chunk_loss.chunk_loss import calculate_lm_loss, chunk_loss
 from fsdp_turbo.ops.lightning_indexer import lightning_indexer_kl_loss, lightning_indexer
 from fsdp_turbo.ops.sparse_flash_attention import sparse_flash_attention
-from fsdp_turbo.ops.moe import grouped_matmul, permute, swiglu, unpermute
+from fsdp_turbo.ops.grouped_matmul import grouped_matmul
+from fsdp_turbo.ops.moe import permute, swiglu, unpermute
 from fsdp_turbo.ops.rms_norm import rms_norm
 from fsdp_turbo.ops.rope import rope
 from fsdp_turbo.utils.model import split_kv_b_proj_weight

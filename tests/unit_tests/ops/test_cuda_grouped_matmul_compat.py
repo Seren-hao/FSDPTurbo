@@ -26,10 +26,10 @@ def initialize_device_runtime():
 @pytest.mark.parametrize('dimensions', [(128, 128), (128, 256), (2304, 5120)])
 @pytest.mark.parametrize('weights_layout', ['linear', 'input_major'])
 def test_grouped_linear_and_both_adjoints(dtype, counts, dimensions, weights_layout):
-    from fsdp_turbo.ops.moe import grouped_matmul
-    from fsdp_turbo.ops.registry import get_op
+    from fsdp_turbo.ops.grouped_matmul import grouped_matmul
+    from fsdp_turbo.ops.registry import _BACKEND_REGISTRY
 
-    assert get_op('grouped_matmul', 'cuda').__module__ == 'fsdp_turbo.ops.cuda.grouped_matmul'
+    assert _BACKEND_REGISTRY['grouped_matmul']['eager']['cuda'].__name__ == 'grouped_matmul_cuda'
     torch.manual_seed(42)
     device = torch.accelerator.current_accelerator()
     input_dim, output_dim = dimensions
@@ -65,7 +65,7 @@ def test_grouped_linear_and_both_adjoints(dtype, counts, dimensions, weights_lay
 
 @pytest.mark.parametrize('public_available', [True, False])
 def test_grouped_mm_api_selection(monkeypatch, public_available):
-    from fsdp_turbo.ops.cuda.grouped_matmul import _grouped_mm
+    from fsdp_turbo.ops.grouped_matmul.grouped_matmul_eager import _grouped_mm
 
     inputs = torch.ones(1, 2)
     weights = torch.ones(1, 2, 3)
@@ -90,7 +90,7 @@ def test_grouped_mm_api_selection(monkeypatch, public_available):
 
 
 def test_missing_grouped_mm_apis_report_requirement(monkeypatch):
-    from fsdp_turbo.ops.cuda.grouped_matmul import _grouped_mm
+    from fsdp_turbo.ops.grouped_matmul.grouped_matmul_eager import _grouped_mm
 
     monkeypatch.delattr(torch.nn.functional, 'grouped_mm', raising=False)
     monkeypatch.delattr(torch, '_grouped_mm', raising=False)
@@ -100,7 +100,7 @@ def test_missing_grouped_mm_apis_report_requirement(monkeypatch):
 
 @pytest.mark.parametrize('weights_layout', ['linear', 'input_major'])
 def test_empty_cuda_wrapper_needs_no_grouped_mm_api(monkeypatch, weights_layout):
-    from fsdp_turbo.ops.cuda.grouped_matmul import grouped_matmul_cuda
+    from fsdp_turbo.ops.grouped_matmul.grouped_matmul_eager import grouped_matmul_cuda
 
     monkeypatch.delattr(torch.nn.functional, 'grouped_mm', raising=False)
     monkeypatch.delattr(torch, '_grouped_mm', raising=False)

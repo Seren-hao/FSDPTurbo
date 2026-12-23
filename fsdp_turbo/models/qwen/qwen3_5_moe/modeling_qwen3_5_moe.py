@@ -52,7 +52,8 @@ from fsdp_turbo.ops.causal_conv1d import causal_conv1d, causal_conv1d_update
 from fsdp_turbo.ops.chunk_gated_delta_rule import chunk_gated_delta_rule
 from fsdp_turbo.ops.fused_recurrent_gated_delta_rule import fused_recurrent_gated_delta_rule
 from fsdp_turbo.ops.flash_attention.flash_attention import transformers_flash_attention
-from fsdp_turbo.ops.moe import grouped_matmul, permute, swiglu, unpermute
+from fsdp_turbo.ops.grouped_matmul import grouped_matmul
+from fsdp_turbo.ops.moe import permute, swiglu, unpermute
 from fsdp_turbo.ops.registry import get_ops_backend_config
 from fsdp_turbo.ops.rms_norm import rms_norm
 from fsdp_turbo.ops.rope import rotary_mul
@@ -378,9 +379,9 @@ class Qwen3_5MoeExperts(hf.Qwen3_5MoeExperts):
             counts = torch.bincount(top_k_index.reshape(-1), minlength=self.num_experts)
         else:
             counts = torch.histc(top_k_index, bins=self.num_experts, min=0, max=self.num_experts)
-        projected = grouped_matmul(permuted, counts, self.gate_up_proj, use_eager=use_eager)
+        projected = grouped_matmul(permuted, counts, self.gate_up_proj)
         activated = swiglu(projected, fused=not use_eager)
-        projected = grouped_matmul(activated, counts, self.down_proj, use_eager=use_eager)
+        projected = grouped_matmul(activated, counts, self.down_proj)
         return unpermute(projected, row_ids, probs=top_k_weights, use_eager=use_eager)
 
 

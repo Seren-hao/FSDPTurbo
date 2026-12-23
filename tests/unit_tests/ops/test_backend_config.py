@@ -19,6 +19,11 @@ from fsdp_turbo.ops import registry
             {"mhc_post": "eager", "mhc_pre_sinkhorn_premix": None, "sqrtsoftplus_router": "tilekernels"},
         ),
         ("ops:\n  mhc_post: tilelang", {"mhc_post": "tilelang"}),
+        ("distributed:\n  ep_plan:\n    use_fused_ops: false", {}),
+        (
+            "ops:\n  grouped_matmul: eager\n  all2all_grouped_matmul: ascendc\n  grouped_matmul_all2all: ascendc",
+            {"grouped_matmul": "eager", "all2all_grouped_matmul": "ascendc", "grouped_matmul_all2all": "ascendc"},
+        ),
     ],
 )
 def test_load_config_from_yaml_preserves_ops_without_setting_dispatch(tmp_path, monkeypatch, content, expected):

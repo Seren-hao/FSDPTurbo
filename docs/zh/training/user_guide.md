@@ -112,6 +112,7 @@ DeepSeek-V4.1在`data.sfa_layout: "TND"`时可同时开启`memory.chunk_loss: tr
 EP 通信方式通过 `distributed.ep_plan.dispatcher` 选择（默认 `all2all`）；融合算子通过
 `use_fused_ops` 控制（默认 `true`）。
 无效 dispatcher 在配置初始化时直接报错，详细用法见 [专家并行](../features/expert_parallel.md)。
+GMM和MC2算子的后端不受`use_fused_ops`控制。在YAML顶层`ops`下分别设置`grouped_matmul`、`all2all_grouped_matmul`和`grouped_matmul_all2all`，NPU上可选`ascendc`或`eager`，未指定或设为`null`时自动选择。
 昇腾使用MoonEP时，可在`distributed.ep_plan.moonep_config`中按算子设置`*_use_udma`，例如`dispatch_use_udma: true`。各开关默认关闭。
 
 使用[MegaMoE](../features/expert_parallel.md#megamoe)进行BF16融合训练时，将`distributed.ep_plan.dispatcher`设为`mega_moe`。同级的`mega_moe_endpoint`指定启动地址，默认`tcp://auto:29742`。`mega_moe_redispatch`默认关闭，开启后通过反向重发和重计算减少激活显存占用。NPU默认选择`ascendc`，设置`ops.mega_moe: eager`可切换到参考路径。

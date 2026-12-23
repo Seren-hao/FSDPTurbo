@@ -251,7 +251,7 @@ class DeepSeekV41Experts(nn.Module):
         CPU execution of this private method is useful for structural tests;
         the public fast path is restricted to supported NPU input dtypes.
         """
-        from fsdp_turbo.ops.moe import grouped_matmul
+        from fsdp_turbo.ops.grouped_matmul import grouped_matmul
 
         if hidden_states.numel() == 0 or topk_indices.numel() == 0:
             return self._forward_eager(hidden_states, topk_indices, topk_weights)
@@ -271,11 +271,8 @@ class DeepSeekV41Experts(nn.Module):
                 return weights
             return weights.index_select(0, expert_ids)
 
-        # The shared dispatcher otherwise follows the current accelerator,
-        # which can be NPU even for CPU tensors in mixed-device processes.
-        use_eager = x.device.type == "cpu"
         packed_x = torch.cat([x[rows] for rows, _ in selections], dim=0)
-        gate_up = grouped_matmul(packed_x, counts, select_weights(self.gate_up_proj), use_eager=use_eager)
+        gate_up = grouped_matmul(packed_x, counts, select_weights(self.gate_up_proj))
         intermediates = []
         for states, (rows, slots) in zip(gate_up.split(sizes), selections):
             states = states.float()
@@ -287,7 +284,6 @@ class DeepSeekV41Experts(nn.Module):
             torch.cat(intermediates, dim=0),
             counts,
             select_weights(self.down_proj),
-            use_eager=use_eager,
         )
         output = torch.zeros_like(x, dtype=torch.float32)
         for contribution, (rows, _) in zip(packed_output.split(sizes), selections):
@@ -320,7 +316,7 @@ class DeepSeekV41Experts(nn.Module):
             fixed_router_for_debug,
             normalize_expert_args,
         )
-        from fsdp_turbo.ops.moe import grouped_matmul
+        from fsdp_turbo.ops.grouped_matmul import grouped_matmul
 
         original_shape = hidden_states.shape
         hidden_states = hidden_states.reshape(-1, self.hidden_dim)
@@ -365,7 +361,6 @@ class DeepSeekV41Experts(nn.Module):
             hidden_states,
             local_counts,
             gate_up_proj,
-            use_eager=False,
         ).float()
         intermediate = self.apply_expert_activation(gate_up)
         # Do not mutate an activation output that a fused backward may save.
@@ -374,7 +369,6 @@ class DeepSeekV41Experts(nn.Module):
             intermediate.to(hidden_states.dtype),
             local_counts,
             down_proj,
-            use_eager=False,
         )
 
         # Probabilities are already applied. Fused routing needs its paired

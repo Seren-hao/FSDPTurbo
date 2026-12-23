@@ -1,14 +1,7 @@
-import importlib.util
-from pathlib import Path
-
 import pytest
 import torch
 
-_MODULE_PATH = Path(__file__).parents[3] / "fsdp_turbo" / "ops" / "cpu" / "grouped_matmul.py"
-_SPEC = importlib.util.spec_from_file_location("test_cpu_grouped_matmul_impl", _MODULE_PATH)
-assert _SPEC is not None and _SPEC.loader is not None
-cpu_grouped_matmul = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(cpu_grouped_matmul)
+from fsdp_turbo.ops.grouped_matmul.grouped_matmul_eager import grouped_matmul_eager
 
 
 def _reference_grouped_matmul(inputs, group_sizes, weights):
@@ -40,7 +33,7 @@ def test_grouped_matmul_output_and_gradients(dtype, group_sizes, needs_input_gra
     reference_weights = weights.detach().clone().requires_grad_(needs_weight_grad)
     splits = torch.tensor(group_sizes, dtype=torch.int64)
 
-    output = cpu_grouped_matmul.grouped_matmul_cpu(inputs, splits, weights)
+    output = grouped_matmul_eager(inputs, splits, weights)
     expected = _reference_grouped_matmul(reference_inputs, group_sizes, reference_weights)
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
     upstream = torch.randn(5, token_count, dtype=dtype).transpose(0, 1)
@@ -61,7 +54,7 @@ def test_grouped_matmul_without_gradients():
     weights = torch.randn(2, 5, 3)
     splits = torch.tensor([2, 2])
     with torch.no_grad():
-        output = cpu_grouped_matmul.grouped_matmul_cpu(inputs, splits, weights)
+        output = grouped_matmul_eager(inputs, splits, weights)
     assert not output.requires_grad
     torch.testing.assert_close(output, _reference_grouped_matmul(inputs, [2, 2], weights))
 
@@ -72,7 +65,7 @@ def test_grouped_matmul_gradcheck_and_gradgradcheck():
     splits = torch.tensor([1, 0, 2])
 
     def operation(activations, expert_weights):
-        return cpu_grouped_matmul.grouped_matmul_cpu(activations, splits, expert_weights)
+        return grouped_matmul_eager(activations, splits, expert_weights)
 
     assert torch.autograd.gradcheck(operation, (inputs, weights))
     assert torch.autograd.gradgradcheck(operation, (inputs, weights))
@@ -87,7 +80,7 @@ def test_grouped_matmul_nonreentrant_checkpoint(dtype):
     reference_inputs = inputs.detach().clone().requires_grad_()
     reference_weights = weights.detach().clone().requires_grad_()
     splits = torch.tensor([1, 0, 3])
-    output = checkpoint(cpu_grouped_matmul.grouped_matmul_cpu, inputs, splits, weights, use_reentrant=False)
+    output = checkpoint(grouped_matmul_eager, inputs, splits, weights, use_reentrant=False)
     expected = _reference_grouped_matmul(reference_inputs, [1, 0, 3], reference_weights)
     upstream = torch.randn_like(output)
     output.backward(upstream)
@@ -106,7 +99,7 @@ def test_grouped_matmul_preserves_forward_autocast_in_backward(autocast_enabled)
     reference_weights = weights.detach().clone().requires_grad_()
     splits = torch.tensor([1, 0, 3])
     with torch.autocast("cpu", dtype=torch.bfloat16, enabled=autocast_enabled):
-        output = cpu_grouped_matmul.grouped_matmul_cpu(inputs, splits, weights)
+        output = grouped_matmul_eager(inputs, splits, weights)
         expected = _reference_grouped_matmul(reference_inputs, [1, 0, 3], reference_weights)
     upstream = torch.randn_like(output)
     with torch.autocast("cpu", dtype=torch.bfloat16, enabled=not autocast_enabled):

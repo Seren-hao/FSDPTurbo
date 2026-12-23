@@ -164,12 +164,16 @@ def test_optional_gdn_does_not_disable_other_npu_operators() -> None:
         pytest.skip("torch_npu is not installed")
     from fsdp_turbo.ops import registry
     from fsdp_turbo.ops.flash_attention.flash_attention_ascendc import flash_attention_ascendc
+    from fsdp_turbo.ops.grouped_matmul.grouped_matmul_ascendc import grouped_matmul_ascendc
     from fsdp_turbo.ops.rms_norm.rms_norm_ascendc import rms_norm_ascendc
 
     assert callable(registry.get_op("chunk_kda"))
-    for operator in ("grouped_matmul", "permute"):
-        assert registry.get_op(operator, "npu").__module__.startswith("fsdp_turbo.ops.npu.")
-    for operator, implementation in (("flash_attention", flash_attention_ascendc), ("rms_norm", rms_norm_ascendc)):
+    assert registry.get_op("permute", "npu").__module__.startswith("fsdp_turbo.ops.npu.")
+    for operator, implementation in (
+        ("flash_attention", flash_attention_ascendc),
+        ("grouped_matmul", grouped_matmul_ascendc),
+        ("rms_norm", rms_norm_ascendc),
+    ):
         assert registry._BACKEND_REGISTRY[operator]["ascendc"]["npu"] is implementation
         assert callable(registry.get_op(operator))
 

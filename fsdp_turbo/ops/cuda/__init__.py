@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from fsdp_turbo.ops.cuda.grouped_matmul import grouped_matmul_cuda
 from fsdp_turbo.ops.cuda.moonep_grouped_matmul import (
     moonep_grouped_matmul_cuda,
     moonep_grouped_matmul_dgrad_cuda,
@@ -22,7 +21,6 @@ from fsdp_turbo.ops.cuda.permute import permute_cuda, unpermute_cuda
 from fsdp_turbo.ops.cuda.qsa import qsa_compress_block_keys_cuda, qsa_selected_token_mask_cuda
 
 __all__ = [
-    'grouped_matmul_cuda',
     'moonep_grouped_matmul_cuda',
     'moonep_grouped_matmul_dgrad_cuda',
     'moonep_grouped_matmul_wgrad_cuda',

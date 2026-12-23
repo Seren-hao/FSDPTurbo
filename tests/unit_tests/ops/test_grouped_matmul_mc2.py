@@ -27,12 +27,15 @@ import pytest
 import torch
 import torch.distributed as dist
 
-torch_npu = pytest.importorskip("torch_npu")
+from fsdp_turbo.utils.device import get_accelerator_name, set_accelerator_compatible
 
-# Import after the skip: fsdp_turbo.ops.npu eagerly imports torch_npu.
-import fsdp_turbo.ops.npu.grouped_matmul_mc2 as mc2_module  # noqa: E402
-
-if not torch.npu.is_available():
+mc2_module = pytest.importorskip("fsdp_turbo.ops.all2all_grouped_matmul.all2all_grouped_matmul_ascendc")
+torch_npu = mc2_module.torch_npu
+try:
+    device = torch.device(get_accelerator_name())
+except RuntimeError as error:
+    pytest.skip(str(error), allow_module_level=True)
+if device.type != "npu":
     pytest.skip("requires an NPU device", allow_module_level=True)
 
 E, K, N = 2, 128, 256  # experts, hidden-in, hidden-out; K != N so wrong operand orders break shapes
@@ -72,7 +75,8 @@ def _npu_gmm_alltoallv_identity(
 @contextmanager
 def _single_rank_hccl_group():
     """Real single-rank HCCL group, so production computes a real communicator name."""
-    torch.npu.set_device(0)
+    set_accelerator_compatible(torch.get_device_module(device))
+    torch.accelerator.set_device_index(0)
     dist.init_process_group(backend="hccl", init_method="tcp://127.0.0.1:29531", rank=0, world_size=1)
     try:
         yield dist.group.WORLD
@@ -92,9 +96,9 @@ def test_expert_backward_matches_analytic_gradients(monkeypatch):
     ``x_e @ W_e.T``: ``dx = dy @ W`` and ``dW = dy.T @ x`` from the real kernel.
     """
     torch.manual_seed(0)
-    inputs = torch.randn(T, K, device="npu", dtype=torch.bfloat16, requires_grad=True)
-    weights = torch.randn(E, N, K, device="npu", dtype=torch.bfloat16, requires_grad=True)
-    output_mask = torch.randn(T, N, device="npu", dtype=torch.bfloat16)
+    inputs = torch.randn(T, K, device=device, dtype=torch.bfloat16, requires_grad=True)
+    weights = torch.randn(E, N, K, device=device, dtype=torch.bfloat16, requires_grad=True)
+    output_mask = torch.randn(T, N, device=device, dtype=torch.bfloat16)
 
     _patch_comm_kernels(monkeypatch)
     with _single_rank_hccl_group() as group:
@@ -117,12 +121,12 @@ def test_shared_expert_backward_matches_analytic_gradients(monkeypatch):
     gradients of ``shared_inputs @ shared_weight`` on both operands.
     """
     torch.manual_seed(0)
-    inputs = torch.randn(T, K, device="npu", dtype=torch.bfloat16, requires_grad=True)
-    weights = torch.randn(E, N, K, device="npu", dtype=torch.bfloat16, requires_grad=True)
-    shared_inputs = torch.randn(T, K, device="npu", dtype=torch.bfloat16, requires_grad=True)
-    shared_weight = torch.randn(K, N, device="npu", dtype=torch.bfloat16, requires_grad=True)
-    output_mask = torch.randn(T, N, device="npu", dtype=torch.bfloat16)
-    shared_mask = torch.randn(T, N, device="npu", dtype=torch.bfloat16)
+    inputs = torch.randn(T, K, device=device, dtype=torch.bfloat16, requires_grad=True)
+    weights = torch.randn(E, N, K, device=device, dtype=torch.bfloat16, requires_grad=True)
+    shared_inputs = torch.randn(T, K, device=device, dtype=torch.bfloat16, requires_grad=True)
+    shared_weight = torch.randn(K, N, device=device, dtype=torch.bfloat16, requires_grad=True)
+    output_mask = torch.randn(T, N, device=device, dtype=torch.bfloat16)
+    shared_mask = torch.randn(T, N, device=device, dtype=torch.bfloat16)
 
     _patch_comm_kernels(monkeypatch)
     with _single_rank_hccl_group() as group:

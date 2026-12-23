@@ -27,7 +27,8 @@ from fsdp_turbo.distributed.expert_parallel.utils import (
     record_last_expert_a2a_event,
 )
 from fsdp_turbo.ops.clipped_swiglu import clipped_swiglu
-from fsdp_turbo.ops.moe import grouped_matmul, permute, unpermute
+from fsdp_turbo.ops.grouped_matmul import grouped_matmul
+from fsdp_turbo.ops.moe import permute, unpermute
 
 _DOMINO_NUM_SLICES = 2
 _DOMINO_COMM_STREAMS = {}
@@ -40,7 +41,6 @@ def experts_computation(
     down_weights: torch.Tensor,
     act_fn: Callable[[torch.Tensor], torch.Tensor],
     act_limit: float | None,
-    fused: bool,
     use_fused_clipped_swiglu: bool = False,
     compute_forward: Optional[Callable] = None,
     activation_callback: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
@@ -66,8 +66,8 @@ def experts_computation(
             gate_up_weight=gate_up_weights,
             down_weight=down_weights,
         )
-    intermediate = grouped_matmul(hidden_states, split_list, gate_up_weights, use_eager=not fused)
-    return grouped_matmul(activation(intermediate), split_list, down_weights, use_eager=not fused)
+    intermediate = grouped_matmul(hidden_states, split_list, gate_up_weights)
+    return grouped_matmul(activation(intermediate), split_list, down_weights)
 
 
 def get_domino_experts_forward_fn(
@@ -80,7 +80,7 @@ def get_domino_experts_forward_fn(
 
     Args:
         ep_group: Expert parallel process group
-        fused: Whether to use fused grouped matmul operations
+        fused: Whether to use fused token permutation and unpermutation
         fixed_router: Whether to generate fixed routes for debugging.
 
     Returns:
@@ -242,7 +242,6 @@ def dispatch_mlp_combine(
                 down_weights,
                 act_fn,
                 act_limit,
-                fused,
                 use_fused_clipped_swiglu=use_fused_clipped_swiglu,
                 activation_callback=getattr(expert_module, "apply_expert_activation", None),
                 compute_forward=compute_forward,
@@ -257,7 +256,6 @@ def dispatch_mlp_combine(
                 down_weights,
                 act_fn,
                 act_limit,
-                fused,
                 use_fused_clipped_swiglu=use_fused_clipped_swiglu,
                 activation_callback=getattr(expert_module, "apply_expert_activation", None),
             )

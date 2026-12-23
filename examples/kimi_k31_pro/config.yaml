@@ -26,6 +26,7 @@ model:
 
 ops:
   chunk_kda: ascendc
+  grouped_matmul: ascendc
   lightning_indexer_topk: ascendc
   sparse_flash_attention: ascendc
 

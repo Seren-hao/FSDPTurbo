@@ -11,6 +11,11 @@ model:
   use_fused_causal_conv1d: true
   use_fused_gdn: true
 
+ops:
+  grouped_matmul: null
+  all2all_grouped_matmul: null
+  grouped_matmul_all2all: null
+
 # --- Optimizer Configuration ---
 optimizer:
   optimizer_type: "AdamW"

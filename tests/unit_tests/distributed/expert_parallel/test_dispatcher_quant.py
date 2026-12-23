@@ -6,9 +6,10 @@ import torch
 from fsdp_turbo.distributed.expert_parallel.dispatcher import (
     experts_computation,
 )
+from fsdp_turbo.distributed.expert_parallel.dispatcher_chunkmoe import post_dispatch_pre_combine
 from fsdp_turbo.distributed.expert_parallel.expert_parallel import get_experts_forward_fn
 from fsdp_turbo.fsdp_turbo_config import EPPlanConfig
-from fsdp_turbo.ops.moe import grouped_matmul
+from fsdp_turbo.ops.grouped_matmul import grouped_matmul
 
 
 def _inputs():
@@ -40,12 +41,12 @@ def test_experts_computation_passes_weights_and_activation_to_quantized_compute(
 
     def compute(tokens, split_list, *, activation_fn, gate_up_weight, down_weight, prepare_down_fn):
         assert gate_up_weight is gate_up and down_weight is down
-        intermediate = grouped_matmul(tokens, split_list, gate_up_weight, use_eager=True)
+        intermediate = grouped_matmul(tokens, split_list, gate_up_weight)
         activated = activation_fn(intermediate)
         events.append("activation")
         if prepare_down_fn is not None:
             down_weight = prepare_down_fn(down_weight)
-        return grouped_matmul(activated, split_list, down_weight, use_eager=True)
+        return grouped_matmul(activated, split_list, down_weight)
 
     owner.experts_forward = Mock(side_effect=compute)
     actual = experts_computation(
@@ -149,6 +150,19 @@ def test_experts_computation_without_quant_config_uses_plain_gemm():
 
     assert plain_gemm.call_count == 2
     assert output.shape == x.shape
+
+
+@pytest.mark.parametrize("group_sizes", [[2, 0, 3], [0, 0, 0]])
+def test_chunkmoe_post_dispatch_matches_plain_experts(group_sizes):
+    hidden_states = torch.randn(sum(group_sizes), 4, requires_grad=True)
+    gate_up = torch.randn(len(group_sizes), 12, 4, requires_grad=True)
+    down = torch.randn(len(group_sizes), 4, 6, requires_grad=True)
+    counts = torch.tensor(group_sizes)
+    actual = post_dispatch_pre_combine(hidden_states, len(group_sizes), counts, counts, gate_up, down, fused=False)
+    expected = experts_computation(hidden_states, counts, gate_up, down, fused=False)
+    torch.testing.assert_close(actual, expected)
+    inputs = (hidden_states, gate_up, down)
+    torch.testing.assert_close(torch.autograd.grad(actual.sum(), inputs), torch.autograd.grad(expected.sum(), inputs))
 
 
 @pytest.mark.parametrize("dispatcher", ["eager", "fused", "alltoall", "unknown", None, 42])

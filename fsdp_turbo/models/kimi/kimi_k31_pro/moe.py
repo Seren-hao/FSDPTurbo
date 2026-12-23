@@ -36,7 +36,7 @@ from torch import nn
 from torch.distributed.tensor import DTensor, distribute_tensor
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 
-from fsdp_turbo.ops.moe import grouped_matmul as dispatch_grouped_matmul
+from fsdp_turbo.ops.grouped_matmul import grouped_matmul as dispatch_grouped_matmul
 from fsdp_turbo.ops.moe import permute as dispatch_permute
 from fsdp_turbo.ops.moe import unpermute as dispatch_unpermute
 from fsdp_turbo.ops.quantize import swiglu
@@ -60,12 +60,10 @@ import logging
 logger = logging.getLogger(__name__)
 
 
-def grouped_matmul(
-    inputs: torch.Tensor, weights: torch.Tensor, group_sizes: torch.Tensor, fused: bool = True
-) -> torch.Tensor:
+def grouped_matmul(inputs: torch.Tensor, weights: torch.Tensor, group_sizes: torch.Tensor) -> torch.Tensor:
     """Dispatch Kimi's input-major expert weights through the shared MoE op."""
     linear_weights = weights.transpose(1, 2).contiguous()
-    return dispatch_grouped_matmul(inputs, group_sizes, linear_weights, use_eager=not fused)
+    return dispatch_grouped_matmul(inputs, group_sizes, linear_weights)
 
 
 def permute(tokens: torch.Tensor, indices: torch.Tensor, fused: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
@@ -568,9 +566,9 @@ class KimiMoeExperts(nn.Module):
     ) -> torch.Tensor:
         permuted_hidden_states, row_ids_map = permute(hidden_states, top_k_index.to(torch.int32), fused=True)
         tokens_per_expert = torch.histc(top_k_index, bins=self.num_experts, min=0, max=self.num_experts)
-        intermediate = grouped_matmul(permuted_hidden_states, self.gate_up_proj, tokens_per_expert, fused=True)
+        intermediate = grouped_matmul(permuted_hidden_states, self.gate_up_proj, tokens_per_expert)
         intermediate_activations = self._apply_activation(intermediate, fused=True)
-        output = grouped_matmul(intermediate_activations, self.down_proj, tokens_per_expert, fused=True)
+        output = grouped_matmul(intermediate_activations, self.down_proj, tokens_per_expert)
         return unpermute(output, row_ids_map, probs=top_k_weights, fused=True)
 
     def _forward_eager(
@@ -616,7 +614,7 @@ class KimiMoeExperts(nn.Module):
         ep_group: Any,
         fixed_router: bool,
     ) -> torch.Tensor:
-        """Run Kimi's custom EP path with eager permutation and GMM."""
+        """Run Kimi's custom EP path with eager permutation."""
         return self._ep_forward(
             hidden_states,
             top_k_index,
@@ -634,7 +632,7 @@ class KimiMoeExperts(nn.Module):
         ep_group: Any,
         fixed_router: bool,
     ) -> torch.Tensor:
-        """Run Kimi's custom EP path with fused permutation and GMM."""
+        """Run Kimi's custom EP path with fused permutation."""
         return self._ep_forward(
             hidden_states,
             top_k_index,
@@ -691,12 +689,11 @@ class KimiMoeExperts(nn.Module):
             ep_group, hidden_states, top_k_index, indices, split_sizes, fused
         )
         if hidden_states.numel():
-            intermediate = grouped_matmul(hidden_states, gate_up_proj, indices[0], fused=fused)
+            intermediate = grouped_matmul(hidden_states, gate_up_proj, indices[0])
             hidden_states = grouped_matmul(
                 self._apply_activation(intermediate, fused=fused),
                 down_proj,
                 indices[0],
-                fused=fused,
             )
         else:
             # Keep zero-token local experts connected to autograd.

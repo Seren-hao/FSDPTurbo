@@ -82,7 +82,7 @@ from fsdp_turbo.memory.chunk_loss.chunk_loss import calculate_lm_loss, chunk_los
 from fsdp_turbo.models.utils import register_model
 from fsdp_turbo.ops.clipped_swiglu import clipped_swiglu
 from fsdp_turbo.ops.rope import partial_rope, rope
-from fsdp_turbo.ops.moe import grouped_matmul
+from fsdp_turbo.ops.grouped_matmul import grouped_matmul
 from fsdp_turbo.ops.mhc import mhc_post, mhc_pre_sinkhorn
 from fsdp_turbo.ops.lightning_indexer_v2 import lightning_indexer_v2
 from fsdp_turbo.ops.rms_norm import rms_norm
@@ -1112,7 +1112,6 @@ class DeepseekV4Experts(HFDeepseekV4Experts):
             hidden_states,
             local_counts,
             gate_up_proj,
-            use_eager=False,
         ).float()
         intermediate = self._apply_gate(gate_up)
         # Do not mutate an activation output that a fused backward may save.
@@ -1121,7 +1120,6 @@ class DeepseekV4Experts(HFDeepseekV4Experts):
             intermediate.to(hidden_states.dtype),
             local_counts,
             down_proj,
-            use_eager=False,
         )
 
         # The probabilities are already applied. Ones preserve the original

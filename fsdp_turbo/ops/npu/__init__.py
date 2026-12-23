@@ -23,8 +23,7 @@ from fsdp_turbo.ops.npu.payload_quant import (
 from fsdp_turbo.ops.npu.attn_res import attn_res_npu
 from fsdp_turbo.utils.log import log_warning_once
 
-from fsdp_turbo.ops.npu.grouped_matmul import grouped_matmul_npu, w4a16_grouped_matmul_npu
-from fsdp_turbo.ops.npu.grouped_matmul_mc2 import all2all_grouped_matmul_npu, grouped_matmul_all2all_npu
+from fsdp_turbo.ops.npu.grouped_matmul import w4a16_grouped_matmul_npu
 from fsdp_turbo.ops.npu.moonep_grouped_matmul import (
     moonep_grouped_matmul_npu,
     moonep_grouped_matmul_dgrad_npu,
@@ -79,10 +78,7 @@ __all__ = [
     'attn_res_npu',
     'causal_conv1d_npu',
     'causal_conv1d_update_npu',
-    'grouped_matmul_npu',
     'w4a16_grouped_matmul_npu',
-    'all2all_grouped_matmul_npu',
-    'grouped_matmul_all2all_npu',
     'moonep_grouped_matmul_npu',
     'moonep_grouped_matmul_dgrad_npu',
     'moonep_grouped_matmul_wgrad_npu',

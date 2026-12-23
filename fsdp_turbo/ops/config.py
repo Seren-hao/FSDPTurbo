@@ -31,6 +31,7 @@ class OpsConfig:
     """Per-operator backend selections and fallback policy."""
 
     add_rms_norm: Backend | None = None
+    all2all_grouped_matmul: Backend | None = None
     block_sparse_attention: Backend | None = None
     block_sparse_attention_tnd: Backend | None = None
     causal_flash_attention: Backend | None = None
@@ -42,6 +43,8 @@ class OpsConfig:
     engram_gate: Backend | None = None
     flash_attention: Backend | None = None
     transformers_flash_attention: Backend | None = None
+    grouped_matmul: Backend | None = None
+    grouped_matmul_all2all: Backend | None = None
     hf32_linear: Backend | None = None
     ihc_post: Backend | None = None
     ihc_pre: Backend | None = None

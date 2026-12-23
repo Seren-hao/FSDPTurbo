@@ -17,7 +17,9 @@ from typing import TYPE_CHECKING, Callable, Optional
 import torch
 
 from fsdp_turbo.distributed.expert_parallel.comm import gather_along_first_dim_expert_parallel
-from fsdp_turbo.ops.moe import permute, unpermute, all2all_grouped_matmul, grouped_matmul_all2all
+from fsdp_turbo.ops.all2all_grouped_matmul import all2all_grouped_matmul
+from fsdp_turbo.ops.grouped_matmul_all2all import grouped_matmul_all2all
+from fsdp_turbo.ops.moe import permute, unpermute
 from fsdp_turbo.distributed.expert_parallel.dispatcher import all2all_experts_forward_fn, apply_activation
 from fsdp_turbo.distributed.expert_parallel.utils import (
     MC2_DISPATCH_SPLIT_CACHE_ATTR,

@@ -147,6 +147,8 @@ files:
     type: upstream
   - path: "./fsdp_turbo/ops/cpu/grouped_matmul.py"
     type: upstream
+  - path: "./fsdp_turbo/ops/grouped_matmul/grouped_matmul_eager.py"
+    type: upstream
   - path: "./fsdp_turbo/ops/cpu/mx_quant.py"
     type: upstream
   - path: "./fsdp_turbo/ops/cpu/permute.py"

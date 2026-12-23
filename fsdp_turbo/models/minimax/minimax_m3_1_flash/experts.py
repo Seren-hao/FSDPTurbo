@@ -21,7 +21,8 @@ from torch import nn
 from transformers.integrations import use_experts_implementation
 
 from fsdp_turbo.ops.clipped_swiglu import clipped_swiglu
-from fsdp_turbo.ops.moe import grouped_matmul, permute, unpermute
+from fsdp_turbo.ops.grouped_matmul import grouped_matmul
+from fsdp_turbo.ops.moe import permute, unpermute
 
 from .configuration_minimax_m3_1_flash import MiniMaxM31FlashTextConfig
 from .layers import MiniMaxM31FlashDenseMLP
@@ -62,14 +63,12 @@ class MiniMaxM31FlashExperts(nn.Module):
             permuted_hidden_states,
             tokens_per_expert,
             self.gate_up_proj,
-            use_eager=use_eager,
         )
         intermediate_activations = self._apply_gate(intermediate_hidden_states)
         output = grouped_matmul(
             intermediate_activations,
             tokens_per_expert,
             self.down_proj,
-            use_eager=use_eager,
         )
         return unpermute(
             output,

@@ -29,7 +29,7 @@ from transformers.models.glm_moe_dsa import modeling_glm_moe_dsa as hf
 from transformers.models.glm_moe_dsa.configuration_glm_moe_dsa import GlmMoeDsaConfig
 
 from fsdp_turbo.ops.glm_indexer import attach_indexer_loss, indexer_kl_loss, lightning_indexer
-from fsdp_turbo.ops.moe import grouped_matmul
+from fsdp_turbo.ops.grouped_matmul import grouped_matmul
 from fsdp_turbo.ops.rms_norm import rms_norm
 from fsdp_turbo.ops.rope import rotary_mul
 from fsdp_turbo.ops.flash_attention import flash_attention
@@ -214,9 +214,9 @@ class Glm53Experts(_HFExperts):
         """BF16 fallback; the native quantization converter supplies MXFP8 ep_forward."""
         gate_up = self.gate_up_proj.to_local() if hasattr(self.gate_up_proj, "to_local") else self.gate_up_proj
         down = self.down_proj.to_local() if hasattr(self.down_proj, "to_local") else self.down_proj
-        intermediate = grouped_matmul(hidden_states, split_list, gate_up, use_eager=hidden_states.device.type == "cpu")
+        intermediate = grouped_matmul(hidden_states, split_list, gate_up)
         gate, up = intermediate.chunk(2, -1)
-        return grouped_matmul(self.act_fn(gate) * up, split_list, down, use_eager=hidden_states.device.type == "cpu")
+        return grouped_matmul(self.act_fn(gate) * up, split_list, down)
 
 
 class Glm53Router(hf.GlmMoeDsaTopkRouter):

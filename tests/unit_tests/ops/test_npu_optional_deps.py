@@ -19,9 +19,13 @@ def test_core_npu_ops_register_without_optional_linear_attention_deps(monkeypatc
 
     from fsdp_turbo.ops.registry import _OPERATOR_REGISTRY
 
-    for op in ('permute', 'unpermute', 'grouped_matmul'):
+    for op in ('permute', 'unpermute'):
         assert 'npu' in _OPERATOR_REGISTRY[op], f'{op} lost its NPU implementation'
     importlib.import_module('fsdp_turbo.ops.chunk_gated_delta_rule')
     from fsdp_turbo.ops.registry import _BACKEND_REGISTRY
 
+    for op in ('grouped_matmul', 'all2all_grouped_matmul', 'grouped_matmul_all2all'):
+        assert op not in _OPERATOR_REGISTRY
+        assert 'eager' in _BACKEND_REGISTRY[op]
+        assert 'npu' in _BACKEND_REGISTRY[op]['ascendc'], f'{op} lost its NPU implementation'
     assert 'eager' in _BACKEND_REGISTRY['chunk_gated_delta_rule']

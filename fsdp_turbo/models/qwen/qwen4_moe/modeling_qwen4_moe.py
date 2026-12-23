@@ -824,7 +824,8 @@ class Qwen4MoeTextExperts(nn.Module):
             and self.config.hidden_act == "silu"
             and not self._is_expert_parallel
         ):
-            from fsdp_turbo.ops.moe import grouped_matmul, permute, swiglu, unpermute
+            from fsdp_turbo.ops.grouped_matmul import grouped_matmul
+            from fsdp_turbo.ops.moe import permute, swiglu, unpermute
 
             expert_ids = top_k_index.int()
             routed, row_ids = permute(hidden_states, expert_ids, use_eager=not self.use_fused_expert_permute)

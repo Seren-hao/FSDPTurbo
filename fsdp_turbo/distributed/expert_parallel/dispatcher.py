@@ -20,7 +20,8 @@ from torch.distributed._functional_collectives import all_to_all_single_autograd
 
 from fsdp_turbo.quantization import AOBaseConfig, quant_experts_activation, quant_experts_forward
 from fsdp_turbo.distributed.expert_parallel.comm import gather_along_first_dim_expert_parallel
-from fsdp_turbo.ops.moe import grouped_matmul, permute, unpermute, swiglu, clipped_swiglu, clamp_swiglu
+from fsdp_turbo.ops.grouped_matmul import grouped_matmul
+from fsdp_turbo.ops.moe import permute, unpermute, swiglu, clipped_swiglu, clamp_swiglu
 from fsdp_turbo.ops.clipped_swiglu import clipped_swiglu as clipped_swiglu_activation
 from fsdp_turbo.distributed.expert_parallel.utils import (
     get_num_global_tokens_per_local_expert,
@@ -177,11 +178,11 @@ def experts_computation(
         gate, up = torch.nn.functional.linear(hidden_states, gate_up_weights[0]).chunk(2, dim=-1)
         return torch.nn.functional.linear(gate * up, down_weights[0])
 
-    intermediate = grouped_matmul(hidden_states, split_list, gate_up_weights, use_eager=not fused)
+    intermediate = grouped_matmul(hidden_states, split_list, gate_up_weights)
     intermediate_activations = activation(intermediate)
     if ep_balance is not None:
         down_weights = ep_balance.prepare_down(down_weights)
-    return grouped_matmul(intermediate_activations, split_list, down_weights, use_eager=not fused)
+    return grouped_matmul(intermediate_activations, split_list, down_weights)
 
 
 def alltoall_combine(ep_group, hidden_states, top_k_weights, unpermute_indices, split_sizes, fused):

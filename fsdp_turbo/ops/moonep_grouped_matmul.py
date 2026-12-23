@@ -13,7 +13,7 @@
 # limitations under the License.
 """Device-dispatched grouped GEMMs over MoonEP's cumulative group offsets.
 
-Differs from :func:`fsdp_turbo.ops.moe.grouped_matmul` in two ways: group
+Differs from :func:`fsdp_turbo.ops.grouped_matmul.grouped_matmul` in two ways: group
 boundaries are cumulative ends rather than sizes, and the three GEMMs of a
 grouped linear layer are exposed separately, because the MoonEP expert forward
 composes them into one autograd node that routes the weight gradient into its

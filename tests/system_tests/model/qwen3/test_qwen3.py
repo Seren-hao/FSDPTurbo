@@ -25,6 +25,7 @@ from fsdp_turbo.fsdp_turbo_config import (
     QuantizationConfig,
     ChunkBatchPlanConfig,
 )
+from fsdp_turbo.ops import set_ops_backend_config
 from fsdp_turbo.training.clip_grads import compute_grad_norm
 from fsdp_turbo.utils.device import set_accelerator_compatible
 from fsdp_turbo.utils.log import set_log_level
@@ -191,6 +192,7 @@ def get_complete_custom_config():
         )
 
     return FSDPTurboConfig(
+        ops={"grouped_matmul": "eager"},
         distributed=DistributedConfig(
             fully_shard_parallel_size=FULLY_SHARD_PARALLEL_SIZE,
             fsdp_plan=FSDPPlanConfig(
@@ -267,6 +269,7 @@ def trainer_with_config(config, config_name, description, num_steps=NUM_STEPS, e
         enable_profiler: Whether to enable NPU profiler.
     """
     initialization()
+    set_ops_backend_config(config.ops)
 
     if torch.accelerator.current_device_index() == 0:
         print(f'\n{"=" * 60}')

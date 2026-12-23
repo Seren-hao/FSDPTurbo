@@ -100,7 +100,8 @@ from fsdp_turbo.distributed.context_parallel.batch import (
 )
 from fsdp_turbo.distributed.context_parallel.loss import cp_all_reduce_forward_backward
 from fsdp_turbo.distributed.parallel_state import get_parallel_state
-from fsdp_turbo.ops.moe import grouped_matmul, permute, unpermute
+from fsdp_turbo.ops.grouped_matmul import grouped_matmul
+from fsdp_turbo.ops.moe import permute, unpermute
 from fsdp_turbo.ops.quantize import swiglu
 from fsdp_turbo.ops.qsa import qsa_selected_token_mask
 from fsdp_turbo.ops.rms_norm import rms_norm
@@ -1124,6 +1125,21 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
         Qwen4ExpPreTrainedModel.__init__(self, config)
         self.model = Qwen4ExpModel(config)
         text_config = config.text_config
+        mtp_num_layers = getattr(text_config, "mtp_num_layers", 0)
+        self.enable_mtp = bool(mtp_num_layers)
+        self.mtp = (
+            Qwen4ExpMultiTokenPredictionBlock(
+                text_config,
+                Qwen4ExpTextDecoderLayer,
+                Qwen4ExpTextRMSNorm,
+                hyper_connection_mixer_cls=Qwen4ExpTextGatedResidual,
+            )
+            if self.enable_mtp
+            else None
+        )
+        if self.enable_mtp:
+            print_rank(logger.info, f"MTP enabled: mtp_num_layers={mtp_num_layers}")
+
         self.enable_chunk_loss = getattr(text_config, "enable_chunk_loss", False)
         if self.enable_chunk_loss:
             # Do not pass Python callables through ``from_pretrained``.  Newer
@@ -1143,22 +1159,6 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
         else:
             self.lm_head = nn.Linear(text_config.hidden_size, text_config.vocab_size, bias=False)
         self.post_init()
-
-        text_config = getattr(config, "text_config", config)
-        mtp_num_layers = getattr(text_config, "mtp_num_layers", 0)
-        self.enable_mtp = bool(mtp_num_layers)
-        self.mtp = (
-            Qwen4ExpMultiTokenPredictionBlock(
-                text_config,
-                Qwen4ExpTextDecoderLayer,
-                Qwen4ExpTextRMSNorm,
-                hyper_connection_mixer_cls=Qwen4ExpTextGatedResidual,
-            )
-            if self.enable_mtp
-            else None
-        )
-        if self.enable_mtp:
-            print_rank(logger.info, f"MTP enabled: mtp_num_layers={mtp_num_layers}")
 
     def _compute_mtp_loss(self, hidden_states, **kwargs):
         if not self.enable_mtp:

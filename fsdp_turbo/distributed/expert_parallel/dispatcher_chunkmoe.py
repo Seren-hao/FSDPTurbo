@@ -26,7 +26,8 @@ from fsdp_turbo.distributed.expert_parallel.utils import (
 )
 from fsdp_turbo.distributed.expert_parallel.dispatcher import experts_computation, apply_activation
 from fsdp_turbo.fsdp_turbo_config import EPPlanConfig
-from fsdp_turbo.ops.moe import grouped_matmul, permute, unpermute
+from fsdp_turbo.ops.grouped_matmul import grouped_matmul
+from fsdp_turbo.ops.moe import permute, unpermute
 from fsdp_turbo.quantization.mx_group_gemm import reuse_mx_quant_weights
 
 
@@ -209,9 +210,8 @@ def post_dispatch_pre_combine(
         )
         intermediate_hidden_states = grouped_matmul(
             hidden_states,
-            fc1_weight,
             num_global_sum_tokens_per_local_expert,
-            use_eager=not fused,
+            fc1_weight,
         )
         intermediate_activations = apply_activation(
             intermediate_hidden_states,
@@ -221,14 +221,12 @@ def post_dispatch_pre_combine(
             swiglu_alpha=swiglu_alpha,
             activation=activation,
         )
-        hidden_states = grouped_matmul(
-            intermediate_activations, fc2_weight, num_global_sum_tokens_per_local_expert, use_eager=not fused
-        )
+        hidden_states = grouped_matmul(intermediate_activations, num_global_sum_tokens_per_local_expert, fc2_weight)
         hidden_states = unpermute(hidden_states, post_dispatch_unpermute_indices, use_eager=not fused)
     else:
-        intermediate_hidden_states = hidden_states @ fc1_weight.sum(0)
+        intermediate_hidden_states = hidden_states @ fc1_weight.sum(0).T
         gate_output, down_output = torch.chunk(intermediate_hidden_states, 2, dim=-1)
-        hidden_states = (gate_output + down_output) @ fc2_weight.sum(0) * 0.0
+        hidden_states = (gate_output + down_output) @ fc2_weight.sum(0).T * 0.0
     return hidden_states
 
 

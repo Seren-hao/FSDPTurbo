@@ -75,7 +75,7 @@ from fsdp_turbo.ops.clipped_swiglu import clipped_swiglu
 from fsdp_turbo.ops.flash_attention import flash_attention
 from fsdp_turbo.ops.kda import chunk_kda
 from fsdp_turbo.ops.lightning_indexer import lightning_indexer_score
-from fsdp_turbo.ops.moe import grouped_matmul
+from fsdp_turbo.ops.grouped_matmul import grouped_matmul
 from fsdp_turbo.ops.quantize import swiglu
 from fsdp_turbo.ops.rms_norm import rms_norm
 from fsdp_turbo.ops.sinkhorn import hc_split_sinkhorn
@@ -325,8 +325,8 @@ class Glm5NextTextExperts(nn.Module):
                 m_split = m_split[keep]
                 gate_up_proj = gate_up_proj[keep]
                 down_proj = down_proj[keep]
-            gated = self._apply_gate(grouped_matmul(hidden_states, m_split, gate_up_proj, use_eager=not fused))
-            hidden_states = grouped_matmul(gated, m_split, down_proj, use_eager=not fused)
+            gated = self._apply_gate(grouped_matmul(hidden_states, m_split, gate_up_proj))
+            hidden_states = grouped_matmul(gated, m_split, down_proj)
         else:
             # Keep zero-token local experts connected to autograd.
             intermediate = F.linear(hidden_states, gate_up_proj.sum(dim=0))
