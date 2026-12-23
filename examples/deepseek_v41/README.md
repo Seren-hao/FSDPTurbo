@@ -164,6 +164,20 @@ python examples/deepseek_v41/data_process/generate_mock_data_for_vlmodel.py \
 bash data_process/convert_llava_for_fsdp_turbo.sh
 ```
 
+## 思考模式训练
+
+在训练YAML的`model`段设置`enable_thinking: true`。默认关闭，保留原模板。请使用`data.is_multimodal: true`读取对话数据，即使样本没有图片。
+
+```json
+{"messages":[{"role":"user","content":"2+2?"},{"role":"assistant","reasoning_content":"2+2=4","content":"4"}],"images":[]}
+```
+
+上述回答渲染为`<｜Assistant｜><think>2+2=4</think>4`，再接句末标记。也可以将`<think>2+2=4</think>4`直接写入`content`，此时请省略`reasoning_content`。同一轮同时提供两种标注或缺少结束标签会报错。多轮对话中无标注的回答沿用`<｜Assistant｜></think>`前缀。
+
+在线打包按渲染后的长度测算。离线运行`pack_deepseek_v41_tnd.py`时同时传入`--enable-thinking`，切换模板后请重新打包。截断末轮思考内容时保留结束标签和最终回答，必要标记、图片和最终回答超过预算时需增大长度上限或按策略跳过样本。
+
+纯文本离线预处理可从`fsdp_turbo.models.deepseek.deepseek_v41`导入`encode_sft_turn`。末条消息必须是助手回答。调用`encode_sft_turn(messages, enable_thinking=True)`时，上例返回的提示词以`<｜Assistant｜><think>`结束，监督目标为`2+2=4</think>4<｜end▁of▁sentence｜>`。
+
 ## TND与BSND训练
 
 以`config.yaml`为模板创建本地TND配置副本，例如`config_tnd.local.yaml`，设置

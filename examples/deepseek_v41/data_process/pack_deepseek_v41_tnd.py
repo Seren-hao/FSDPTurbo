@@ -89,6 +89,7 @@ def main() -> None:
     parser.add_argument("--config-path", help="Explicit model architecture JSON file")
     parser.add_argument("--model-name-or-path", help="Model directory containing config.json")
     parser.add_argument("--tokenizer", required=True)
+    parser.add_argument("--enable-thinking", action="store_true", help="Count reasoning with the training template.")
     parser.add_argument("--max-seq-length", type=int, default=1024)
     parser.add_argument("--max-documents-per-pack", type=int, default=0)
     parser.add_argument(
@@ -118,7 +119,7 @@ def main() -> None:
     tokenizer = PreTrainedTokenizerFast.from_pretrained(args.tokenizer)
     model_args = build_deepseek_v41_model_args(config_path=args.config_path, model_name_or_path=args.model_name_or_path)
     prepare_deepseek_v41_tokenizer(tokenizer, model_args)
-    processor = DeepSeekV41Processor(tokenizer, model_args)
+    processor = DeepSeekV41Processor(tokenizer, model_args, enable_thinking=args.enable_thinking)
     alignment = math.lcm(*(ratio for ratio in model_args.compress_ratios if ratio > 0))
 
     output_path.parent.mkdir(parents=True, exist_ok=True)

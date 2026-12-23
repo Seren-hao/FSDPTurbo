@@ -253,9 +253,11 @@ def _pack_fingerprint_context(data_cfg, dataset, processor, tokenizer, cp_size: 
     """Build the five-field identity hashed into an online packing plan fingerprint.
 
     ``data_hash`` covers a local file's path, size, modification time and record
-    count, or a hub dataset's path, config, split and record count: replacing or
-    truncating the source invalidates the plan, while a content rewrite that
-    keeps both size and modification time is not detected.
+    count, or a hub dataset's path, config, split and record count. A non-empty
+    ``processor.template_fingerprint`` is appended to either signature before
+    hashing. An absent or empty fingerprint preserves the original hash.
+    Rewriting a local file without changing size, timestamp or record count
+    is not detected.
 
     Args:
         data_cfg: The ``DataConfig`` that selected the source.
@@ -277,6 +279,9 @@ def _pack_fingerprint_context(data_cfg, dataset, processor, tokenizer, cp_size: 
     else:
         data_signature = f"{path}|{data_cfg.dataset_config}|{data_cfg.split}|{len(dataset)}"
     model_args = processor.model_args
+    template_fingerprint = getattr(processor, "template_fingerprint", "")
+    if template_fingerprint:
+        data_signature += f"|{template_fingerprint}"
     return {
         "data_hash": hashlib.sha256(data_signature.encode("utf-8")).hexdigest(),
         "tokenizer_id": f"{type(tokenizer).__name__}:{getattr(tokenizer, 'name_or_path', '')}",
@@ -480,7 +485,7 @@ def _process_multimodal_example(example, data_cfg, processor):
     return result
 
 
-def _build_messages_with_image_markers(messages_raw, image_paths):
+def _build_messages_with_image_markers(messages_raw, image_paths, *, assistant_fields=()):
     """Preserve image-marker positions and validate their correspondence to images."""
     marker_count = sum(
         message.get("content", "").count("<image>") for message in messages_raw if message.get("role") == "user"
@@ -513,7 +518,9 @@ def _build_messages_with_image_markers(messages_raw, image_paths):
             else:
                 messages.append({"role": "user", "content": content})
         elif role == "assistant":
-            messages.append({"role": "assistant", "content": content})
+            assistant = {"role": role, "content": content}
+            assistant.update({key: message[key] for key in assistant_fields if key in message})
+            messages.append(assistant)
 
     if inserted_images != len(image_paths):
         raise ValueError(f"Rendered {inserted_images} image markers for {len(image_paths)} images.")
@@ -529,7 +536,9 @@ def _render_multimodal_record(messages_raw, images_raw, processor, image_column)
 
     image_paths = images_raw or []
     if getattr(processor, "preserves_image_marker_positions", False):
-        messages = _build_messages_with_image_markers(messages_raw, image_paths)
+        messages = _build_messages_with_image_markers(
+            messages_raw, image_paths, assistant_fields=getattr(processor, "assistant_fields", ())
+        )
     else:
         messages = []
         image_inserted = False

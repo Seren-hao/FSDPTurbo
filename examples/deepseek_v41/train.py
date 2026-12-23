@@ -108,7 +108,8 @@ class DeepseekV41Trainer(BaseTrainer):
             )
         return self._cached_model_args
 
-    def build_processor(self):
+    def build_processor(self) -> DeepSeekV41Processor:
+        """Build the V4.1 processor using the model-specific chat template settings."""
         from transformers import PreTrainedTokenizerFast
 
         tokenizer = PreTrainedTokenizerFast.from_pretrained(
@@ -117,7 +118,9 @@ class DeepseekV41Trainer(BaseTrainer):
         model_args = self._model_args()
         if prepare_deepseek_v41_tokenizer(tokenizer, model_args):
             self._using_validation_tokenizer = True
-        return DeepSeekV41Processor(tokenizer, model_args)
+        return DeepSeekV41Processor(
+            tokenizer, model_args, enable_thinking=getattr(self.config.model, "enable_thinking", False)
+        )
 
     def build_model(self):
         from fsdp_turbo.fsdp_turbo import FSDPTurbo

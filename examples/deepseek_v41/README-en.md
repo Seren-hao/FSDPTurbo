@@ -164,6 +164,17 @@ The following script can be used for conversion
 bash convert_llava_for_fsdp_turbo.sh
 ```
 
+## Training with reasoning
+
+Set `model.enable_thinking: true` and `data.is_multimodal: true` for chat records. The default template is unchanged.
+Supply assistant reasoning in `reasoning_content` or start `content` with a complete `<think>...</think>` block.
+Use only one format per turn. Plain answers keep the existing `</think>` prefix.
+Use `--enable-thinking` with `pack_deepseek_v41_tnd.py` and repack after changing templates.
+When truncating reasoning in the final turn, the processor preserves the closing tag and final answer.
+Increase the length limit or skip oversized samples if required markers, images and the answer cannot fit.
+
+For text-only SFT, import `encode_sft_turn` from `fsdp_turbo.models.deepseek.deepseek_v41`. The last message must be an assistant response. With `enable_thinking=True`, a reasoning turn returns a prompt ending in `<｜Assistant｜><think>` and a target containing the reasoning, closing tag, final answer and sentence terminator.
+
 ## TND and BSND Training
 
 Use `config.yaml` as a template to create a local TND configuration copy, for example `config_tnd.local.yaml`, set

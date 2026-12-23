@@ -36,6 +36,8 @@ Turbo不新增`neat_packing` / `reset_attention_mask`：文档边界已经由
 - `data.max_documents_per_pack`必须是非负整数；
 - `data.pack_oversized_policy`只能是`error`、`skip`或`truncate`。
 
+DeepSeek-V4.1-Flash启用`model.enable_thinking: true`后，在线测长和训练会使用同一[思考模式模板](../../../examples/deepseek_v41/README.md#思考模式训练)。模板开关影响打包指纹，断点续训时请保持一致。
+
 ## 启动期行为
 
 `build_dataloader`在构建完数据集与collate之后、创建sampler之前，用
@@ -70,11 +72,13 @@ collator；单条记录在`data.pack_online: true`时照常渲染，不再要求
 
 | 字段 | 取值 |
 |---|---|
-| `data_hash` | 本地文件：`sha256("{path}\|{st_size}\|{st_mtime_ns}\|{len(dataset)}")`；远端数据集：`sha256("{path}\|{config}\|{split}\|{len(dataset)}")`。能检测文件替换与截断，不检测同size同mtime的内容改写 |
+| `data_hash` | 本地文件使用`{path}\|{st_size}\|{st_mtime_ns}\|{len(dataset)}`，远端数据集使用`{path}\|{config}\|{split}\|{len(dataset)}`。若`processor.template_fingerprint`非空，在末尾追加`\|{template_fingerprint}`后计算SHA-256，否则按原串计算 |
 | `tokenizer_id` | `"{tokenizer类名}:{tokenizer.name_or_path}"` |
 | `transformers_version` | `transformers.__version__` |
 | `model_fields` | `processor.model_args`中影响长度的字段：`image_token_id`、`vision_n_layers`、`vision_patch_size`、`vision_downsample_ratio`、`vision_min_pixels`、`vision_max_wh_ratio`、`vision_max_n_token`、`compress_ratios`、`max_seq_len`；缺失字段跳过 |
 | `cp_size` | 构建plan时的上下文并行度（`distributed.kv_allgather_parallel_size`） |
+
+DeepSeek-V4.1-Flash启用思考模式时，`template_fingerprint`为`deepseek_v41_thinking`。关闭时为空，沿用原指纹。
 
 ## 限制
 
@@ -89,12 +93,12 @@ collator；单条记录在`data.pack_online: true`时照常渲染，不再要求
 - plan之后不得再对数据集做filter/select，否则构造期会因源长度变化报错。
 - `DistributedSampler`默认`drop_last=False`，pack数不能被数据并行度整除时会重复尾部pack。
 - `BaseTrainer`恢复时比对plan指纹：checkpoint保存构建时的`OnlinePackDataset.fingerprint`，
-  恢复时与当前plan不符（数据、tokenizer、模型长度字段或CP度数变化）会直接报错拒绝恢复；
+  恢复时与当前plan不符（数据、模板指纹、tokenizer、模型长度字段或CP度数变化）会直接报错拒绝恢复；
   自建训练循环的调用方必须自行保存并校验该指纹。
 - `build_dataloader`的`cp_size`默认为1：绕过`BaseTrainer`直接调用时（CP度数>1）会按1建plan，
   短包检查失效；须经`BaseTrainer`（自动传`distributed.kv_allgather_parallel_size`）或显式传参。
-- hub数据集的`data_hash`只含path/config/split/记录数，不含revision：远端仓库强推（revision前移）
-  不会被指纹检测到；本地文件则不含内容哈希，同size同mtime的内容改写同样不检测。
+- `data_hash`不包含远端数据集的revision或本地文件的内容哈希。仅更新远端revision，或在文件大小、
+  修改时间和记录数均不变的情况下改写本地文件，指纹无法识别这些变化。
 - URL图片（http/https）在测长阶段会被完整下载一次（不解码像素），collate再读一次：
   数据集用URL图片时启动耗时与带宽按图片数量线性叠加。
 
