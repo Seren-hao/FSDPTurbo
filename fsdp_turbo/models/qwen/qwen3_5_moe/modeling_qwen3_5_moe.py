@@ -782,8 +782,8 @@ class Qwen3_5MoeForConditionalGeneration(hf.Qwen3_5MoeForConditionalGeneration):
             raise NotImplementedError("Qwen3.5 vision CP requires flash_attention_2.")
         size = dist.get_world_size(cp_group)
         text_config = self.config.text_config
-        if dist.get_world_size(ulysses_group) != size:
-            raise ValueError("The Ulysses group and CP group must have the same size.")
+        if dist.get_process_group_ranks(cp_group) != dist.get_process_group_ranks(ulysses_group):
+            raise ValueError("The Ulysses group and CP group must have the same ranks in the same order.")
         if text_config.linear_num_key_heads % size or text_config.linear_num_value_heads % size:
             raise ValueError("GDN key/value heads must be divisible by the CP group size.")
         if text_config.num_attention_heads % size or self.config.vision_config.num_heads % size:
@@ -793,6 +793,7 @@ class Qwen3_5MoeForConditionalGeneration(hf.Qwen3_5MoeForConditionalGeneration):
         for index, layer in enumerate(self.model.language_model.layers):
             if text_config.layer_types[index] == "linear_attention":
                 layer.linear_attn.cp_group = cp_group
+                layer.linear_attn.gdn_ulysses_only = getattr(self, "gdn_ulysses_only", False)
             else:
                 layer.self_attn.ulysses_group = ulysses_group
         self.model.visual.cp_group = ulysses_group

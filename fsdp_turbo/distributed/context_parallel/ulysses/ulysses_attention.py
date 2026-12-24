@@ -160,6 +160,9 @@ def ulysses_context_parallel_attention(
     else:
         attn_output, rest = output, []
 
+    if flash_attention and kwargs.get("input_layout") == "1TND":
+        scatter_dim, gather_dim = gather_dim, scatter_dim
+
     attn_output = all_to_all(
         attn_output,
         ulysses_group,

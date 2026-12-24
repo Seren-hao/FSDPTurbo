@@ -273,6 +273,12 @@ class GDNKVAllGatherCPTests(unittest.TestCase):
             kv_context.return_value = (object(), 0, 2)
             with self.assertRaisesRegex(ValueError, "KV-AllGather"):
                 gdn_mod.GatedDeltaNet.forward(module, hidden)
+            with (
+                mock.patch.object(dist, "get_rank", return_value=0),
+                mock.patch.object(dist, "get_world_size", return_value=1),
+                self.assertRaisesRegex(ValueError, "KV-AllGather"),
+            ):
+                gdn_mod.GatedDeltaNet.forward(module, hidden, ulysses_group=object())
             kernel.assert_called_once()
 
     def test_gdn_kv_allgather_scan_processes_each_batch_item(self):

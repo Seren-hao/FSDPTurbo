@@ -231,12 +231,17 @@ class GatedDeltaNet(nn.Module):
         ulysses_group=None,
         **kwargs,
     ):
+        """Skip native KV lookup only for an explicit Ulysses group on a Ulysses-only model."""
+        skip_kv_context = ulysses_group is not None and getattr(self, "gdn_ulysses_only", False)
         if ulysses_group is None:
             ulysses_group, ulysses_rank, ulysses_size = get_ulysses_context()
         else:
             ulysses_rank = dist.get_rank(ulysses_group)
             ulysses_size = dist.get_world_size(ulysses_group)
-        kv_group, _kv_rank, kv_size = get_kv_allgather_context()
+        if skip_kv_context:
+            kv_group, kv_size = None, 1
+        else:
+            kv_group, _kv_rank, kv_size = get_kv_allgather_context()
         qk_l2norm_mode = getattr(self, "gdn_qk_l2norm_mode", "fused")
         if kv_size > 1 and qk_l2norm_mode != "fused":
             raise ValueError("GDN KV-AllGather requires fused Q/K normalization.")

@@ -51,6 +51,28 @@ class ContextParallelConfigTests(unittest.TestCase):
                     [{"target_functions": [target], "type": patch_type}],
                 )
 
+    @mock.patch("torch.distributed.get_world_size", return_value=2)
+    @mock.patch("torch.distributed.get_process_group_ranks")
+    def test_qwen35_rejects_mismatched_ulysses_ranks(self, get_ranks, _world_size):
+        from fsdp_turbo.models import Qwen3_5ForConditionalGeneration, Qwen3_5MoeForConditionalGeneration
+
+        cp_group, ulysses_group = object(), object()
+        for model_cls in (Qwen3_5ForConditionalGeneration, Qwen3_5MoeForConditionalGeneration):
+            config = model_cls.config_class()
+            config.text_config.num_hidden_layers = 1
+            config.text_config.layer_types = ["linear_attention"]
+            config.vision_config.depth = 1
+            with torch.device("meta"):
+                model = model_cls(config)
+            model.config.text_config._attn_implementation = "flash_attention_2"
+            model.config.vision_config._attn_implementation = "flash_attention_2"
+            for ranks in ([0, 2], [1, 0]):
+                with self.subTest(model=model_cls.__name__, ulysses_ranks=ranks):
+                    get_ranks.side_effect = {cp_group: [0, 1], ulysses_group: ranks}.__getitem__
+                    with self.assertRaisesRegex(ValueError, "same ranks in the same order"):
+                        model.configure_context_parallel(cp_group=cp_group, ulysses_group=ulysses_group)
+                    self.assertIsNone(model.cp_group)
+
     def test_deepseek_compressor_axis_rules(self):
         def config(patch_type="compressor_full_attention", **overrides):
             patch = {"target_functions": "package.module.attention", "type": patch_type}
