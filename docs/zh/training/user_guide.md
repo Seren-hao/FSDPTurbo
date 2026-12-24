@@ -144,6 +144,8 @@ W4A8专家权重通信由`quantization.quantization_plan.w4a8_lp_ag_format`选�
 可设为`mxfp4`或`mxfp8`，并须开启`enable_fsdp_low_precision_all_gather`。
 默认省略格式，使用高精度权重通信。见[W4A8专家权重通信](../features/quantization.md#w4a8专家权重低精度all-gather)。
 
+HiFloat8训练使用`quant_recipe: hifloat8`，通过`quantize.linear.hifloat8`选择Linear，通过`quantize.moe.hifloat8`选择专家。专家支持EP=1和关闭EP负载均衡的`all2all`。带裁剪或缩放参数的专家需提供接收完整`gate_up`的激活接口，详见[HiFloat8量化训练](../features/quantization.md#hifloat8量化训练)和[HiFloat8专家并行](../features/quantization.md#hifloat8专家并行)。
+
 普通FP8的Linear和MoE专家均支持Rowwise和Blockwise。在`quantization.quantization_plan`中设置非空的`quant_recipe`，再通过`converters`选择各模块的量化方式。例如，设置`quant_recipe: rowwise`和`converters: [quantize.linear.fp8_rowwise, quantize.moe.fp8_blockwise]`，Linear使用Rowwise，MoE专家使用Blockwise。转换器通过完整模块路径筛选Linear和MoE专家。torchao-ascend在运行时自动选择FP8专家的Grouped GEMM后端。
 
 设置`memory.swap_activation: true`并选择`memory.swap_activation_plan.impl: stash`，可通过`apply_modules`选择激活交换范围。所有可交换张量均进入共享缓存；设置`memory.swap_plan.eviction_policy: size_order`可在容量压力下优先换出大payload，小张量同样受容量管理。该策略与`fifo`（默认）、`belady`并列，需配合大于0的`keep_rate`保留候选张量以体现选择差异。该模式仅支持`memory.swap_backend: local`，与输入交换、算子重放共享`memory.swap_plan`配置的缓存，并由`FSDPTurbo.on_step_end()`统一结束迭代。详见[激活值交换](../features/swap_activation.md)。

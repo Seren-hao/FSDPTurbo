@@ -1898,6 +1898,19 @@ class FSDPTurboConfig:
         self.quantization.quantization_plan.fsdp_world_size = self.distributed.fully_shard_parallel_size
         plan = self.quantization.quantization_plan
         converters = plan.converters or []
+        if plan.quant_recipe is not None and (
+            plan.quant_recipe == "hifloat8" or any(name.endswith(".hifloat8") for name in converters)
+        ):
+            if not converters or not set(converters) <= {"quantize.linear.hifloat8", "quantize.moe.hifloat8"}:
+                raise ValueError("HiFloat8 requires quantize.linear.hifloat8 or quantize.moe.hifloat8.")
+            if plan.quant_recipe != "hifloat8":
+                raise ValueError("HiFloat8 converters require quant_recipe='hifloat8'.")
+            if "quantize.moe.hifloat8" in converters and self.distributed.expert_parallel_size > 1:
+                ep_plan = self.distributed.ep_plan
+                if ep_plan.dispatcher != "all2all" or ep_plan.enable_ep_balance:
+                    raise ValueError("HiFloat8 experts require dispatcher='all2all' without EP balance.")
+                if not ep_plan.apply_modules:
+                    raise ValueError("HiFloat8 experts require non-empty ep_plan.apply_modules for EP.")
         # A null recipe keeps training bf16; leftover converter names must not
         # flip the plan into MX/recompute-aware mode.
         uses_mx = plan.quant_recipe is not None and (

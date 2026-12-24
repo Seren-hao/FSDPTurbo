@@ -150,6 +150,70 @@ quantization:
 W4A8 的 `w4a8_moe_filter` 按完整专家模块名匹配，
 例如 `model.layers.*.mlp.experts`。只填写 converters 也会执行量化。
 
+## HiFloat8量化训练
+
+使用带有`torchao.hifloat8`训练接口的torchao-ascend和支持HiFloat8的NPU。
+`fsdp_turbo/fsdp_turbo.py`的`FSDPTurbo.apply_quantization_modules()`在FSDP分片前调用
+`quantization/__init__.py`的`apply_quantization_plan()`。将原有量化段替换为以下配置即可量化Dense模型的注意力和MLP投影。
+
+```yaml
+quantization:
+  quantization_plan:
+    quant_recipe: hifloat8
+    converters: [quantize.linear.hifloat8]
+    quant_apply_modules: ["model.layers.{*}.self_attn", "model.layers.{*}.mlp"]
+    enable_fsdp_low_precision_all_gather: false
+    extra_args:
+      input_dst_type_max: 15
+      weight_dst_type_max: 15
+      grad_dst_type_max: 224
+      scale_policy: pertensor
+      compute_dtype: bfloat16
+```
+
+`quantization/hifloat8.py`的`apply_hifloat8_plan()`按模块全名或子树筛选，`quant_ignored_modules`优先。
+例如，`model.layers.{0-3}`匹配前四层，排除`model.layers.0.self_attn`可保留首层注意力的原始精度。
+每个转换器须至少命中一个模块。将`quant_recipe`设为`null`可跳过转换。
+
+- `quantize.linear.hifloat8`用`quantize_()`将普通`nn.Linear`转换为`HiFloat8Linear`。
+- `quantize.moe.hifloat8`选择名为`experts`、带有两组无偏置权重的门控专家。
+  `apply_hifloat8_plan()`保留原参数和检查点键，用`quantize_()`将选中专家的`gmm`子模块原地转换为`HiFloat8GMM`。
+  `HiFloat8Experts.experts_forward()`把每个本地专家的token数累加为结束位置，依次执行
+  `gate_up_proj [E,2I,H]`、专家激活和`down_proj [E,H,I]`。两次GMM均传入`trans_b=True`。
+  本地和EP路径都通过`HiFloat8Experts.apply_expert_activation()`将完整的`gate_up`传给模型提供的
+  `apply_expert_activation()`、`_apply_activation()`或`_apply_gate()`，按此顺序选用第一个可调用的接口。
+  普通专家缺少这些接口时使用`act_fn(gate) * up`。若设置了`limit`、`alpha`、`swiglu_limit`或`swiglu_alpha`
+  却没有提供上述接口，转换时报错，以免丢失裁剪或缩放逻辑。
+- 两条路径共享`extra_args`。torchao-ascend的`config.py`中，`HiFloat8LinearConfig.from_dict()`和
+  `HiFloat8GMMConfig.from_dict()`仅支持逐张量量化。三个上限依次用于输入、权重和输出梯度，
+  省略时使用原生算子默认范围。`compute_dtype`可选`bfloat16`、`float16`或`null`。
+  每次前向执行动态量化，权重按FSDP原精度通信，不使用跨前向的量化缓存。HiFloat8算子没有CPU回退。
+
+### HiFloat8专家并行
+
+EP=1时，`quantization/hifloat8.py`的`HiFloat8Experts.forward()`在本地排序和合并token。
+EP>1时，仅支持`all2all`，需关闭`enable_ep_balance`。此时`distributed/expert_parallel/dispatcher.py`的
+`all2all_experts_forward_fn()`负责跨卡分发，将排好序的token和本卡权重交给`experts_forward()`，在合并时乘一次路由概率。
+
+专家并行相关的配置如下。两个模块列表都要选中目标专家。
+
+```yaml
+distributed:
+  ep_plan:
+    apply_modules: ["model.layers.{*}.mlp.experts"]
+    dispatcher: all2all
+    use_fused_ops: true
+quantization:
+  quantization_plan:
+    quant_recipe: hifloat8
+    converters: [quantize.linear.hifloat8, quantize.moe.hifloat8]
+    quant_apply_modules: ["model.layers.{*}.self_attn", "model.layers.{*}.mlp.experts"]
+    enable_fsdp_low_precision_all_gather: false
+```
+
+该示例的`train.py`中，`main()`根据进程数和专家数的最大公约数设置EP度数。8卡、128个专家时，每卡负责16个专家。
+删除`distributed.ep_plan`即可恢复EP=1。
+
 ## 转换器与计算入口
 
 `apply_quantization_plan`在Linear和MoE各自的Rowwise、Blockwise分支中直接调用
@@ -162,6 +226,7 @@ FP8专家执行Grouped GEMM时，torchao-ascend根据输入张量所在的设备
 | converters配置 | torchao-ascend配置类 | 文件 |
 |---|---|---|
 | `quantize.linear.mx` / `quantize.moe.mx` | `MXFP8LinearConfig` / `MXFP8GMMConfig` | `features/training/mxfp8/config.py` |
+| `quantize.linear.hifloat8` / `quantize.moe.hifloat8` | `HiFloat8LinearConfig` / `HiFloat8GMMConfig` | `features/training/hifloat8/config.py` |
 | `quantize.linear.fp8_rowwise` / `quantize.linear.fp8_blockwise` | `FP8LinearConfig` | `features/training/fp8/config.py` |
 | `quantize.moe.fp8_rowwise` / `quantize.moe.fp8_blockwise` | `FP8GMMConfig` | `features/training/fp8/config.py` |
 | `quantize.linear.w8a16` / `quantize.moe.w8a16` | `MXFP8LinearQATConfig` / `MXFP8GMMQATConfig`（`weight_only=True`） | `features/qat/mxfp8_qat/config.py` |

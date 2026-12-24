@@ -21,7 +21,7 @@ import their quantization dependencies lazily so unrelated operations stay
 importable when the optional quantization stack is absent.
 
 Importing this package activates torchao-ascend (idempotent) and mounts the
-framework-owned feature packages (mxfp8/mxfp8_qat/w4a16/w4a8) into torchao
+framework-owned feature packages (hifloat8/mxfp8/mxfp8_qat/w4a16/w4a8) into torchao
 before their config classes are imported. W8A16 QAT is served by the
 mxfp8_qat feature (``MXFP8LinearQATConfig`` / ``MXFP8GMMQATConfig`` with
 ``weight_only=True``). torchao-ascend owns quantize_
@@ -315,8 +315,9 @@ def apply_quantization_plan(
     ep_size: int = 1,
     efsdp_size: int = 1,
 ) -> None:
-    """Apply the YAML quantization plan: converter name -> torchao quantize_.
+    """Convert the selected modules in place using the torchao training APIs.
 
+    HiFloat8 packed experts share two grouped projections across local and all2all routing.
     MXFP8 MoE falls back to jit_quant for a single expert FSDP rank.
     W4A8 low-precision all-gather requires the EP plan and both expert
     parallel degrees to validate the unsharded weights before wrapping.
@@ -345,6 +346,10 @@ def apply_quantization_plan(
                 config.quant_mode = "jit_quant"
                 config.enable_fsdp_low_precision_all_gather = False
             quantize_(model, config, filter_fn=mxfp8_moe_filter_fn(config))
+        elif name in ("quantize.linear.hifloat8", "quantize.moe.hifloat8"):
+            from .hifloat8 import apply_hifloat8_plan
+
+            apply_hifloat8_plan(model, plan, name)
         elif name == "quantize.linear.fp8_rowwise":
             config, filter_fn = get_fp8_linear_config_and_filter(plan, "rowwise")
             quantize_(model, config, filter_fn=filter_fn)
