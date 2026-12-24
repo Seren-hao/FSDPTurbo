@@ -162,15 +162,23 @@ def deepseek_v4_cp_attention_forward(
 
     if indexer_details is not None and indexer_details[1].shape[-1]:
         indices, scores = indexer_details
+        local_query_indices = query_indices
+        local_attention_mask = attention_mask[..., : global_position_ids.shape[-1]]
+        # Ulysses passes global query_indices while query and attn_output stay local.
+        if query_indices.numel() != query.shape[2]:
+            local_length = query.shape[2]
+            rank_start = dist.get_rank(group) * local_length
+            local_query_indices = query_indices.narrow(0, rank_start, local_length)
+            local_attention_mask = local_attention_mask.narrow(-2, rank_start, local_length)
         attn_output = module.attach_indexer_objective(
             attn_output,
             query,
             compressed_kv,
-            indices.index_select(1, query_indices),
-            scores.index_select(1, query_indices),
-            global_position_ids.index_select(-1, query_indices),
+            indices.index_select(1, local_query_indices),
+            scores.index_select(1, local_query_indices),
+            global_position_ids.index_select(-1, local_query_indices),
             raw_key=gather_tensor(key_value.detach(), group, 2),
-            raw_attention_mask=attention_mask[..., : global_position_ids.shape[-1]],
+            raw_attention_mask=local_attention_mask,
         )
 
     attn_output = apply_rotary_pos_emb(attn_output.transpose(1, 2), cos, -sin).transpose(1, 2)

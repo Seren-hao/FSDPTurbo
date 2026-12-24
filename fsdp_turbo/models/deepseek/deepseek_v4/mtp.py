@@ -29,6 +29,8 @@ from transformers.modeling_outputs import MoeCausalLMOutputWithPast
 from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
 from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4Attention
 
+from fsdp_turbo.distributed.context_parallel.sequence_partition import SequencePartitionPlan
+
 from .context_parallel import deepseek_v4_cp_attention_forward
 
 
@@ -216,6 +218,16 @@ class MultiTokenPredictionBlock(nn.Module):
             }
         # HF labels are unshifted; Megatron pretraining receives next-token labels.
         if labels is not None:
+            if (
+                self.cp_group is not None
+                and dist.get_world_size(self.cp_group) > 1
+                and labels.shape[-1] != hidden_states.shape[1]
+            ):
+                # Complete labels follow the CP loss contract; shard them onto this rank before MTP shifts.
+                partition = SequencePartitionPlan(
+                    labels.shape[-1], dist.get_world_size(self.cp_group), dist.get_rank(self.cp_group), False
+                )
+                labels = partition.pad_and_shard_tensor(labels, dim=labels.dim() - 1, pad_value=-100)
             labels = roll_tensor(labels, fill_value=-100, cp_group=self.cp_group)
         all_logits, all_losses = [], []
         for layer_id, layer in self.layers.items():
