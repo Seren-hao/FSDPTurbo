@@ -80,6 +80,7 @@ from fsdp_turbo.distributed.expert_parallel.utils import (
 )
 from fsdp_turbo.memory.chunk_loss.chunk_loss import calculate_lm_loss, chunk_loss as compute_chunk_loss
 from fsdp_turbo.models.utils import register_model
+from fsdp_turbo.rl_accelerate.router_replay import resolve_router_replay
 from fsdp_turbo.ops.clipped_swiglu import clipped_swiglu
 from fsdp_turbo.ops.rope import partial_rope, rope
 from fsdp_turbo.ops.grouped_matmul import grouped_matmul
@@ -1176,9 +1177,17 @@ class DeepseekV4SparseMoeBlock(HFDeepseekV4SparseMoeBlock):
         residual = hidden_states
         flat = hidden_states.view(-1, hidden_dim)
         if self.is_hash:
-            _, weights, indices = self.gate(hidden_states, input_ids)
+            logits, weights, indices = self.gate(hidden_states, input_ids)
         else:
-            _, weights, indices = self.gate(hidden_states)
+            logits, weights, indices = self.gate(hidden_states)
+        replayed_indices = resolve_router_replay(indices)
+        if replayed_indices is not indices:
+            indices = replayed_indices
+            # Replay expert selection, keeping current router scores differentiable.
+            scores = self.gate.score_fn(logits)
+            weights = scores.gather(1, indices)
+            weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
+            weights = weights * self.gate.routed_scaling_factor
         routed = self.experts(flat, indices, weights).view(batch, seq_len, hidden_dim)
         return (routed + self.shared_experts(residual)).to(hidden_states.dtype)
 
