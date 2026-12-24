@@ -717,7 +717,13 @@ class _IndexerKLTnd(torch.autograd.Function):
         key_rope,
         actual_seq_qlen,
         actual_seq_klen,
+        query_mask,
     ):
+        slig_indices = indices
+        q_mask = None
+        if query_mask is not None:
+            q_mask = query_mask.to(device=indices.device, dtype=torch.bool)
+            slig_indices = indices.masked_fill(~q_mask.unsqueeze(-1), -1)
         aq = actual_seq_qlen.tolist() if isinstance(actual_seq_qlen, torch.Tensor) else list(actual_seq_qlen)
         ak = actual_seq_klen.tolist() if isinstance(actual_seq_klen, torch.Tensor) else list(actual_seq_klen)
         grad_query, grad_key, grad_weights, loss = torch_npu.npu_sparse_lightning_indexer_grad_kl_loss(
@@ -726,7 +732,7 @@ class _IndexerKLTnd(torch.autograd.Function):
             query_index.contiguous(),
             key_index.contiguous(),
             weights.contiguous(),
-            indices.unsqueeze(1).contiguous().to(torch.int32),
+            slig_indices.unsqueeze(1).contiguous().to(torch.int32),
             maximum.contiguous(),
             total.contiguous(),
             scale_value=float(scale),
@@ -739,13 +745,16 @@ class _IndexerKLTnd(torch.autograd.Function):
             pre_tokens=1048576,
             next_tokens=0,
         )
+        if q_mask is not None:
+            grad_query = grad_query * q_mask[:, None, None].to(grad_query.dtype)
+            grad_weights = grad_weights * q_mask[:, None].to(grad_weights.dtype)
         ctx.save_for_backward(grad_query, grad_key, grad_weights)
         return loss[0] if isinstance(loss, (list, tuple)) else loss
 
     @staticmethod
     def backward(ctx, loss_gradient):
         gradients = tuple(value * loss_gradient for value in ctx.saved_tensors)
-        return (None, None, *gradients, None, None, None, None, None, None, None, None)
+        return (None, None, *gradients, None, None, None, None, None, None, None, None, None)
 
 
 @register_op("glm_indexer_kl_loss_tnd", "npu")
@@ -764,10 +773,16 @@ def indexer_kl_loss_tnd_npu(
     actual_seq_qlen: list[int] | torch.Tensor,
     actual_seq_klen: list[int] | torch.Tensor,
     total_tokens: int | None = None,
+    query_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Normalize fused TND Indexer KL by global ``total_tokens`` (padding topK to 1024-aligned tile)."""
     topk = indices.shape[-1]
-    denom = int(total_tokens) if total_tokens is not None else int(query.shape[0])
+    if total_tokens is not None:
+        denom = int(total_tokens)
+    elif query_mask is not None:
+        denom = int(query_mask.to(dtype=torch.bool).sum().item())
+    else:
+        denom = int(query.shape[0])
     if topk <= 0 or topk > 8192 or query.shape[1] not in (32, 48, 64, 96, 128):
         return indexer_kl_loss_tnd_cpu(
             query,
@@ -784,7 +799,46 @@ def indexer_kl_loss_tnd_npu(
             actual_seq_qlen,
             actual_seq_klen,
             denom,
+            query_mask=query_mask,
         )
+    if query_mask is not None:
+        q_mask = query_mask.to(device=query.device, dtype=torch.bool)
+        n_valid = int(q_mask.sum().item())
+        if n_valid == 0:
+            return (query_index.sum() * 0.0 + key_index.sum() * 0.0 + weights.sum() * 0.0).to(torch.float32)
+        if n_valid < int(q_mask.numel()) and bool(q_mask[:n_valid].all().item()):
+            aq_list = actual_seq_qlen.tolist() if isinstance(actual_seq_qlen, torch.Tensor) else list(actual_seq_qlen)
+            ak_list = actual_seq_klen.tolist() if isinstance(actual_seq_klen, torch.Tensor) else list(actual_seq_klen)
+            if n_valid in aq_list:
+                cut = aq_list.index(n_valid)
+                aq_trim = aq_list[: cut + 1]
+                ak_trim = ak_list[: cut + 1]
+                k_valid = int(ak_trim[-1])
+                pad = (-topk) % 1024
+                idx_trim = indices[:n_valid]
+                padded_indices = F.pad(idx_trim, (0, pad), value=-1) if pad else idx_trim
+                # Slice maximum/total along the T dimension (NPU TND SFA returns [1, T, H] or [T, H, 1]).
+                t_dim_max = 1 if maximum.ndim >= 2 and maximum.shape[1] == query.shape[0] else 0
+                t_dim_tot = 1 if total.ndim >= 2 and total.shape[1] == query.shape[0] else 0
+                max_trim = maximum.narrow(t_dim_max, 0, n_valid).contiguous()
+                tot_trim = total.narrow(t_dim_tot, 0, n_valid).contiguous()
+                loss = _IndexerKLTnd.apply(
+                    query[:n_valid],
+                    key[:k_valid],
+                    query_index[:n_valid],
+                    key_index[:k_valid],
+                    weights[:n_valid],
+                    padded_indices,
+                    max_trim,
+                    tot_trim,
+                    scale,
+                    query_rope[:n_valid],
+                    key_rope[:k_valid],
+                    aq_trim,
+                    ak_trim,
+                    None,
+                )
+                return loss / max(1, denom)
     pad = (-topk) % 1024
     padded_indices = F.pad(indices, (0, pad), value=-1) if pad else indices
     loss = _IndexerKLTnd.apply(
@@ -801,5 +855,6 @@ def indexer_kl_loss_tnd_npu(
         key_rope,
         actual_seq_qlen,
         actual_seq_klen,
+        query_mask,
     )
     return loss / max(1, denom)

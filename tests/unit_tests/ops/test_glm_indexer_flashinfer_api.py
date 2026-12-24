@@ -223,3 +223,181 @@ def test_as_npu_nd_casts_non_nd_format_to_acl_format_nd():
     # Second call sees format=2 (ND) -> skips format cast
     assert mod._as_npu_nd(x) is x
     assert cast_calls == [2]
+
+
+def test_glm54_ops_imports_cleanly_without_triton(monkeypatch):
+    """Ensure glm54_ops can be imported on CPU-only environments where triton is absent."""
+    import importlib.util
+    from pathlib import Path
+
+    monkeypatch.setitem(sys.modules, "triton", None)
+    monkeypatch.setitem(sys.modules, "triton.language", None)
+    ops_path = (
+        Path(__file__).resolve().parents[3]
+        / "fsdp_turbo"
+        / "models"
+        / "glm"
+        / "glm54"
+        / "glm54_ops.py"
+    )
+    spec = importlib.util.spec_from_file_location("_glm54_ops_no_triton", ops_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod.HAS_TRITON is False
+    assert callable(mod.dual_swiglu)
+    assert callable(mod.split_partial_rope_bsnd)
+
+
+def test_tnd_indexer_kl_loss_masks_trailing_padding():
+    """Trailing TND padding rows must contribute zero KL and zero Indexer gradients."""
+    from fsdp_turbo.ops.glm_indexer import indexer_kl_loss_tnd
+
+    torch.manual_seed(0)
+    t_valid, t_pad, h, d, dr, hi, di = 6, 2, 4, 8, 4, 2, 8
+    t_all = t_valid + t_pad
+    q = torch.randn(t_all, h, d)
+    kv = torch.randn(t_all, 1, d)
+    qr = torch.randn(t_all, h, dr)
+    kr = torch.randn(t_all, 1, dr)
+    qi_full = torch.randn(t_all, hi, di, requires_grad=True)
+    ki_full = torch.randn(t_all, 1, di, requires_grad=True)
+    w_full = torch.randn(t_all, hi, requires_grad=True)
+    idx_all = torch.tensor(
+        [
+            [0, -1, -1, -1],
+            [0, 1, -1, -1],
+            [0, 1, 2, -1],
+            [0, -1, -1, -1],
+            [0, 1, -1, -1],
+            [0, 1, 2, -1],
+            [0, -1, -1, -1],
+            [0, 1, -1, -1],
+        ],
+        dtype=torch.int32,
+    )
+    q_mask = torch.tensor([True] * t_valid + [False] * t_pad)
+    dummy = torch.zeros(t_all)
+    loss_masked = indexer_kl_loss_tnd(
+        q,
+        kv,
+        qi_full,
+        ki_full,
+        w_full,
+        idx_all,
+        dummy,
+        dummy,
+        0.5,
+        qr,
+        kr,
+        [3, 6, 8],
+        [3, 6, 8],
+        total_tokens=t_valid,
+        query_mask=q_mask,
+    )
+    loss_masked.backward()
+
+    qi_ref = qi_full.detach()[:t_valid].clone().requires_grad_(True)
+    ki_ref = ki_full.detach()[:t_valid].clone().requires_grad_(True)
+    w_ref = w_full.detach()[:t_valid].clone().requires_grad_(True)
+    loss_ref = indexer_kl_loss_tnd(
+        q[:t_valid],
+        kv[:t_valid],
+        qi_ref,
+        ki_ref,
+        w_ref,
+        idx_all[:t_valid],
+        dummy[:t_valid],
+        dummy[:t_valid],
+        0.5,
+        qr[:t_valid],
+        kr[:t_valid],
+        [3, 6],
+        [3, 6],
+        total_tokens=t_valid,
+    )
+    loss_ref.backward()
+
+    assert torch.allclose(loss_masked, loss_ref, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(qi_full.grad[:t_valid], qi_ref.grad, atol=1e-6, rtol=1e-6)
+    assert torch.all(qi_full.grad[t_valid:] == 0)
+    assert torch.allclose(ki_full.grad[:t_valid], ki_ref.grad, atol=1e-6, rtol=1e-6)
+    assert torch.all(ki_full.grad[t_valid:] == 0)
+    assert torch.allclose(w_full.grad[:t_valid], w_ref.grad, atol=1e-6, rtol=1e-6)
+    assert torch.all(w_full.grad[t_valid:] == 0)
+
+
+def test_tnd_split_rejects_video_inputs():
+    """Packed-TND batch splitting must explicitly reject video inputs instead of silently ignoring them."""
+    import pytest
+    from fsdp_turbo.models.glm.glm54.context_parallel import split_glm54_tnd_batch
+
+    dummy_model = types.SimpleNamespace(tnd_context_parallel=object())
+    batch = {
+        "input_ids": torch.ones((1, 8), dtype=torch.long),
+        "cu_seqlens": torch.tensor([0, 8], dtype=torch.int32),
+        "pixel_values_videos": torch.randn(4, 16),
+    }
+    with pytest.raises(NotImplementedError, match="video inputs"):
+        split_glm54_tnd_batch(dummy_model, batch)
+
+    batch_grid = {
+        "input_ids": torch.ones((1, 8), dtype=torch.long),
+        "cu_seqlens": torch.tensor([0, 8], dtype=torch.int32),
+        "video_grid_thw": torch.tensor([[1, 2, 2]], dtype=torch.long),
+    }
+    with pytest.raises(NotImplementedError, match="video inputs"):
+        split_glm54_tnd_batch(dummy_model, batch_grid)
+
+
+def test_glm54_text_model_empty_mask_fastpath_guards(monkeypatch):
+    """Empty-dict attention_mask fastpath must only trigger when CATLASS SFA/SMLA constraints hold."""
+    from fsdp_turbo.models.glm.glm54 import modeling_glm54 as m54
+
+    captured = []
+
+    def _fake_super_forward(self, input_ids=None, attention_mask=None, **kwargs):
+        captured.append(attention_mask)
+        return "ok"
+
+    monkeypatch.setattr(m54.hf.GlmLoopTextModel, "forward", _fake_super_forward)
+
+    class _FakeTensor:
+        def __init__(self, shape, dtype=torch.bfloat16, dev_type="npu"):
+            self.shape = shape
+            self.dtype = dtype
+            self.device = types.SimpleNamespace(type=dev_type)
+
+    monkeypatch.setattr(m54.torch, "empty", lambda shape, dtype=None, device=None: ("EMPTY", shape, dtype, device.type))
+
+    def _run(shape, dtype=torch.bfloat16, dev_type="npu", topk=2048, loop_cycles=2, heads=64, kv_lora=512):
+        captured.clear()
+        obj = object.__new__(m54.Glm54TextModel)
+        obj.__dict__.update(
+            {
+                "cp_runtime": None,
+                "config": types.SimpleNamespace(
+                    index_topk=topk,
+                    loop_cycles=loop_cycles,
+                    num_attention_heads=heads,
+                    kv_lora_rank=kv_lora,
+                ),
+                "_modules": {},
+                "embed_tokens": types.SimpleNamespace(weight=types.SimpleNamespace(dtype=dtype)),
+            }
+        )
+        m54.Glm54TextModel.forward(obj, inputs_embeds=_FakeTensor(shape, dtype, dev_type), attention_mask=None)
+        return captured[0]
+
+    # Exact 16K bf16 B=1 H=64 R=512 K=2048 -> triggers fastpath dict
+    res_16k = _run((1, 16384, 64))
+    assert isinstance(res_16k, dict) and set(res_16k.keys()) == {"indexed_attention", "sliding_attention"}
+    # Short variable-length S=4096 with loop_cycles=2 -> must NOT trigger fastpath (SMLA requires 16384)
+    assert _run((1, 4096, 64), loop_cycles=2) is None
+    # index_topk > 2048 at S=16384 -> must NOT trigger fastpath
+    assert _run((1, 16384, 64), topk=4096) is None
+    # Non-bf16 dtype -> must NOT trigger fastpath
+    assert _run((1, 16384, 64), dtype=torch.float32) is None
+    # Batch > 1 -> must NOT trigger fastpath
+    assert _run((2, 16384, 64)) is None
+    # CPU -> must NOT trigger fastpath
+    assert _run((1, 16384, 64), dev_type="cpu") is None

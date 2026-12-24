@@ -241,8 +241,13 @@ def indexer_kl_loss_tnd(
     actual_seq_qlen: list[int] | torch.Tensor,
     actual_seq_klen: list[int] | torch.Tensor,
     total_tokens: int | None = None,
+    query_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Return selected-support Indexer KL normalized by ``total_tokens`` for packed TND inputs."""
+    """Return selected-support Indexer KL normalized by ``total_tokens`` for packed TND inputs.
+
+    When ``query_mask`` (shape ``[T_q]``, True for valid tokens) is supplied, masked-out
+    trailing padding query rows contribute zero KL and zero Indexer gradients.
+    """
     return dispatch_op(
         "glm_indexer_kl_loss_tnd",
         query.detach(),
@@ -259,5 +264,6 @@ def indexer_kl_loss_tnd(
         actual_seq_qlen,
         actual_seq_klen,
         total_tokens,
+        query_mask,
         device_type=query.device.type,
     )

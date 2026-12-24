@@ -3,19 +3,37 @@
 
 import torch
 import torch.nn.functional as F
-import triton
-import triton.language as tl
+
+try:
+    import triton
+    import triton.language as tl
+
+    HAS_TRITON = True
+    _triton_jit = triton.jit
+except ImportError:
+    triton = None
+
+    class _DummyTL:
+        constexpr = object
+
+    tl = _DummyTL()
+    HAS_TRITON = False
+
+    def _triton_jit(fn):
+        return fn
 
 try:
     import torch_npu
 except ImportError:
     torch_npu = None
 
+HAS_TORCH_NPU = torch_npu is not None
+
 
 # ==============================================================================
 # 1. Fused Split + Interleaved Partial RoPE for Glm54Attention Q [1, S, 64, 256]
 # ==============================================================================
-@triton.jit
+@_triton_jit
 def _split_rope_i32_pers_fwd(
     Q_ptr, Q_i32_ptr, Cos_ptr, Sin_ptr, Qn_ptr, Qr_i32_ptr,
     S, stride_cs, stride_ss,
@@ -46,7 +64,7 @@ def _split_rope_i32_pers_fwd(
         tl.store(Qr_i32_ptr + (s * 64 + hs[:, None]) * 32 + c32[None, :], ye_i32 | yo_i32)
 
 
-@triton.jit
+@_triton_jit
 def _split_rope_i32_pers_bwd(
     dQn_ptr, dQr_i32_ptr, Cos_ptr, Sin_ptr, dQ_ptr, dQ_i32_ptr,
     S, stride_cs, stride_ss,
@@ -116,7 +134,7 @@ def split_partial_rope_bsnd(q: torch.Tensor, cos_half: torch.Tensor, sin_half: t
 # ==============================================================================
 # 2. Fused Leading Partial RoPE + Half-Split Layout for Glm54Indexer [1, S, H, 128]
 # ==============================================================================
-@triton.jit
+@_triton_jit
 def _idx_partial_rope_fwd_i32(
     X_ptr, X_i32_ptr, Cos_ptr, Sin_ptr, Out_ptr,
     S, H: tl.constexpr, stride_cs, stride_ss,
@@ -142,7 +160,7 @@ def _idx_partial_rope_fwd_i32(
         tl.store(Out_ptr + base_out + 64 + c64[None, :], nope)
 
 
-@triton.jit
+@_triton_jit
 def _idx_partial_rope_bwd_i32(
     dOut_ptr, Cos_ptr, Sin_ptr, dX_ptr, dX_i32_ptr,
     S, H: tl.constexpr, stride_cs, stride_ss,
@@ -207,7 +225,7 @@ def idx_partial_rope(x: torch.Tensor, cos_half: torch.Tensor, sin_half: torch.Te
 # ==============================================================================
 # 3. DualSwiGLU for Glm54MLP (avoids ConcatD + Slice)
 # ==============================================================================
-@triton.jit
+@_triton_jit
 def _dual_swiglu_fwd(G_ptr, U_ptr, O_ptr, M, N: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr):
     pm = tl.program_id(0)
     pn = tl.program_id(1)
@@ -220,7 +238,7 @@ def _dual_swiglu_fwd(G_ptr, U_ptr, O_ptr, M, N: tl.constexpr, BM: tl.constexpr, 
     tl.store(O_ptr + off, (g * tl.sigmoid(g) * u).to(tl.bfloat16), mask=mask)
 
 
-@triton.jit
+@_triton_jit
 def _dual_swiglu_bwd(dO_ptr, G_ptr, U_ptr, dG_ptr, dU_ptr, M, N: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr):
     pm = tl.program_id(0)
     pn = tl.program_id(1)
@@ -273,7 +291,7 @@ def dual_swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
 # ==============================================================================
 # 4. Fused BF16->FP32 Linear (avoids full-activation Cast for Router & Indexer)
 # ==============================================================================
-@triton.jit
+@_triton_jit
 def _fused_bf16_fp32_linear_fwd(
     X_ptr, W_ptr, Y_ptr,
     S, D: tl.constexpr, N_OUT: tl.constexpr,
@@ -293,7 +311,7 @@ def _fused_bf16_fp32_linear_fwd(
         tl.store(Y_ptr + rm[:, None] * N_OUT + rn[None, :], acc)
 
 
-@triton.jit
+@_triton_jit
 def _fused_bf16_fp32_linear_bwd_dx(
     GY_ptr, W_ptr, DX_ptr,
     S, D: tl.constexpr, N_OUT: tl.constexpr,
@@ -312,7 +330,7 @@ def _fused_bf16_fp32_linear_bwd_dx(
             tl.store(DX_ptr + rm[:, None] * D + (k0 + rk[None, :]), dx_blk.to(tl.bfloat16))
 
 
-@triton.jit
+@_triton_jit
 def _fused_bf16_fp32_linear_bwd_dw(
     GY_ptr, X_ptr, DW_ptr,
     S, D: tl.constexpr, N_OUT: tl.constexpr,
@@ -436,7 +454,7 @@ def _get_hadamard_128(device: torch.device) -> torch.Tensor:
     return m
 
 
-@triton.jit
+@_triton_jit
 def _idx_rope_hadamard_fwd_kernel(
     X_i32_ptr, X_ptr, Cos_ptr, Sin_ptr, H_ptr, Y_ptr,
     S, N_HEADS: tl.constexpr, stride_cs, stride_ss,
@@ -468,7 +486,7 @@ def _idx_rope_hadamard_fwd_kernel(
         tl.store(Y_ptr + base + rd[None, :], out.to(tl.bfloat16))
 
 
-@triton.jit
+@_triton_jit
 def _idx_rope_hadamard_bwd_kernel(
     GY_ptr, Cos_ptr, Sin_ptr, H_ptr, DX_ptr,
     S, N_HEADS: tl.constexpr, stride_cs, stride_ss,

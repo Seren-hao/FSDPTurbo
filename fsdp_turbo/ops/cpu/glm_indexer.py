@@ -246,11 +246,18 @@ def indexer_kl_loss_tnd_cpu(
     actual_seq_qlen: list[int] | torch.Tensor,
     actual_seq_klen: list[int] | torch.Tensor,
     total_tokens: int | None = None,
+    query_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Portable per-document selected-support Indexer KL reference for packed TND inputs."""
     del maximum, total
     idx_2d = indices.squeeze(1) if indices.ndim == 3 else indices
-    denom = int(total_tokens) if total_tokens is not None else int(query.shape[0])
+    q_mask = None if query_mask is None else query_mask.to(device=query.device, dtype=torch.bool)
+    if total_tokens is not None:
+        denom = int(total_tokens)
+    elif q_mask is not None:
+        denom = int(q_mask.sum().item())
+    else:
+        denom = int(query.shape[0])
     loss_sum = query_index.new_zeros((), dtype=torch.float32)
     epsilon = 1e-9
     for qs, qe, ks, ke in _doc_ranges(actual_seq_qlen, actual_seq_klen):
@@ -262,6 +269,8 @@ def indexer_kl_loss_tnd_cpu(
         q_pos = torch.arange(lq, device=query.device).unsqueeze(1) + (lk - lq)
         safe = idxd.long().clamp(0, lk - 1)
         valid = (idxd >= 0) & (idxd < lk) & (idxd <= q_pos)
+        if q_mask is not None:
+            valid = valid & q_mask[qs:qe].unsqueeze(-1)
         row_valid = valid.any(-1, keepdim=True)
         with torch.no_grad():
             sel_k = kd[safe]

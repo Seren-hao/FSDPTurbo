@@ -59,6 +59,8 @@ from fsdp_turbo.ops.grouped_matmul import grouped_matmul
 from fsdp_turbo.ops.moe import clamp_swiglu, permute, swiglu, unpermute
 from fsdp_turbo.ops.einsum import einsum
 from fsdp_turbo.models.glm.glm54.glm54_ops import (
+    HAS_TORCH_NPU,
+    HAS_TRITON,
     dual_swiglu,
     fused_bf16_to_fp32_linear,
     fused_dual_linear,
@@ -286,7 +288,8 @@ class Glm54MLP(hf.GlmLoopMLP):
 
     def _can_fuse_gate_up(self, x: torch.Tensor) -> bool:
         return (
-            x.dtype == torch.bfloat16
+            HAS_TORCH_NPU
+            and x.dtype == torch.bfloat16
             and x.device.type != "cpu"
             and self.gate_proj.bias is None
             and self.up_proj.bias is None
@@ -301,7 +304,7 @@ class Glm54MLP(hf.GlmLoopMLP):
             return (self.gate_proj(x), self.up_proj(x), 0)
         if self._can_fuse_gate_up(x):
             return (fused_gate_up_swiglu(x, self.gate_proj.weight, self.up_proj.weight), None, 3)
-        if x.dtype == torch.bfloat16:
+        if HAS_TRITON and x.dtype == torch.bfloat16:
             return (self.gate_proj(x), self.up_proj(x), 2)
         return (torch.cat((self.gate_proj(x), self.up_proj(x)), dim=-1), None, 1)
 
@@ -320,7 +323,7 @@ class Glm54MLP(hf.GlmLoopMLP):
             return super().forward(x)
         if self._can_fuse_gate_up(x):
             return self.down_proj(fused_gate_up_swiglu(x, self.gate_proj.weight, self.up_proj.weight))
-        if x.dtype == torch.bfloat16:
+        if HAS_TRITON and x.dtype == torch.bfloat16:
             return self.down_proj(dual_swiglu(self.gate_proj(x), self.up_proj(x)))
         merged = torch.cat((self.gate_proj(x), self.up_proj(x)), dim=-1)
         return self.down_proj(swiglu(merged, dim=-1, fused=True))
@@ -529,7 +532,8 @@ class Glm54MoE(hf.GlmLoopMoE):
 
     def _run_gate(self, hidden_states: torch.Tensor):
         if (
-            self.gate.router_dtype == "float32"
+            HAS_TRITON
+            and self.gate.router_dtype == "float32"
             and hidden_states.dtype == torch.bfloat16
             and hidden_states.device.type != "cpu"
         ):
@@ -602,7 +606,8 @@ class Glm54Indexer(hf.GlmLoopIndexer):
         on_cpu = hidden_states.device.type == "cpu"
         hadamard_fn = hf.normalized_hadamard if on_cpu else _fused_hadamard
         if (
-            not on_cpu
+            HAS_TRITON
+            and not on_cpu
             and batch == 1
             and self.head_dim == 128
             and self.qk_rope_head_dim == 64
@@ -635,7 +640,8 @@ class Glm54Indexer(hf.GlmLoopIndexer):
             query_index = hadamard_fn(torch.cat((query_rope, query_nope), -1))
             key_index = hadamard_fn(torch.cat((key_rope, key_nope), -1).squeeze(2)).unsqueeze(2)
         if (
-            hidden_states.dtype == torch.bfloat16
+            HAS_TRITON
+            and hidden_states.dtype == torch.bfloat16
             and not on_cpu
             and not isinstance(self.weights_proj.weight, DTensor)
             and self.weights_proj.weight.dtype == torch.float32
@@ -734,7 +740,8 @@ class Glm54Attention(hf.GlmLoopAttention):
 
         on_cpu = hidden_states.device.type == "cpu"
         use_fast_sfa_smla = (
-            not on_cpu
+            HAS_TRITON
+            and not on_cpu
             and _pure_causal_mask
             and (loop_prefix_key_values is None or prev_topk_indices is not None)
             and batch == 1
@@ -793,6 +800,9 @@ class Glm54Attention(hf.GlmLoopAttention):
             not on_cpu
             and loop_prefix_key_values is None
             and _pure_causal_mask
+            and batch == 1
+            and sequence <= 16384
+            and query_bsnd.dtype == torch.bfloat16
             and indices.shape[-1] <= 2048
         )
         use_catlass_smla = (
@@ -800,6 +810,11 @@ class Glm54Attention(hf.GlmLoopAttention):
             and loop_prefix_key_values is not None
             and _pure_causal_mask
             and prev_topk_indices is not None
+            and batch == 1
+            and sequence == 16384
+            and self.num_heads == 64
+            and self.kv_lora_rank == 512
+            and query_bsnd.dtype == torch.bfloat16
             and prev_topk_indices.shape[-1] <= 2048
         )
         absorbed_query_nope = None
@@ -938,7 +953,8 @@ class Glm54Attention(hf.GlmLoopAttention):
 
         on_cpu = hidden_states.device.type == "cpu"
         use_fast_rope = (
-            not on_cpu
+            HAS_TRITON
+            and not on_cpu
             and query_bsnd.shape[2] == 64
             and self.qk_nope_head_dim == 192
             and self.qk_rope_head_dim == 64
@@ -973,7 +989,9 @@ class Glm54Attention(hf.GlmLoopAttention):
         runtime = self.cp_runtime
         plan = runtime.plan
         cp_world_size = plan.world_size
-        total_tokens = plan.cu_ends[-1]
+        raw_valid_end = runtime.shared.get("tnd_valid_end")
+        valid_end = int(plan.cu_ends[-1] if raw_valid_end is None else raw_valid_end)
+        total_tokens = valid_end
 
         projection_weight = self.kv_b_proj.weight
         if isinstance(projection_weight, DTensor):
@@ -1035,6 +1053,11 @@ class Glm54Attention(hf.GlmLoopAttention):
             )
 
             if train_indexer and runs_indexer:
+                tnd_query_mask = None
+                if valid_end < plan.cu_ends[-1]:
+                    local_valid = max(0, min(plan.local_end, valid_end) - plan.local_start)
+                    if local_valid < sequence:
+                        tnd_query_mask = torch.arange(sequence, device=q_tnd.device) < local_valid
                 loss = (
                     indexer_kl_loss_tnd(
                         q_tnd,
@@ -1051,6 +1074,7 @@ class Glm54Attention(hf.GlmLoopAttention):
                         end_q,
                         end_kv,
                         total_tokens=total_tokens,
+                        query_mask=tnd_query_mask,
                     )
                     * coefficient
                 )
@@ -1181,16 +1205,36 @@ class Glm54TextModel(hf.GlmLoopTextModel):
                 else:
                     # All-1 2D mask is identical to None; normalize so HF avoids 2D pad mask work.
                     attention_mask = None
-                # On accelerator devices with no cache and S<=16384 (K<=2048), CATLASS SFA/SMLA never
-                # consumes attention_mask or window_mask; pass an empty dict so HF skips building two
-                # [1, 1, S, S] BF16/bool masks (~1.5 GiB at 16K + checkpoint save overhead).
+                # Skip dense [1, 1, S, S] HF mask creation only when every layer/cycle will take
+                # the accelerator CATLASS SFA/SMLA path (which never reads attention_mask or
+                # loop_window_mask). Otherwise keep the HF masks so fallback eager attention works.
                 if cache is None and not kwargs.get("use_cache", False):
-                    seq_len = inputs_embeds.shape[1] if inputs_embeds is not None else input_ids.shape[1]
-                    if seq_len <= 16384:
-                        dev = inputs_embeds.device if inputs_embeds is not None else input_ids.device
-                        if dev.type != "cpu":
-                            dummy = torch.empty((0,), dtype=torch.bfloat16, device=dev)
-                            attention_mask = {"indexed_attention": dummy, "sliding_attention": dummy}
+                    bsz, seq_len = (
+                        inputs_embeds.shape[:2] if inputs_embeds is not None else input_ids.shape[:2]
+                    )
+                    dev = inputs_embeds.device if inputs_embeds is not None else input_ids.device
+                    in_dtype = (
+                        inputs_embeds.dtype
+                        if inputs_embeds is not None
+                        else self.embed_tokens.weight.dtype
+                    )
+                    index_topk = getattr(self.config, "index_topk", 2048)
+                    loop_cycles = getattr(self.config, "loop_cycles", 1)
+                    smla_compatible = loop_cycles <= 1 or (
+                        seq_len == 16384
+                        and getattr(self.config, "num_attention_heads", None) == 64
+                        and getattr(self.config, "kv_lora_rank", None) == 512
+                    )
+                    if (
+                        dev.type != "cpu"
+                        and bsz == 1
+                        and in_dtype == torch.bfloat16
+                        and min(index_topk, seq_len) <= 2048
+                        and seq_len <= 16384
+                        and smla_compatible
+                    ):
+                        dummy = torch.empty((0,), dtype=torch.bfloat16, device=dev)
+                        attention_mask = {"indexed_attention": dummy, "sliding_attention": dummy}
         return super().forward(
             input_ids=input_ids,
             attention_mask=attention_mask,

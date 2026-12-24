@@ -281,6 +281,11 @@ def split_glm54_tnd_batch(model, kwargs: dict) -> dict | None:
     """
     if not is_tnd_batch(kwargs) and kwargs.get("cu_seqlens") is None:
         return None
+    if kwargs.get("pixel_values_videos") is not None or kwargs.get("video_grid_thw") is not None:
+        raise NotImplementedError(
+            "GLM54 packed-TND context parallelism does not yet support video inputs "
+            "(pixel_values_videos / video_grid_thw)."
+        )
     runtime: TNDRuntime | None = getattr(model, "tnd_context_parallel", None)
     if runtime is None:
         raise RuntimeError("GLM54 received a packed-TND batch without an installed TNDRuntime.")
