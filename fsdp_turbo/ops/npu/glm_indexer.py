@@ -224,7 +224,9 @@ class _CatlassSFAFunction(torch.autograd.Function):
             attention_mode=2,
             return_softmax_lse=True,
         )
-        ctx.save_for_backward(q_det, k_det, qr_det, kr_det, idx_det, _as_npu_nd(out), _as_npu_nd(softmax_max), _as_npu_nd(softmax_sum))
+        ctx.save_for_backward(
+            q_det, k_det, qr_det, kr_det, idx_det, _as_npu_nd(out), _as_npu_nd(softmax_max), _as_npu_nd(softmax_sum)
+        )
         ctx.scale = scale_f
         ctx.mark_non_differentiable(softmax_max, softmax_sum)
         return out, softmax_max, softmax_sum
@@ -412,16 +414,14 @@ def sparse_flash_mla_catlass_npu(
     ensure_catlass_cache_dir()
     idx_det = _pad_sparse_indices_2048(cmp_sparse_indices)
     ratio = int(cmp_ratio)
-    if (
+    is_supported = (
         ratio == 1
-        and query.ndim == 4
-        and query.shape[0] == 1
-        and query.shape[1] == 16384
-        and query.shape[2:] == (64, 512)
+        and query.shape == (1, 16384, 64, 512)
         and ori_kv.shape == (1, 16384, 1, 512)
         and cmp_kv.shape == (1, 16384, 1, 512)
         and query.dtype == torch.bfloat16
-    ):
+    )
+    if is_supported:
         return _FlashInferSMLACSAFunction.apply(
             query.contiguous(),
             ori_kv.contiguous(),
@@ -664,11 +664,10 @@ def sparse_flash_mla_tnd_npu(
     cu_ori = cu_seqlens_ori_kv.to(device=query.device, dtype=torch.int32).contiguous()
     cu_cmp = cu_seqlens_cmp_kv.to(device=query.device, dtype=torch.int32).contiguous()
     ratio = int(cmp_ratio)
-    if (
+    is_supported = (
         not torch.are_deterministic_algorithms_enabled()
         and ratio == 1
-        and int(ori_win_left) == 127
-        and int(ori_win_right) == 0
+        and (int(ori_win_left), int(ori_win_right)) == (127, 0)
         and query.ndim == 3
         and query.shape[1:] == (64, 512)
         and ori_kv.ndim == 3
@@ -676,7 +675,8 @@ def sparse_flash_mla_tnd_npu(
         and cmp_kv.ndim == 3
         and cmp_kv.shape[1:] == (1, 512)
         and query.dtype == torch.bfloat16
-    ):
+    )
+    if is_supported:
         return _FlashInferSMLATNDHybridFunction.apply(
             query.contiguous(),
             ori_kv.contiguous(),

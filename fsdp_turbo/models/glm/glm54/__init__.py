@@ -13,8 +13,7 @@
 # limitations under the License.
 """GLM54 image-text model for FSDPTraining."""
 
+from .context_parallel import split_glm54_tnd_batch
 from .modeling_glm54 import Glm54ForConditionalGeneration
 
-__all__ = ["Glm54ForConditionalGeneration"]
-
-from .context_parallel import split_glm54_tnd_batch
+__all__ = ["Glm54ForConditionalGeneration", "split_glm54_tnd_batch"]

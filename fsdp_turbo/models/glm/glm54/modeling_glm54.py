@@ -13,7 +13,6 @@
 # limitations under the License.
 """Subclass the supplied GLM54 model with Turbo fused operators and Expert Parallelism."""
 
-import os
 from dataclasses import dataclass
 from functools import lru_cache, partial
 
@@ -87,10 +86,7 @@ def _vision_flash_attention(
     sequence_ends: tuple[int, ...],
 ) -> torch.Tensor:
     # Run packed TND vision bidirectional attention via consolidated ops.flash_attention.
-    if (
-        query.device.type == "cpu"
-        or any(t.dtype != torch.bfloat16 or t.shape[-1] > 512 for t in (query, key, value))
-    ):
+    if query.device.type == "cpu" or any(t.dtype != torch.bfloat16 or t.shape[-1] > 512 for t in (query, key, value)):
         parts = []
         start = 0
         for end in sequence_ends:
@@ -136,9 +132,7 @@ def _fused_hadamard(hidden_states: torch.Tensor) -> torch.Tensor:
     return F.linear(hidden_states.float(), matrix).to(hidden_states.dtype)
 
 
-def _apply_partial_rope_bsnd(
-    tensor: torch.Tensor, cosine_half: torch.Tensor, sine_half: torch.Tensor
-) -> torch.Tensor:
+def _apply_partial_rope_bsnd(tensor: torch.Tensor, cosine_half: torch.Tensor, sine_half: torch.Tensor) -> torch.Tensor:
     """Apply interleaved RoPE to the trailing rotary slice of a [B, S, H, D] tensor."""
     batch = tensor.shape[0]
     if batch == 1 and tensor.is_contiguous():
@@ -190,7 +184,7 @@ def swap_fused_rms_norm(root: nn.Module) -> int:
     replaced = 0
     for parent in list(root.modules()):
         for child_name, child in list(parent.named_children()):
-            if type(child) is hf.GlmLoopRMSNorm:
+            if isinstance(child, hf.GlmLoopRMSNorm) and not isinstance(child, Glm54FusedRMSNorm):
                 fused = Glm54FusedRMSNorm(child.weight.shape[-1], eps=child.variance_epsilon)
                 fused.weight = child.weight
                 setattr(parent, child_name, fused)
@@ -336,7 +330,9 @@ class Glm54Experts(hf.GlmLoopExperts):
         assignments = top_k_index.reshape(-1)
         on_cpu = hidden_states.device.type == "cpu"
         if not on_cpu and not torch.are_deterministic_algorithms_enabled():
-            counts = torch.histc(assignments.float(), bins=self.num_experts, min=0, max=self.num_experts - 1).to(torch.int64)
+            counts = torch.histc(assignments.float(), bins=self.num_experts, min=0, max=self.num_experts - 1).to(
+                torch.int64
+            )
         else:
             counts = torch.bincount(assignments, minlength=self.num_experts).to(torch.int64)
         use_fused_swiglu = not on_cpu
@@ -372,7 +368,10 @@ class Glm54Experts(hf.GlmLoopExperts):
         down_proj = self.down_proj.to_local() if isinstance(self.down_proj, DTensor) else self.down_proj
         if hidden_states.numel() == 0:
             intermediate = F.linear(hidden_states, gate_up_proj.sum(dim=0))
-            return F.linear(self._apply_expert_activation(intermediate, use_fused_swiglu=False), down_proj.sum(dim=0)) * 0.0
+            return (
+                F.linear(self._apply_expert_activation(intermediate, use_fused_swiglu=False), down_proj.sum(dim=0))
+                * 0.0
+            )
         m_split = split_list
         if not on_cpu and (m_split == 0).any():
             keep = m_split != 0
@@ -469,7 +468,6 @@ class Glm54Experts(hf.GlmLoopExperts):
                 m_split = m_split[keep]
                 local_gate_up = local_gate_up[keep]
                 local_down = local_down[keep]
-            use_eager = (not fused) or on_cpu
             gate_up = grouped_matmul(hidden_states, m_split, local_gate_up)
             gated = self._apply_expert_activation(gate_up, use_fused_swiglu=fused)
             hidden_states = grouped_matmul(gated, m_split, local_down)
@@ -523,9 +521,7 @@ class Glm54MoE(hf.GlmLoopMoE):
                     router_logits = fused_bf16_to_fp32_linear(flat_h, w_f32)
                     scores = router_logits.sigmoid()
                     topk_indices = (
-                        (scores + self.gate.e_score_correction_bias)
-                        .topk(self.gate.top_k, dim=-1, sorted=False)
-                        .indices
+                        (scores + self.gate.e_score_correction_bias).topk(self.gate.top_k, dim=-1, sorted=False).indices
                     )
                     topk_weights = scores.gather(1, topk_indices)
                     topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-20)
@@ -583,14 +579,15 @@ class Glm54Indexer(hf.GlmLoopIndexer):
         key = self.k_norm(self.wk(hidden_states)).unsqueeze(2)
         on_cpu = hidden_states.device.type == "cpu"
         hadamard_fn = hf.normalized_hadamard if on_cpu else _fused_hadamard
-        if (
+        use_triton_idx_rope = (
             HAS_TRITON
             and not on_cpu
             and batch == 1
             and self.head_dim == 128
             and self.qk_rope_head_dim == 64
             and query.dtype == torch.bfloat16
-        ):
+        )
+        if use_triton_idx_rope:
             cos_half = cos[0, :, :32]
             sin_half = sin[0, :, :32]
             if self.n_heads == 32:
@@ -617,7 +614,7 @@ class Glm54Indexer(hf.GlmLoopIndexer):
                 )
             query_index = hadamard_fn(torch.cat((query_rope, query_nope), -1))
             key_index = hadamard_fn(torch.cat((key_rope, key_nope), -1).squeeze(2)).unsqueeze(2)
-        if (
+        use_fused_weights_proj = (
             HAS_TRITON
             and hidden_states.dtype == torch.bfloat16
             and not on_cpu
@@ -627,7 +624,8 @@ class Glm54Indexer(hf.GlmLoopIndexer):
             and (batch * sequence) % 64 == 0
             and hidden_states.shape[-1] % 256 == 0
             and self.weights_proj.weight.shape[0] in (16, 32, 64)
-        ):
+        )
+        if use_fused_weights_proj:
             weights = fused_bf16_to_fp32_linear(
                 hidden_states.reshape(-1, hidden_states.shape[-1]), self.weights_proj.weight
             ).view(batch, sequence, -1)
@@ -1157,15 +1155,9 @@ class Glm54TextModel(hf.GlmLoopTextModel):
                 # the accelerator CATLASS SFA/SMLA path (which never reads attention_mask or
                 # loop_window_mask). Otherwise keep the HF masks so fallback eager attention works.
                 if cache is None and not kwargs.get("use_cache", False):
-                    bsz, seq_len = (
-                        inputs_embeds.shape[:2] if inputs_embeds is not None else input_ids.shape[:2]
-                    )
+                    bsz, seq_len = inputs_embeds.shape[:2] if inputs_embeds is not None else input_ids.shape[:2]
                     dev = inputs_embeds.device if inputs_embeds is not None else input_ids.device
-                    in_dtype = (
-                        inputs_embeds.dtype
-                        if inputs_embeds is not None
-                        else self.embed_tokens.weight.dtype
-                    )
+                    in_dtype = inputs_embeds.dtype if inputs_embeds is not None else self.embed_tokens.weight.dtype
                     index_topk = getattr(self.config, "index_topk", 2048)
                     loop_cycles = getattr(self.config, "loop_cycles", 1)
                     smla_compatible = loop_cycles <= 1 or (
@@ -1173,14 +1165,15 @@ class Glm54TextModel(hf.GlmLoopTextModel):
                         and getattr(self.config, "num_attention_heads", None) == 64
                         and getattr(self.config, "kv_lora_rank", None) == 512
                     )
-                    if (
+                    can_skip_4d_mask = (
                         dev.type != "cpu"
                         and bsz == 1
                         and in_dtype == torch.bfloat16
                         and min(index_topk, seq_len) <= 2048
                         and seq_len <= 16384
                         and smla_compatible
-                    ):
+                    )
+                    if can_skip_4d_mask:
                         dummy = torch.empty((0,), dtype=torch.bfloat16, device=dev)
                         attention_mask = {"indexed_attention": dummy, "sliding_attention": dummy}
         return super().forward(
@@ -1193,9 +1186,7 @@ class Glm54TextModel(hf.GlmLoopTextModel):
         )
 
 
-def _scatter_mm_embeds(
-    inputs_embeds: torch.Tensor, mask: torch.Tensor, features: torch.Tensor
-) -> torch.Tensor:
+def _scatter_mm_embeds(inputs_embeds: torch.Tensor, mask: torch.Tensor, features: torch.Tensor) -> torch.Tensor:
     """Bit-exact replacement for masked_scatter avoiding aclnnMaskedSelect D2H sync in backward."""
     token_mask = mask[..., 0].reshape(-1)
     pos = torch.nonzero(token_mask, as_tuple=False).squeeze(-1)
@@ -1285,8 +1276,10 @@ class Glm54Model(hf.GlmLoopModel):
             else:
                 inputs_embeds = inputs_embeds.masked_scatter(video_mask, video_embeds)
         if position_ids is None:
-            if mm_token_type_ids is None and input_ids is not None and (
-                image_grid_thw is not None or video_grid_thw is not None
+            if (
+                mm_token_type_ids is None
+                and input_ids is not None
+                and (image_grid_thw is not None or video_grid_thw is not None)
             ):
                 mm_token_type_ids = infer_mm_token_type_ids(self, input_ids)
             position_ids = self.compute_3d_position_ids(
@@ -1390,12 +1383,7 @@ class Glm54ForConditionalGeneration(hf.GlmLoopForConditionalGeneration):
         hidden = slice_logits_to_keep(outputs.last_hidden_state, logits_to_keep)
         runtime = getattr(self, "tnd_context_parallel", None)
         is_tnd = runtime is not None and runtime.plan is not None
-        if (
-            not is_tnd
-            and labels is not None
-            and isinstance(attention_mask, torch.Tensor)
-            and attention_mask.ndim == 2
-        ):
+        if not is_tnd and labels is not None and isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 2:
             labels = labels.masked_fill(~attention_mask.to(device=labels.device, dtype=torch.bool), -100)
         if loss_ctx is not None and labels is not None:
             logits = None
@@ -1426,9 +1414,14 @@ class Glm54ForConditionalGeneration(hf.GlmLoopForConditionalGeneration):
                 indexer_losses.append(attn.indexer_loss)
         indexer_loss = torch.stack(indexer_losses).sum() if indexer_losses else None
         runtime = getattr(self, "tnd_context_parallel", None)
-        if indexer_loss is not None and runtime is not None and runtime.plan is not None and runtime.plan.world_size > 1:
+        if (
+            indexer_loss is not None
+            and runtime is not None
+            and runtime.plan is not None
+            and runtime.plan.world_size > 1
+        ):
             indexer_loss = all_reduce_cp_scalar_detached(indexer_loss, runtime.group)
-        return Glm54CausalLMOutputWithPast(
+        return Glm54CausalLMOutputWithPast(  # pylint: disable=unexpected-keyword-arg
             loss=loss,
             aux_loss=aux_loss,
             logits=logits,

@@ -27,8 +27,15 @@ except ImportError:
 # ==============================================================================
 @_triton_jit
 def _split_rope_i32_pers_fwd(
-    Q_ptr, Q_i32_ptr, Cos_ptr, Sin_ptr, Qn_ptr, Qr_i32_ptr,
-    S, stride_cs, stride_ss,
+    Q_ptr,
+    Q_i32_ptr,
+    Cos_ptr,
+    Sin_ptr,
+    Qn_ptr,
+    Qr_i32_ptr,
+    S,
+    stride_cs,
+    stride_ss,
 ):
     pid = tl.program_id(0)
     npg = tl.num_programs(0)
@@ -58,8 +65,15 @@ def _split_rope_i32_pers_fwd(
 
 @_triton_jit
 def _split_rope_i32_pers_bwd(
-    dQn_ptr, dQr_i32_ptr, Cos_ptr, Sin_ptr, dQ_ptr, dQ_i32_ptr,
-    S, stride_cs, stride_ss,
+    dQn_ptr,
+    dQr_i32_ptr,
+    Cos_ptr,
+    Sin_ptr,
+    dQ_ptr,
+    dQ_i32_ptr,
+    S,
+    stride_cs,
+    stride_ss,
 ):
     pid = tl.program_id(0)
     npg = tl.num_programs(0)
@@ -99,8 +113,15 @@ class _SplitPartialRoPEBSND(torch.autograd.Function):
         qn = torch.empty((1, S, 64, 192), dtype=q.dtype, device=q.device)
         qr = torch.empty((1, S, 64, 64), dtype=q.dtype, device=q.device)
         _split_rope_i32_pers_fwd[(128,)](
-            q, q.view(torch.int32), cos_half, sin_half, qn, qr.view(torch.int32),
-            S, cos_half.stride(0), sin_half.stride(0),
+            q,
+            q.view(torch.int32),
+            cos_half,
+            sin_half,
+            qn,
+            qr.view(torch.int32),
+            S,
+            cos_half.stride(0),
+            sin_half.stride(0),
         )
         ctx.save_for_backward(cos_half, sin_half)
         return qn, qr
@@ -113,8 +134,15 @@ class _SplitPartialRoPEBSND(torch.autograd.Function):
         dqr_c = torch.zeros((1, S, 64, 64), dtype=dqn_c.dtype, device=dqn_c.device) if dqr is None else dqr.contiguous()
         dq = torch.empty((1, S, 64, 256), dtype=dqn_c.dtype, device=dqn_c.device)
         _split_rope_i32_pers_bwd[(128,)](
-            dqn_c, dqr_c.view(torch.int32), cos_half, sin_half, dq, dq.view(torch.int32),
-            S, cos_half.stride(0), sin_half.stride(0),
+            dqn_c,
+            dqr_c.view(torch.int32),
+            cos_half,
+            sin_half,
+            dq,
+            dq.view(torch.int32),
+            S,
+            cos_half.stride(0),
+            sin_half.stride(0),
         )
         return dq, None, None
 
@@ -123,13 +151,21 @@ def split_partial_rope_bsnd(q: torch.Tensor, cos_half: torch.Tensor, sin_half: t
     """Split [1, S, 64, 256] Q into contiguous (query_nope [1, S, 64, 192], rotated query_rope [1, S, 64, 64])."""
     return _SplitPartialRoPEBSND.apply(q, cos_half, sin_half)
 
+
 # ==============================================================================
 # 2. Fused Leading Partial RoPE + Half-Split Layout for Glm54Indexer [1, S, H, 128]
 # ==============================================================================
 @_triton_jit
 def _idx_partial_rope_fwd_i32(
-    X_ptr, X_i32_ptr, Cos_ptr, Sin_ptr, Out_ptr,
-    S, H: tl.constexpr, stride_cs, stride_ss,
+    X_ptr,
+    X_i32_ptr,
+    Cos_ptr,
+    Sin_ptr,
+    Out_ptr,
+    S,
+    H: tl.constexpr,
+    stride_cs,
+    stride_ss,
 ):
     pid = tl.program_id(0)
     npg = tl.num_programs(0)
@@ -154,8 +190,15 @@ def _idx_partial_rope_fwd_i32(
 
 @_triton_jit
 def _idx_partial_rope_bwd_i32(
-    dOut_ptr, Cos_ptr, Sin_ptr, dX_ptr, dX_i32_ptr,
-    S, H: tl.constexpr, stride_cs, stride_ss,
+    dOut_ptr,
+    Cos_ptr,
+    Sin_ptr,
+    dX_ptr,
+    dX_i32_ptr,
+    S,
+    H: tl.constexpr,
+    stride_cs,
+    stride_ss,
 ):
     pid = tl.program_id(0)
     npg = tl.num_programs(0)
@@ -189,8 +232,15 @@ class _IdxPartialRoPE(torch.autograd.Function):
         out = torch.empty_like(x)
         npg = 128 if H >= 8 else 64
         _idx_partial_rope_fwd_i32[(npg,)](
-            x, x.view(torch.int32), cos_half, sin_half, out,
-            S, H, cos_half.stride(0), sin_half.stride(0),
+            x,
+            x.view(torch.int32),
+            cos_half,
+            sin_half,
+            out,
+            S,
+            H,
+            cos_half.stride(0),
+            sin_half.stride(0),
         )
         ctx.save_for_backward(cos_half, sin_half)
         ctx.H = H
@@ -204,8 +254,15 @@ class _IdxPartialRoPE(torch.autograd.Function):
         dx = torch.empty_like(dout)
         npg = 128 if ctx.H >= 8 else 64
         _idx_partial_rope_bwd_i32[(npg,)](
-            dout, cos_half, sin_half, dx, dx.view(torch.int32),
-            S, ctx.H, cos_half.stride(0), sin_half.stride(0),
+            dout,
+            cos_half,
+            sin_half,
+            dx,
+            dx.view(torch.int32),
+            S,
+            ctx.H,
+            cos_half.stride(0),
+            sin_half.stride(0),
         )
         return dx, None, None
 
@@ -256,7 +313,13 @@ class _DualSwiGLU(torch.autograd.Function):
         out = torch.empty_like(gate)
         BM, BN = 32, 256
         _dual_swiglu_fwd[(triton.cdiv(M, BM), triton.cdiv(N, BN))](
-            gate, up, out, M, N=N, BM=BM, BN=BN,
+            gate,
+            up,
+            out,
+            M,
+            N=N,
+            BM=BM,
+            BN=BN,
         )
         ctx.save_for_backward(gate, up)
         return out
@@ -271,7 +334,15 @@ class _DualSwiGLU(torch.autograd.Function):
         du = torch.empty_like(up)
         BM, BN = 32, 256
         _dual_swiglu_bwd[(triton.cdiv(M, BM), triton.cdiv(N, BN))](
-            grad_out, gate, up, dg, du, M, N=N, BM=BM, BN=BN,
+            grad_out,
+            gate,
+            up,
+            dg,
+            du,
+            M,
+            N=N,
+            BM=BM,
+            BN=BN,
         )
         return dg, du
 
@@ -285,9 +356,14 @@ def dual_swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
 # ==============================================================================
 @_triton_jit
 def _fused_bf16_fp32_linear_fwd(
-    X_ptr, W_ptr, Y_ptr,
-    S, D: tl.constexpr, N_OUT: tl.constexpr,
-    BM: tl.constexpr, BK: tl.constexpr,
+    X_ptr,
+    W_ptr,
+    Y_ptr,
+    S,
+    D: tl.constexpr,
+    N_OUT: tl.constexpr,
+    BM: tl.constexpr,
+    BK: tl.constexpr,
 ):
     pid = tl.program_id(0)
     npg = tl.num_programs(0)
@@ -305,9 +381,14 @@ def _fused_bf16_fp32_linear_fwd(
 
 @_triton_jit
 def _fused_bf16_fp32_linear_bwd_dx(
-    GY_ptr, W_ptr, DX_ptr,
-    S, D: tl.constexpr, N_OUT: tl.constexpr,
-    BM: tl.constexpr, BK: tl.constexpr,
+    GY_ptr,
+    W_ptr,
+    DX_ptr,
+    S,
+    D: tl.constexpr,
+    N_OUT: tl.constexpr,
+    BM: tl.constexpr,
+    BK: tl.constexpr,
 ):
     pid = tl.program_id(0)
     npg = tl.num_programs(0)
@@ -324,9 +405,14 @@ def _fused_bf16_fp32_linear_bwd_dx(
 
 @_triton_jit
 def _fused_bf16_fp32_linear_bwd_dw(
-    GY_ptr, X_ptr, DW_ptr,
-    S, D: tl.constexpr, N_OUT: tl.constexpr,
-    BM: tl.constexpr, BK: tl.constexpr,
+    GY_ptr,
+    X_ptr,
+    DW_ptr,
+    S,
+    D: tl.constexpr,
+    N_OUT: tl.constexpr,
+    BM: tl.constexpr,
+    BK: tl.constexpr,
 ):
     pid = tl.program_id(0)
     npg = tl.num_programs(0)
@@ -389,15 +475,23 @@ def _get_hadamard_128(device: torch.device) -> torch.Tensor:
     m = torch.tensor([[1.0]], device=device, dtype=torch.float32)
     while m.shape[0] < 128:
         m = torch.cat((torch.cat((m, m), dim=1), torch.cat((m, -m), dim=1)), dim=0)
-    m = (m * (128.0 ** -0.5)).contiguous()
+    m = (m * (128.0**-0.5)).contiguous()
     _HADAMARD_128_CACHE[key] = m
     return m
 
 
 @_triton_jit
 def _idx_rope_hadamard_fwd_kernel(
-    X_i32_ptr, X_ptr, Cos_ptr, Sin_ptr, H_ptr, Y_ptr,
-    S, N_HEADS: tl.constexpr, stride_cs, stride_ss,
+    X_i32_ptr,
+    X_ptr,
+    Cos_ptr,
+    Sin_ptr,
+    H_ptr,
+    Y_ptr,
+    S,
+    N_HEADS: tl.constexpr,
+    stride_cs,
+    stride_ss,
 ):
     pid = tl.program_id(0)
     npg = tl.num_programs(0)
@@ -428,8 +522,15 @@ def _idx_rope_hadamard_fwd_kernel(
 
 @_triton_jit
 def _idx_rope_hadamard_bwd_kernel(
-    GY_ptr, Cos_ptr, Sin_ptr, H_ptr, DX_ptr,
-    S, N_HEADS: tl.constexpr, stride_cs, stride_ss,
+    GY_ptr,
+    Cos_ptr,
+    Sin_ptr,
+    H_ptr,
+    DX_ptr,
+    S,
+    N_HEADS: tl.constexpr,
+    stride_cs,
+    stride_ss,
 ):
     pid = tl.program_id(0)
     npg = tl.num_programs(0)
@@ -468,8 +569,16 @@ class _FusedIdxRopeHadamard(torch.autograd.Function):
         h_mat = _get_hadamard_128(x_c.device)
         y = torch.empty_like(x_c)
         _idx_rope_hadamard_fwd_kernel[(64,)](
-            x_c.view(torch.int32), x_c, c_c, s_c, h_mat, y,
-            S_len, N_HEADS=H_cnt, stride_cs=c_c.stride(0), stride_ss=s_c.stride(0),
+            x_c.view(torch.int32),
+            x_c,
+            c_c,
+            s_c,
+            h_mat,
+            y,
+            S_len,
+            N_HEADS=H_cnt,
+            stride_cs=c_c.stride(0),
+            stride_ss=s_c.stride(0),
         )
         ctx.save_for_backward(c_c, s_c)
         ctx.H_cnt = H_cnt
@@ -483,8 +592,15 @@ class _FusedIdxRopeHadamard(torch.autograd.Function):
         h_mat = _get_hadamard_128(gy_c.device)
         dx = torch.empty_like(gy_c)
         _idx_rope_hadamard_bwd_kernel[(64,)](
-            gy_c, c_c, s_c, h_mat, dx,
-            S_len, N_HEADS=ctx.H_cnt, stride_cs=c_c.stride(0), stride_ss=s_c.stride(0),
+            gy_c,
+            c_c,
+            s_c,
+            h_mat,
+            dx,
+            S_len,
+            N_HEADS=ctx.H_cnt,
+            stride_cs=c_c.stride(0),
+            stride_ss=s_c.stride(0),
         )
         return dx, None, None
 

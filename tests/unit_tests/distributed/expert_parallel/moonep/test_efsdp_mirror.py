@@ -347,7 +347,7 @@ def test_parallelize_moonep_model_enables_pooled_home_for_fp32_efsdp1(monkeypatc
     root = torch.nn.Module()
     root.experts = module
 
-    fake_mesh = SimpleNamespace(get_group=lambda: object())
+    fake_mesh = SimpleNamespace(get_group=object)
     plan = SimpleNamespace(fixed_router=False, gradient_divide_factor=4.0, moonep_config=None)
     dispatcher_mod.parallelize_moonep_model(root, [module], fake_mesh, plan, edp_mesh=None)
 

@@ -195,6 +195,8 @@ def test_smla_bsnd_and_tnd_call_flashinfer_glm_v5():
     for scale, ratio, _, kw_keys in seen["bwd"]:
         assert scale == 0.25 and ratio == 1
         assert kw_keys == {"query_rope", "ori_key_rope", "cmp_key_rope"}
+
+
 def test_as_npu_nd_casts_non_nd_format_to_acl_format_nd():
     """Verify 4D NCHW (format 0) NPU tensors are cast to ND (format 2) before flashinfer.glm_v5."""
     cast_calls = []
@@ -212,8 +214,12 @@ def test_as_npu_nd_casts_non_nd_format_to_acl_format_nd():
 
     class _FakeNpuTensor:
         device = types.SimpleNamespace(type="npu")
-        def detach(self): return self
-        def contiguous(self): return self
+
+        def detach(self):
+            return self
+
+        def contiguous(self):
+            return self
 
     mod = _import_npu_glm_indexer_with_stubs(_FakeNpuFmt)
     x = _FakeNpuTensor()
@@ -227,21 +233,14 @@ def test_as_npu_nd_casts_non_nd_format_to_acl_format_nd():
 
 def test_glm54_ops_imports_cleanly_without_triton(monkeypatch):
     """Ensure glm54_ops can be imported on CPU-only environments where triton is absent."""
-    import importlib.util
+    from importlib import util as importlib_util
     from pathlib import Path
 
     monkeypatch.setitem(sys.modules, "triton", None)
     monkeypatch.setitem(sys.modules, "triton.language", None)
-    ops_path = (
-        Path(__file__).resolve().parents[3]
-        / "fsdp_turbo"
-        / "models"
-        / "glm"
-        / "glm54"
-        / "glm54_ops.py"
-    )
-    spec = importlib.util.spec_from_file_location("_glm54_ops_no_triton", ops_path)
-    mod = importlib.util.module_from_spec(spec)
+    ops_path = Path(__file__).resolve().parents[3] / "fsdp_turbo" / "models" / "glm" / "glm54" / "glm54_ops.py"
+    spec = importlib_util.spec_from_file_location("_glm54_ops_no_triton", ops_path)
+    mod = importlib_util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     assert mod.HAS_TRITON is False
     assert callable(mod.dual_swiglu)

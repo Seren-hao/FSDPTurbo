@@ -162,9 +162,7 @@ def compute_packed_3d_position_ids(
             vid_cursor += n_vid
         if doc_img_grid is None and doc_vid_grid is None:
             doc_pos = (
-                torch.arange(doc_end - doc_start, dtype=input_ids.dtype, device=device)
-                .view(1, 1, -1)
-                .expand(3, 1, -1)
+                torch.arange(doc_end - doc_start, dtype=input_ids.dtype, device=device).view(1, 1, -1).expand(3, 1, -1)
             )
         else:
             doc_pos, _ = model.get_rope_index(
