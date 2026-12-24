@@ -329,6 +329,8 @@ def test_tnd_indexer_kl_loss_masks_trailing_padding():
 def test_tnd_split_rejects_video_inputs():
     """Packed-TND batch splitting must explicitly reject video inputs instead of silently ignoring them."""
     import pytest
+
+    pytest.importorskip("transformers.models.glm_loop")
     from fsdp_turbo.models.glm.glm54.context_parallel import split_glm54_tnd_batch
 
     dummy_model = types.SimpleNamespace(tnd_context_parallel=object())
@@ -351,6 +353,9 @@ def test_tnd_split_rejects_video_inputs():
 
 def test_glm54_text_model_empty_mask_fastpath_guards(monkeypatch):
     """Empty-dict attention_mask fastpath must only trigger when CATLASS SFA/SMLA constraints hold."""
+    import pytest
+
+    pytest.importorskip("transformers.models.glm_loop")
     from fsdp_turbo.models.glm.glm54 import modeling_glm54 as m54
 
     captured = []
