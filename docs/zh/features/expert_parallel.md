@@ -192,7 +192,7 @@ AllGather 路由。当前训练入口尚未自动设置此状态，不能据此�
 
 DeepSeek-V4.1示例在构建模型时调用`set_ops_backend_config`。通过FSDPTurbo组装模型时，各层共享同一运行时，训练结束后由`FSDPTurbo.close()`统一释放资源。
 
-二次集成时，从`fsdp_turbo.distributed.expert_parallel.mega_moe`导入层描述、`create_mega_moe_runtime`和`run_mega_moe`。若模型尚未注册算子配置，需在创建运行时前调用`set_ops_backend_config(config.ops)`。仅加载YAML不会更新注册表。各rank应在反向结束后、销毁进程组前调用`runtime.close()`。
+二次集成时，从`fsdp_turbo.distributed.expert_parallel.mega_moe`导入层描述、`create_mega_moe_runtime`和`run_mega_moe`。新接入模型的专家模块需为打包权重（`gate_up_proj`/`down_proj`参数）并暴露`hidden_dim`与`intermediate_size`标量，激活信息经`act_fn`/`limit`属性携带。若模型尚未注册算子配置，需在创建运行时前调用`set_ops_backend_config(config.ops)`。仅加载YAML不会更新注册表。各rank应在反向结束后、销毁进程组前调用`runtime.close()`。
 
 **依赖安装**：在已配置好CANN、PyTorch和Torch-NPU的训练环境中，构建并安装DeepEP的MegaMoE组件：
 
@@ -240,7 +240,8 @@ distributed:
 **使用约束：**
 
 - EP规模为`2..1024`，专家总数能被EP规模整除；每rank本地专家数不超过32，总专家数不超过2048，top-k不超过32及总专家数。
-- 专家采用SiLU/SwiGLU结构，权重为`gate_up_proj: [E,2I,H]`和`down_proj: [E,H,I]`；各层专家布局一致，`H`和`I`为256的倍数，范围为`256..131072`。
+- 专家激活支持SiLU/SwiGLU与SiTU-GLU（模型配置的`hidden_act`），框架无需新增配置项：硬截断`limit`与SiTU-GLU软限幅`(beta, linear_beta)`（`linear_beta`为0表示up分支线性）均由模型配置解析并随专家模块带入，框架在EP安装期从模块的`act_fn`/`limit`读取；SiTU-GLU要求DeepEP组件支持`activation='situglu'`。各层激活须一致。
+- 专家权重为`gate_up_proj: [E,2I,H]`和`down_proj: [E,H,I]`（canonical布局），或Kimi的转置`[E,H,2I]`/`[E,I,H]`布局（框架自动转置为canonical）；各层专家布局一致，`H`和`I`为256的倍数，范围为`256..131072`。
 - 各EP rank的每次输入token数相同且为`1..16384`，连续调用间保持固定长度；分块执行时应在路由前补齐或丢弃不足一块的尾部输入。通信窗口按实际输入形状自动分配。
 - 专家量化和`enable_ep_balance`保持关闭，`SKIP_MOE_PAD_TOKENS=0`。
 - 使用`memory.recompute_plan`自行选择重计算范围，开启Redispatch不会改写该配置。可以选择注意力、共享专家或不调用路由专家的方法。需要重计算整个MoE层时，请关闭`mega_moe_redispatch`。如果反向重放实际进入开启Redispatch的融合专家，框架会在再次发起专家通信前报错。
@@ -252,6 +253,7 @@ distributed:
 
 ```bash
 torchrun --standalone --nproc-per-node=8 tests/system_tests/mega_moe_npu.py --matrix --routing both --output ep.json
+torchrun --standalone --nproc-per-node=8 tests/system_tests/mega_moe_npu.py --activation situglu --output situ.json
 torchrun --standalone --nproc-per-node=8 tests/system_tests/mega_moe_npu.py --fsdp custom --redispatch --shared-overlap --routing fixed --output fsdp.json
 ```
 

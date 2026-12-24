@@ -49,14 +49,19 @@ class SharedExpertCallback(Protocol):
 
 @dataclass(frozen=True)
 class MegaMoeLayerSpec:
-    """Describe packed SiLU experts and the per-rank input token capacity.
+    """Describe packed SwiGLU or SiTU-GLU experts and the per-rank input token capacity.
 
     ``hidden_size`` is H, ``intermediate_size`` is I and ``local_experts`` is
-    E_local. Weights have shapes [E_local, 2I, H] and [E_local, H, I].
-    ``topk`` is the number of global expert IDs per token. ``swiglu_limit``
-    enables clipping when positive. ``fixed_router`` requires identical round-robin
-    expert IDs across calls, as produced by fixed_router_for_debug, and enables
-    deterministic capacity budgeting and redispatch metadata reuse on NPU.
+    E_local. Weights have shapes [E_local, 2I, H] and [E_local, H, I] in the
+    canonical layout, or the transposed [E_local, H, 2I] / [E_local, I, H]
+    when ``k_major_weights`` is set. ``topk`` is the number of global expert
+    IDs per token. ``activation`` selects the FFN and fixes the meaning of
+    ``act_betas``: the ``"swiglu"`` hard clamp limit (``None`` disables), or
+    the ``"situglu"`` ``(beta_gate, beta_up)`` softcap tuple (``beta_up`` 0
+    keeps the up branch linear). ``fixed_router`` requires identical
+    round-robin expert IDs across calls, as produced by
+    fixed_router_for_debug, and enables deterministic capacity budgeting and
+    redispatch metadata reuse on NPU.
     """
 
     hidden_size: int
@@ -64,8 +69,10 @@ class MegaMoeLayerSpec:
     local_experts: int
     max_tokens: int
     topk: int
-    swiglu_limit: float = 0.0
+    activation: str = "swiglu"
+    act_betas: float | tuple[float, float] | None = None
     fixed_router: bool = False
+    k_major_weights: bool = False
 
 
 class MegaMoeRuntime(Protocol):
@@ -88,7 +95,8 @@ class MegaMoeRuntime(Protocol):
         """Return routed output [M,H] and non-differentiable int32 counts [E_local].
 
         Direct backend calls require normalized contiguous inputs. Use run_mega_moe
-        for differentiable BF16 conversion and FSDP weight snapshots.
+        for differentiable BF16 conversion, FSDP weight snapshots and the
+        spec-declared k-major transpose into the canonical kernel layout.
         """
 
     def close(self) -> None:
@@ -156,7 +164,8 @@ class EagerMegaMoeRuntime:
             gate_up,
             down,
             expert_offset=rank * spec.local_experts,
-            swiglu_limit=spec.swiglu_limit,
+            activation=spec.activation,
+            act_betas=spec.act_betas,
         )
         if self.group is not None:
             start = sum(lengths[:rank])
@@ -283,7 +292,12 @@ class NpuMegaMoeRuntime:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         self.buffer.dispatch_rebuilder = redispatch_call.rebuild if redispatch_call is not None else None
         try:
-            return mega_moe(*inputs, buffer=self.buffer, swiglu_limit=spec.swiglu_limit)
+            return mega_moe(
+                *inputs,
+                buffer=self.buffer,
+                activation=spec.activation,
+                act_betas=spec.act_betas,
+            )
         finally:
             self.buffer.dispatch_rebuilder = None
 

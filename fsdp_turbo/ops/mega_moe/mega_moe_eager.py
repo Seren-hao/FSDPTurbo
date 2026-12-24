@@ -28,6 +28,16 @@ from torch.nn import functional
 from fsdp_turbo.ops.registry import register_op
 
 
+def _situglu_reference(states: torch.Tensor, act_betas: tuple[float, float] | None) -> torch.Tensor:
+    """SiTU-GLU softcaps in the input dtype; a missing payload defaults to the DeepEP (4.0, 25.0)."""
+    beta_gate, beta_up = act_betas if act_betas is not None else (4.0, 25.0)
+    gate, up = states.chunk(2, dim=-1)
+    activated_gate = beta_gate * torch.tanh(gate / beta_gate) * torch.sigmoid(gate)
+    if beta_up:
+        up = beta_up * torch.tanh(up / beta_up)
+    return activated_gate * up
+
+
 @register_op("mega_moe", "eager")
 def mega_moe_eager(
     hidden: torch.Tensor,
@@ -38,7 +48,8 @@ def mega_moe_eager(
     *,
     buffer: SymmBuffer | None = None,
     expert_offset: int = 0,
-    swiglu_limit: float = 0.0,
+    activation: str = "swiglu",
+    act_betas: float | tuple[float, float] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute local expert contributions in native DS-V4.1 arithmetic order.
 
@@ -48,21 +59,28 @@ def mega_moe_eager(
     """
     if buffer is not None:
         raise ValueError('The eager MegaMoE backend requires the reference EP layout, not a DeepEP buffer.')
+    if activation not in ('swiglu', 'situglu'):
+        raise ValueError(f'MegaMoE requires activation swiglu or situglu, got {activation!r}.')
     accumulation_dtype = torch.float64 if hidden.dtype == torch.float64 else torch.float32
     output = hidden.to(accumulation_dtype) * 0
     # Connect unused weights and router probabilities without reading their values.
     output = output + (
         gate_up.reshape(-1)[:0].sum() + down.reshape(-1)[:0].sum() + probabilities.reshape(-1)[:0].sum()
     ).to(accumulation_dtype)
+    # act_betas carries the hard clamp limit on the SwiGLU branch.
+    clamp_limit = act_betas
     counts = []
     for expert in range(gate_up.shape[0]):
         rows, slots = torch.where(indices == expert + expert_offset)
         states = functional.linear(hidden[rows], gate_up[expert]).to(accumulation_dtype)
-        gate, up = states.chunk(2, dim=-1)
-        if swiglu_limit > 0:
-            gate = gate.clamp(max=swiglu_limit)
-            up = up.clamp(-swiglu_limit, swiglu_limit)
-        intermediate = functional.silu(gate) * up * probabilities[rows, slots, None]
+        if activation == "situglu":
+            intermediate = _situglu_reference(states, act_betas) * probabilities[rows, slots, None]
+        else:
+            gate, up = states.chunk(2, dim=-1)
+            if clamp_limit and clamp_limit > 0:
+                gate = gate.clamp(max=clamp_limit)
+                up = up.clamp(-clamp_limit, clamp_limit)
+            intermediate = functional.silu(gate) * up * probabilities[rows, slots, None]
         contribution = functional.linear(intermediate.to(hidden.dtype), down[expert])
         output = output.index_add(0, rows, contribution.to(accumulation_dtype))
         counts.append(rows.numel())

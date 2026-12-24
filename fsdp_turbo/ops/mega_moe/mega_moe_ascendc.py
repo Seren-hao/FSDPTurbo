@@ -36,7 +36,8 @@ def mega_moe_ascendc(
     *,
     buffer: SymmBuffer | None = None,
     expert_offset: int = 0,
-    swiglu_limit: float = 0.0,
+    activation: str = "swiglu",
+    act_betas: float | tuple[float, float] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run fused dispatch, expert computation and combine on an existing buffer."""
     from deep_ep_experimental.megamoe import bf16_mega_moe
@@ -53,7 +54,10 @@ def mega_moe_ascendc(
             down,
             buffer,
             cumulative_local_expert_recv_stats=counts,
-            activation_clamp=swiglu_limit,
+            # act_betas mirrors DeepEP's overloaded activation_clamp: the
+            # SwiGLU hard limit, or the (beta_gate, beta_up) softcap tuple.
+            activation=activation,
+            activation_clamp=act_betas,
         )
     finally:
         # DeepEP's per-call autograd state retains the required backward inputs.

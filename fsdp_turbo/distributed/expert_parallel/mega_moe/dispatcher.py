@@ -30,7 +30,7 @@ from fsdp_turbo.ops import registry
 from fsdp_turbo.utils.env import get_master_addr
 from fsdp_turbo.utils.log import print_rank
 
-from .runtime import EagerMegaMoeRuntime, MegaMoeLayerSpec, NpuMegaMoeRuntime
+from .runtime import EagerMegaMoeRuntime, MegaMoeLayerSpec, NpuMegaMoeRuntime, _checked_layer
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -80,29 +80,63 @@ def init_mega_moe_layer(model: torch.nn.Module, module: torch.nn.Module, layer: 
     module._mega_moe_forward = partial(run_mega_moe, model._mega_moe_runtime, layer)
 
 
+def _get_mega_moe_activation(module):
+    """Map the expert activation to the BF16 kernel's FFN selection and payload.
+
+    SiLU maps to the kernel's SwiGLU family with the module's optional hard
+    clamp limit; a SituAndMul-style module (duck typed, models stay a leaf
+    dependency) maps to SiTU-GLU with its softcap betas, where a falsy
+    linear_beta keeps the up branch linear.
+    """
+    act_fn = getattr(module, 'act_fn', None)
+    if act_fn is torch.nn.functional.silu:
+        return 'swiglu', float(getattr(module, 'limit', None) or 0.0) or None
+    if type(act_fn).__name__ == 'SituAndMul':
+        beta_gate = float(getattr(act_fn, 'beta', 0.0))
+        beta_up = float(getattr(act_fn, 'linear_beta', None) or 0.0)
+        if not math.isfinite(beta_gate) or beta_gate <= 0 or not math.isfinite(beta_up) or beta_up < 0:
+            raise ValueError('MegaMoE SiTU-GLU requires a positive beta and a non-negative linear_beta.')
+        return 'situglu', (beta_gate, beta_up)
+    raise ValueError('MegaMOE requires SiLU/SwiGLU or SiTU-GLU (SituAndMul) expert activation.')
+
+
 def _get_mega_moe_layer_spec(module, parent, ep_size, fixed_router):
     config = getattr(module, 'config', None)
     if getattr(module, '_quant_config', None) is not None or callable(getattr(config, 'get_key_dtype', None)):
         raise ValueError('MegaMOE cannot replace a quantized expert forward with BF16 computation.')  # noqa: TRY004
     weight_names = {'gate_up_proj', 'down_proj'}
     parameters = {name for name, _ in module.named_parameters()}
-    if getattr(module, 'act_fn', None) is not torch.nn.functional.silu or parameters != weight_names:
-        raise ValueError('MegaMOE requires packed gate_up_proj/down_proj experts with SiLU activation.')
+    if parameters != weight_names:
+        raise ValueError('MegaMOE requires packed gate_up_proj/down_proj experts.')
     for name in weight_names:
         weight = getattr(module, name)
         if weight.ndim != 3:
             raise ValueError(f'MegaMoE requires 3D {name} weights; got shape {tuple(weight.shape)}.')
-    experts, width, hidden = module.gate_up_proj.shape
-    if experts % ep_size or width % 2 or module.down_proj.shape != (experts, hidden, width // 2):
+    experts, gate_up_rows, gate_up_cols = module.gate_up_proj.shape
+    down_shape = tuple(module.down_proj.shape)
+    if gate_up_rows % 2 == 0 and down_shape == (experts, gate_up_cols, gate_up_rows // 2):
+        # Canonical pack gate_up=[E, 2I, H], down=[E, H, I].
+        k_major = False
+        hidden, intermediate = gate_up_cols, gate_up_rows // 2
+    elif gate_up_cols % 2 == 0 and down_shape == (experts, gate_up_cols // 2, gate_up_rows):
+        # Transposed expert packs (e.g. Kimi); the kernel consumes canonical weights.
+        k_major = True
+        hidden, intermediate = gate_up_rows, gate_up_cols // 2
+    else:
         raise ValueError('MegaMOE expert layout or dimensions are outside the BF16 kernel contract.')
+    if experts % ep_size:
+        raise ValueError(f'MegaMOE expert count {experts} must be divisible by the EP size {ep_size}.')
+    activation, betas = _get_mega_moe_activation(module)
     return MegaMoeLayerSpec(
         hidden,
-        width // 2,
+        intermediate,
         experts // ep_size,
         MAX_TOKENS_PER_RANK,
         _get_mega_moe_topk(module, parent),
-        float(getattr(module, "limit", None) or 0.0),
+        activation=activation,
+        act_betas=betas,
         fixed_router=fixed_router,
+        k_major_weights=k_major,
     )
 
 
@@ -164,10 +198,16 @@ def run_mega_moe(
     """Run one registered layer in BF16 with independent, differentiable FSDP weight snapshots.
 
     Pass token features [M,H], distinct global IDs and probabilities [M,K], and
-    local Gate/Up [E,2I,H] and Down [E,H,I]. Returns routed output [M,H] and
-    int32 counts [E]. The caller adds the optional shared expert's output.
-    All ranks use the same EP call order. NPU supports first derivatives only.
+    local Gate/Up [E,2I,H] and Down [E,H,I] weights. Returns routed output
+    [M,H] and int32 counts [E]. The caller adds the optional shared expert's
+    output. All ranks use the same EP call order. NPU supports first
+    derivatives only.
     """
+    spec = _checked_layer(runtime, layer, hidden.shape[0], indices)
+    if spec.k_major_weights:
+        # Transposed expert packs (e.g. Kimi) become canonical in the single
+        # BF16 snapshot copy below, keeping gradients on the source weights.
+        gate_up, down = gate_up.transpose(1, 2), down.transpose(1, 2)
     return runtime.forward(
         layer,
         hidden.to(torch.bfloat16).contiguous(),
@@ -211,8 +251,32 @@ def create_mega_moe_runtime(
             value = getattr(spec, name)
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise ValueError(f'MegaMoE layer {name} must be a positive integer.')
-        if not isinstance(spec.swiglu_limit, (int, float)) or not math.isfinite(spec.swiglu_limit):
-            raise ValueError('MegaMoE requires a finite SwiGLU limit.')
+        if spec.activation == 'situglu':
+            betas = spec.act_betas
+            if (
+                not isinstance(betas, tuple)
+                or len(betas) != 2
+                or any(
+                    isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+                    for value in betas
+                )
+                or betas[0] <= 0
+                or betas[1] < 0
+            ):
+                raise ValueError(
+                    'MegaMoE SiTU-GLU requires act_betas as a (beta_gate, beta_up) tuple '
+                    'with beta_gate > 0 and beta_up >= 0.'
+                )
+        elif spec.activation == 'swiglu':
+            if spec.act_betas is not None and (
+                isinstance(spec.act_betas, bool)
+                or not isinstance(spec.act_betas, (int, float))
+                or not math.isfinite(spec.act_betas)
+                or spec.act_betas < 0
+            ):
+                raise ValueError('MegaMoE SwiGLU act_betas must be None or a finite non-negative clamp limit.')
+        else:
+            raise ValueError("MegaMoE requires activation 'swiglu' or 'situglu'.")
         if not isinstance(spec.fixed_router, bool):
             raise ValueError('MegaMoE fixed_router must be boolean.')  # noqa: TRY004 - config errors use ValueError
     if max(spec.max_tokens for spec in specs) > MAX_TOKENS_PER_RANK:
@@ -229,11 +293,11 @@ def create_mega_moe_runtime(
 
 
 def _validate_bf16_layout(specs: tuple[MegaMoeLayerSpec, ...], ep_size: int) -> None:
-    layouts = {(s.hidden_size, s.intermediate_size, s.local_experts, s.topk) for s in specs}
+    layouts = {(s.hidden_size, s.intermediate_size, s.local_experts, s.topk, s.activation) for s in specs}
     if len(layouts) != 1:
         raise ValueError('MegaMoE BF16 requires the same expert layout in all layers.')
     validate_mega_moe_ep_size(ep_size)
-    hidden, intermediate, local_experts, topk = layouts.pop()
+    hidden, intermediate, local_experts, topk, _activation = layouts.pop()
     experts = local_experts * ep_size
     valid = (
         hidden % 256 == 0,
@@ -243,7 +307,6 @@ def _validate_bf16_layout(specs: tuple[MegaMoeLayerSpec, ...], ep_size: int) -> 
         topk <= min(32, experts),
         256 <= hidden <= 131072,
         256 <= intermediate <= 131072,
-        all(spec.swiglu_limit >= 0 for spec in specs),
     )
     if not all(valid):
         raise ValueError('MegaMoE layer dimensions are outside the BF16 kernel contract.')

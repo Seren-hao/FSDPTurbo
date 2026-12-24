@@ -37,7 +37,8 @@ def mega_moe(
     *,
     buffer: SymmBuffer | None = None,
     expert_offset: int = 0,
-    swiglu_limit: float = 0.0,
+    activation: str = "swiglu",
+    act_betas: float | tuple[float, float] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute experts from prepared inputs, with no model or EP scheduling.
 
@@ -47,6 +48,13 @@ def mega_moe(
     the caller owns EP gather/reduce and final output conversion. Inputs use
     [M,H], routing [M,K], Gate/Up [E,2I,H] and Down [E,H,I]. The result includes
     int32 local expert counts. Expert IDs have no gradient.
+
+    ``activation`` selects the expert FFN and fixes the meaning of
+    ``act_betas``: ``"swiglu"`` (default) applies SiLU with ``act_betas`` as
+    the optional hard clamp limit (``None`` disables), ``"situglu"`` applies
+    the SiTU-GLU softcaps ``act_betas`` ``(beta_gate, beta_up)`` where
+    ``beta_up`` 0 keeps the up branch linear and ``None`` defaults to
+    ``(4.0, 25.0)``.
     """
     return dispatch_op(
         "mega_moe",
@@ -57,5 +65,6 @@ def mega_moe(
         down,
         buffer=buffer,
         expert_offset=expert_offset,
-        swiglu_limit=swiglu_limit,
+        activation=activation,
+        act_betas=act_betas,
     )

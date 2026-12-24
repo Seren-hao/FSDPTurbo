@@ -23,6 +23,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from torch.nn import functional
 
 from fsdp_turbo.distributed.expert_parallel.mega_moe import MegaMoeLayerSpec, create_mega_moe_runtime, run_mega_moe
 from fsdp_turbo.distributed.expert_parallel.expert_parallel import get_experts_forward_fn
@@ -57,7 +58,7 @@ def test_reference_matches_native_expert_outputs_and_gradients(swiglu_limit):
     with torch.no_grad():
         native.gate_up_proj.copy_(gate_up)
         native.down_proj.copy_(down)
-    reference, counts = routed_experts_reference(hidden, ids, weights, gate_up, down, swiglu_limit=swiglu_limit)
+    reference, counts = routed_experts_reference(hidden, ids, weights, gate_up, down, act_betas=swiglu_limit or None)
     original = native(hidden, ids, weights)
     torch.testing.assert_close(reference, original, rtol=0, atol=0)
     grad = torch.randn_like(reference)
@@ -83,7 +84,7 @@ def test_clip_boundary_and_negative_gate_are_not_symmetric():
         weights,
         first,
         down,
-        swiglu_limit=2.0,
+        act_betas=2.0,
     )
     y.sum().backward()
     assert first.grad[0, 0, 0] != 0  # negative gate remains unclamped
@@ -93,6 +94,114 @@ def test_clip_boundary_and_negative_gate_are_not_symmetric():
     assert first.grad[0, 1, 3] == 0
 
 
+class SituAndMul:
+    """Duck-typed stand-in matching the models' SituAndMul attribute surface."""
+
+    def __init__(self, beta: float = 4.0, linear_beta: float = 25.0):
+        self.beta = beta
+        self.linear_beta = linear_beta
+
+
+def make_situ_expert(act_fn=None, k_major: bool = False, limit: float | None = None):
+    expert = torch.nn.Module()
+    expert.gate_up_proj = torch.nn.Parameter(torch.empty(4, 8, 6) if k_major else torch.empty(4, 6, 8))
+    expert.down_proj = torch.nn.Parameter(torch.empty(4, 3, 8) if k_major else torch.empty(4, 8, 3))
+    expert.top_k = 2
+    if act_fn is not None:
+        expert.act_fn = act_fn
+    if limit is not None:
+        expert.limit = limit
+    return expert
+
+
+@pytest.mark.parametrize("act_betas", [(4.0, 25.0), (4.0, 0.0)])
+def test_reference_matches_situ_outputs_and_gradients(act_betas):
+    hidden, ids, weights, gate_up, down = make_inputs(torch.float64)
+    reference, counts = routed_experts_reference(
+        hidden, ids, weights, gate_up, down, activation="situglu", act_betas=act_betas
+    )
+    beta_gate, beta_up = act_betas
+    output = hidden * 0
+    for expert in range(3):
+        rows, slots = torch.where(ids == expert)
+        gate, up = functional.linear(hidden[rows], gate_up[expert]).chunk(2, dim=-1)
+        gate = beta_gate * torch.tanh(gate / beta_gate) * torch.sigmoid(gate)
+        if beta_up:
+            up = beta_up * torch.tanh(up / beta_up)
+        output = output.index_add(0, rows, functional.linear(gate * up * weights[rows, slots, None], down[expert]))
+    torch.testing.assert_close(reference, output, rtol=0, atol=0)
+    grad = torch.randn_like(reference)
+    expected = torch.autograd.grad(output, (hidden, weights, gate_up, down), grad)
+    actual = torch.autograd.grad(reference, (hidden, weights, gate_up, down), grad)
+    for result, target in zip(actual, expected):
+        torch.testing.assert_close(result, target, rtol=0, atol=0)
+    assert counts.tolist() == [3, 0, 3]
+
+
+@pytest.mark.parametrize("k_major", [False, True])
+def test_layer_spec_detects_situ_activation_and_layout(k_major):
+    from fsdp_turbo.distributed.expert_parallel.mega_moe.dispatcher import _get_mega_moe_layer_spec
+
+    spec = _get_mega_moe_layer_spec(make_situ_expert(SituAndMul(), k_major=k_major), None, 2, False)
+    assert spec.activation == "situglu" and spec.act_betas == (4.0, 25.0)
+    assert spec.k_major_weights is k_major
+    assert (spec.hidden_size, spec.intermediate_size, spec.local_experts) == (8, 3, 2)
+    linear = _get_mega_moe_layer_spec(make_situ_expert(SituAndMul(linear_beta=0.0)), None, 2, False)
+    assert linear.activation == "situglu" and linear.act_betas == (4.0, 0.0) and not linear.k_major_weights
+
+
+@pytest.mark.parametrize("k_major", [False, True])
+def test_layer_spec_derives_square_gate_up_dimensions(k_major):
+    from fsdp_turbo.distributed.expert_parallel.mega_moe.dispatcher import _get_mega_moe_layer_spec
+
+    # With 2*I == H the gate_up pack is square; only the down orientation identifies the layout.
+    expert = torch.nn.Module()
+    expert.gate_up_proj = torch.nn.Parameter(torch.empty(4, 6, 6))
+    expert.down_proj = torch.nn.Parameter(torch.empty(4, 3, 6) if k_major else torch.empty(4, 6, 3))
+    expert.top_k = 2
+    expert.act_fn = torch.nn.functional.silu
+    spec = _get_mega_moe_layer_spec(expert, None, 2, False)
+    assert (spec.hidden_size, spec.intermediate_size, spec.local_experts) == (6, 3, 2)
+    assert spec.k_major_weights is k_major
+
+
+def test_layer_spec_keeps_silu_and_rejects_other_activations():
+    from fsdp_turbo.distributed.expert_parallel.mega_moe.dispatcher import _get_mega_moe_layer_spec
+
+    spec = _get_mega_moe_layer_spec(make_situ_expert(torch.nn.functional.silu), None, 2, False)
+    assert spec.activation == "swiglu" and spec.act_betas is None and not spec.k_major_weights
+    limited = _get_mega_moe_layer_spec(make_situ_expert(torch.nn.functional.silu, limit=7.0), None, 2, False)
+    assert limited.activation == "swiglu" and limited.act_betas == 7.0
+    with pytest.raises(ValueError, match="SiLU/SwiGLU or SiTU-GLU"):
+        _get_mega_moe_layer_spec(make_situ_expert(torch.nn.functional.gelu), None, 2, False)
+    with pytest.raises(ValueError, match="positive beta"):
+        _get_mega_moe_layer_spec(make_situ_expert(SituAndMul(beta=0.0)), None, 2, False)
+    # A stale SwiGLU limit on a SiTU module is simply not consulted.
+    ignored = _get_mega_moe_layer_spec(make_situ_expert(SituAndMul(), limit=7.0), None, 2, False)
+    assert ignored.activation == "situglu" and ignored.act_betas == (4.0, 25.0)
+
+
+def test_run_mega_moe_transposes_k_major_weights_for_the_kernel():
+    runtime = EagerMegaMoeRuntime(
+        (MegaMoeLayerSpec(4, 3, 3, 8, 2, activation="situglu", act_betas=(4.0, 25.0), k_major_weights=True),),
+        None,
+    )
+    hidden, ids, weights, _, _ = make_inputs(torch.float32)
+    gate_up = (torch.randn(3, 4, 6) / 3).requires_grad_()
+    down = (torch.randn(3, 3, 4) / 3).requires_grad_()
+    with patch(
+        "fsdp_turbo.distributed.expert_parallel.mega_moe.runtime.mega_moe",
+        Mock(return_value=(torch.zeros(3, 4), torch.zeros(3, dtype=torch.int32))),
+    ) as compute:
+        run_mega_moe(runtime, 0, hidden, ids, weights, gate_up, down)
+        sent_gate_up, sent_down = compute.call_args.args[3:5]
+        assert compute.call_args.kwargs["activation"] == "situglu"
+        assert compute.call_args.kwargs["act_betas"] == (4.0, 25.0)
+    for sent, source in ((sent_gate_up, gate_up), (sent_down, down)):
+        assert sent.shape == (source.shape[0], *reversed(source.shape[-2:])) and sent.is_contiguous()
+        torch.testing.assert_close(sent, source.transpose(1, 2).bfloat16(), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("noncontiguous", [False, True])
 def test_adapter_casts_and_weight_snapshots_preserve_backward(dtype, noncontiguous):
@@ -100,7 +209,7 @@ def test_adapter_casts_and_weight_snapshots_preserve_backward(dtype, noncontiguo
     if noncontiguous:
         first, second = (value.mT.contiguous().mT.detach().requires_grad_() for value in (first, second))
     runtime = create_mega_moe_runtime(
-        (MegaMoeLayerSpec(4, 3, 3, 8, 2, 0.7),),
+        (MegaMoeLayerSpec(4, 3, 3, 8, 2, act_betas=0.7),),
         None,
         device_type="cpu",
         endpoint="tcp://127.0.0.1:28997",
@@ -198,7 +307,7 @@ def _mock_npu_backend(monkeypatch):
     class TrainBridge(torch.autograd.Function):
         @staticmethod
         def forward(ctx, hidden, ids, probabilities, first, second):
-            output, counts = routed_experts_reference(hidden, ids, probabilities, first, second, swiglu_limit=10.0)
+            output, counts = routed_experts_reference(hidden, ids, probabilities, first, second, act_betas=10.0)
             ctx.save_for_backward(hidden, ids, probabilities, first, second, counts)
             ctx.mark_non_differentiable(counts)
             return output.bfloat16(), counts
@@ -208,7 +317,7 @@ def _mock_npu_backend(monkeypatch):
             hidden, ids, probabilities, first, second, _ = ctx.saved_tensors
             with torch.enable_grad():
                 values = [value.detach().requires_grad_() for value in (hidden, probabilities, first, second)]
-                output, _ = routed_experts_reference(values[0], ids, *values[1:], swiglu_limit=10.0)
+                output, _ = routed_experts_reference(values[0], ids, *values[1:], act_betas=10.0)
                 gradients = torch.autograd.grad(output, values, gradient)
             return gradients[0], None, *gradients[1:]
 
@@ -222,9 +331,9 @@ def _mock_npu_backend(monkeypatch):
         def destroy(self):
             events.append("close")
 
-    def compute(output, first, second, buffer, *, cumulative_local_expert_recv_stats, activation_clamp):
+    def compute(output, first, second, buffer, *, cumulative_local_expert_recv_stats, activation, activation_clamp):
         events.append(("native", tuple(buffer.x.shape)))
-        assert activation_clamp == 10.0
+        assert activation == "swiglu" and activation_clamp == 10.0
         result, counts = TrainBridge.apply(buffer.x, buffer.topk_idx, buffer.topk_weights, first, second)
         output.copy_(result)
         cumulative_local_expert_recv_stats.add_(counts)
@@ -258,7 +367,7 @@ def _mock_npu_backend(monkeypatch):
 
 @pytest.fixture(name="mock_npu_runtime")
 def _mock_npu_runtime(mock_npu_backend):
-    specs = (MegaMoeLayerSpec(4, 3, 3, 8, 2, 10.0),) * 2
+    specs = (MegaMoeLayerSpec(4, 3, 3, 8, 2, act_betas=10.0),) * 2
     runtime = NpuMegaMoeRuntime(specs, object(), "tcp://127.0.0.1:28997")
     return runtime, mock_npu_backend
 
@@ -272,7 +381,7 @@ def test_npu_runtime_lifecycle_with_auto_endpoint(mock_npu_backend, monkeypatch)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 4 if group is None else 2)
     monkeypatch.setattr(torch.distributed, "get_process_group_ranks", lambda group: [2, 3])
     plan = make_config(mega_moe_endpoint=None).distributed.ep_plan
-    specs = (MegaMoeLayerSpec(256, 256, 3, 8, 2, 10.0),) * 2
+    specs = (MegaMoeLayerSpec(256, 256, 3, 8, 2, act_betas=10.0),) * 2
     with (
         patch("socket.socket") as socket_factory,
         patch("torch.distributed.broadcast_object_list") as broadcast,
@@ -367,6 +476,17 @@ def test_npu_compute_failure_releases_owner_input_references(mock_npu_runtime, m
     runtime.close()
 
 
+def test_npu_compute_receives_selected_activation(mock_npu_runtime, monkeypatch):
+    runtime, _ = mock_npu_runtime
+    runtime.specs = (MegaMoeLayerSpec(4, 3, 3, 8, 2, activation="situglu", act_betas=(4.0, 25.0)),)
+    capture = Mock()
+    monkeypatch.setattr(sys.modules["deep_ep_experimental.megamoe"], "bf16_mega_moe", capture)
+    runtime.forward(0, *make_inputs(torch.bfloat16))
+    assert capture.call_args.kwargs["activation"] == "situglu"
+    assert capture.call_args.kwargs["activation_clamp"] == (4.0, 25.0)
+    runtime.close()
+
+
 def test_npu_factory_rejects_mixed_layouts_before_resources():
     first = MegaMoeLayerSpec(256, 256, 2, 128, 2)
     second = MegaMoeLayerSpec(512, 256, 2, 128, 2)
@@ -377,6 +497,14 @@ def test_npu_factory_rejects_mixed_layouts_before_resources():
         with pytest.raises(ValueError, match='same expert layout'):
             create_mega_moe_runtime((first, second), object(), device_type='npu', endpoint='tcp://127.0.0.1:29801')
         factory.assert_not_called()
+    mixed = (first, MegaMoeLayerSpec(256, 256, 2, 128, 2, activation='situglu', act_betas=(4.0, 25.0)))
+    with (
+        patch('torch.distributed.get_world_size', return_value=2),
+        patch('fsdp_turbo.distributed.expert_parallel.mega_moe.dispatcher.NpuMegaMoeRuntime') as factory,
+    ):
+        with pytest.raises(ValueError, match='same expert layout'):
+            create_mega_moe_runtime(mixed, object(), device_type='npu', endpoint='tcp://127.0.0.1:29801')
+        factory.assert_not_called()
 
 
 @pytest.mark.parametrize("fixed_router", [False, True])
@@ -385,7 +513,7 @@ def test_npu_shape_capacity_covers_routes_without_host_reads(mock_npu_runtime, m
     from fsdp_turbo.distributed.expert_parallel.utils import fixed_router_for_debug
 
     runtime, _ = mock_npu_runtime
-    runtime.specs = (MegaMoeLayerSpec(4, 3, 3, 8192, 6, 10.0, fixed_router=fixed_router),)
+    runtime.specs = (MegaMoeLayerSpec(4, 3, 3, 8192, 6, act_betas=10.0, fixed_router=fixed_router),)
     inputs = [
         torch.zeros(tokens, 4, dtype=torch.bfloat16),
         torch.arange(6, dtype=torch.int32).expand(tokens, -1),
@@ -966,8 +1094,13 @@ def test_direct_factory_validates_options_before_backend_initialization(backend,
         (MegaMoeLayerSpec(256, 256, -1, 128, 2),),
         (MegaMoeLayerSpec(256, 256, 2, 16385, 2),),
         (MegaMoeLayerSpec(256, 256, 2, 128, True),),
-        (MegaMoeLayerSpec(256, 256, 2, 128, 2, float('nan')),),
+        (MegaMoeLayerSpec(256, 256, 2, 128, 2, act_betas=float('nan')),),
+        (MegaMoeLayerSpec(256, 256, 2, 128, 2, act_betas=-0.5),),
         (MegaMoeLayerSpec(256, 256, 2, 128, 2, fixed_router=1),),
+        (MegaMoeLayerSpec(256, 256, 2, 128, 2, activation='situglu'),),
+        (MegaMoeLayerSpec(256, 256, 2, 128, 2, activation='situglu', act_betas=(0.0, 25.0)),),
+        (MegaMoeLayerSpec(256, 256, 2, 128, 2, activation='situglu', act_betas=7.0),),
+        (MegaMoeLayerSpec(256, 256, 2, 128, 2, activation='gelu'),),
     ],
 )
 def test_direct_factory_rejects_invalid_layer_specs(specs):
@@ -1120,11 +1253,16 @@ def test_low_level_operator_computes_without_runtime():
     from fsdp_turbo.ops.mega_moe import mega_moe as compute
 
     values = make_inputs(torch.float64)
-    expected, expected_counts = routed_experts_reference(*values, swiglu_limit=0.7)
-    actual, counts = compute(*values, swiglu_limit=0.7)
+    expected, expected_counts = routed_experts_reference(*values, act_betas=0.7)
+    actual, counts = compute(*values, act_betas=0.7)
     torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(counts, expected_counts)
     assert actual.dtype == torch.float64
+    default_situ, _ = compute(*values, activation="situglu")
+    explicit_situ, _ = compute(*values, activation="situglu", act_betas=(4.0, 25.0))
+    torch.testing.assert_close(default_situ, explicit_situ)
+    with pytest.raises(ValueError, match="swiglu or situglu"):
+        compute(*values, activation="gelu")
 
 
 def test_eager_backend_rejects_native_execution_layout():

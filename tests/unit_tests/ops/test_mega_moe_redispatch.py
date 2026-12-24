@@ -234,7 +234,7 @@ def test_actual_deepep_autograd_rebuilds_only_at_backward_and_keeps_graphs_indep
         dist, 'all_gather_object', lambda peers, value, group=None: peers.__setitem__(slice(None), [value] * 2)
     )
     runtime = NpuMegaMoeRuntime(
-        (MegaMoeLayerSpec(4, 3, 3, 8, 2, 10.0, fixed_router=fixed_router),) * 2,
+        (MegaMoeLayerSpec(4, 3, 3, 8, 2, act_betas=10.0, fixed_router=fixed_router),) * 2,
         object(),
         'tcp://127.0.0.1:28997',
         redispatch=True,

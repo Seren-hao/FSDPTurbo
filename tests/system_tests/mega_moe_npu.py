@@ -48,7 +48,13 @@ logger = logging.getLogger(__name__)
 
 
 def _reference(
-    world_size: int, fixed_router: bool = False, shared_overlap: bool = False, *, microbatch: int = 0
+    world_size: int,
+    fixed_router: bool = False,
+    shared_overlap: bool = False,
+    *,
+    microbatch: int = 0,
+    activation: str = 'swiglu',
+    act_betas: tuple[float, float] | None = None,
 ) -> tuple[list[torch.Tensor], torch.Tensor, list[torch.Tensor], torch.Tensor]:
     generator = torch.Generator().manual_seed(371)
     tokens, hidden_size, intermediate_size, local_experts, topk = 16, 256, 256, 2, 2
@@ -75,7 +81,14 @@ def _reference(
     for expert in range(experts):
         rows, slots = torch.where(ids == expert)
         gate, up = functional.linear(hidden[rows], gate_up[expert]).chunk(2, dim=-1)
-        intermediate = functional.silu(gate) * up * probabilities[rows, slots, None]
+        if activation == 'situglu':
+            beta_gate, beta_up = act_betas
+            gate = beta_gate * torch.tanh(gate / beta_gate) * torch.sigmoid(gate)
+            if beta_up:
+                up = beta_up * torch.tanh(up / beta_up)
+            intermediate = gate * up * probabilities[rows, slots, None]
+        else:
+            intermediate = functional.silu(gate) * up * probabilities[rows, slots, None]
         output = output.index_add(0, rows, functional.linear(intermediate, down[expert]))
     data = [hidden, ids, probabilities, gate_up, down]
     variables = [hidden, probabilities, gate_up, down]
@@ -259,12 +272,17 @@ def _validate(args, mesh, redispatch, shared_overlap, fixed_router):
 
     group = mesh['ep'].get_group() if mesh is not None else dist.group.WORLD
     size = dist.get_world_size(group)
-    reference = _reference(size, fixed_router, shared_overlap)
+    betas = (4.0, 25.0) if args.activation == 'situglu' else None
+    reference = _reference(size, fixed_router, shared_overlap, activation=args.activation, act_betas=betas)
     modes = ('sequential', 'queued') if redispatch else ('sequential', 'queued', 'recompute')
     records = []
     for cycle in range(1 if mesh is not None else 2):
         runtime = create_mega_moe_runtime(
-            (MegaMoeLayerSpec(256, 256, 2, 16, 2, fixed_router=fixed_router),),
+            (
+                MegaMoeLayerSpec(
+                    256, 256, 2, 16, 2, fixed_router=fixed_router, activation=args.activation, act_betas=betas
+                ),
+            ),
             group,
             device_type='npu',
             endpoint=args.endpoint,
@@ -284,13 +302,23 @@ def _validate(args, mesh, redispatch, shared_overlap, fixed_router):
             else:
                 references = [reference]
                 if mode == 'queued':
-                    references.append(_reference(size, fixed_router, shared_overlap, microbatch=1))
+                    references.append(
+                        _reference(
+                            size,
+                            fixed_router,
+                            shared_overlap,
+                            microbatch=1,
+                            activation=args.activation,
+                            act_betas=betas,
+                        )
+                    )
                 result = _run_fsdp_case(model, mesh, references, mode, args.relative_l2, args.absolute)
             records.append(
                 {
                     'redispatch': redispatch,
                     'shared_overlap': shared_overlap,
                     'fixed_router': fixed_router,
+                    'activation': args.activation,
                     'cycle': cycle,
                     **result,
                 }
@@ -313,6 +341,7 @@ def main() -> None:
     )
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--routing', choices=['dynamic', 'fixed', 'both'], default='dynamic')
+    parser.add_argument('--activation', choices=['swiglu', 'situglu'], default='swiglu')
     parser.add_argument('--shared-overlap', action='store_true')
     parser.add_argument('--matrix', action='store_true', help='Test all redispatch/shared-overlap combinations')
     args = parser.parse_args()
