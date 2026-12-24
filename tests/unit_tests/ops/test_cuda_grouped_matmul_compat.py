@@ -14,7 +14,7 @@ requires_cuda = pytest.mark.skipif(
 @pytest.fixture(scope='module', autouse=True)
 def initialize_device_runtime():
     # The operator registry imports device properties while registering kernels.
-    if torch.accelerator.is_available():
+    if accelerator is not None and accelerator.type == 'cuda' and torch.accelerator.is_available():
         from fsdp_turbo.utils.device import set_accelerator_compatible
 
         set_accelerator_compatible()
@@ -112,3 +112,34 @@ def test_empty_cuda_wrapper_needs_no_grouped_mm_api(monkeypatch, weights_layout)
     input_gradient, weight_gradient = torch.autograd.grad(result.sum(), (inputs, weights))
     torch.testing.assert_close(input_gradient, torch.zeros_like(inputs), rtol=0, atol=0)
     torch.testing.assert_close(weight_gradient, torch.zeros_like(weights), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize('rows', [0, 3])
+@pytest.mark.parametrize('need_input,need_weight', [(True, False), (False, True)])
+@pytest.mark.parametrize('weights_layout', ['linear', 'input_major'])
+def test_cuda_skips_frozen_gradients(monkeypatch, rows, need_input, need_weight, weights_layout):
+    from fsdp_turbo.ops.grouped_matmul.grouped_matmul_eager import grouped_matmul_cuda
+    from fsdp_turbo.ops.registry import _BACKEND_REGISTRY
+
+    assert _BACKEND_REGISTRY['grouped_matmul']['eager']['cuda'] is grouped_matmul_cuda
+    calls = []
+
+    def grouped_mm(inputs, mat_b, *, offs):
+        calls.append(tuple(mat_b.shape))
+        return inputs @ mat_b[0]
+
+    monkeypatch.setattr(torch.nn.functional, 'grouped_mm', grouped_mm, raising=False)
+    inputs = torch.randn(rows, 2, requires_grad=need_input)
+    weight_shape = (1, 4, 2) if weights_layout == 'linear' else (1, 2, 4)
+    weights = torch.randn(*weight_shape, requires_grad=need_weight)
+    result = grouped_matmul_cuda(inputs, torch.tensor([rows]), weights, weights_layout)
+    saved_inputs, saved_weights, _ = result.grad_fn.saved_tensors
+    assert (saved_inputs is not None) == need_weight
+    assert (saved_weights is not None) == need_input
+    expected = inputs @ (weights[0].T if weights_layout == 'linear' else weights[0])
+    trainable = inputs if need_input else weights
+    torch.testing.assert_close(result, expected)
+    torch.testing.assert_close(
+        torch.autograd.grad(result.sum(), trainable), torch.autograd.grad(expected.sum(), trainable)
+    )
+    assert calls == ([(1, 2, 4)] + [(1, 4, 2)] * int(need_input) if rows else [])

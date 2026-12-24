@@ -34,6 +34,9 @@ def test_grouped_matmul_output_and_gradients(dtype, group_sizes, needs_input_gra
     splits = torch.tensor(group_sizes, dtype=torch.int64)
 
     output = grouped_matmul_eager(inputs, splits, weights)
+    saved_inputs, saved_weights = output.grad_fn.saved_tensors
+    assert (saved_inputs is not None) == needs_weight_grad
+    assert (saved_weights is not None) == needs_input_grad
     expected = _reference_grouped_matmul(reference_inputs, group_sizes, reference_weights)
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
     upstream = torch.randn(5, token_count, dtype=dtype).transpose(0, 1)

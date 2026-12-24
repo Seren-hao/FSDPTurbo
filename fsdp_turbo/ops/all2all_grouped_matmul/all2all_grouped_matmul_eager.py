@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import torch
+import torch.distributed.nn.functional as dist_nn
 
 from fsdp_turbo.ops.registry import register_op
 
@@ -66,8 +67,8 @@ def all2all_grouped_matmul_eager(
     recv_tensor = torch.empty(
         (total_recv,) + tuple(send_tensor.shape[1:]), dtype=send_tensor.dtype, device=send_tensor.device
     )
-    torch.distributed.all_to_all_single(
-        recv_tensor, send_tensor, recv_counts_per_rank, send_counts_per_rank, group=group
+    recv_tensor = dist_nn.all_to_all_single(
+        recv_tensor, send_tensor.contiguous(), recv_counts_per_rank, send_counts_per_rank, group=group
     )
 
     # Compute per-expert group_sizes for grouped matmul splitting
@@ -75,6 +76,8 @@ def all2all_grouped_matmul_eager(
     group_sizes = [sum(col) for col in zip(*group_list_chunk)]
 
     # Split received tensor into groups and perform matrix multiplication
+    blocks = recv_tensor.split(recv_counts)
+    recv_tensor = torch.cat([block for expert in range(num_cols) for block in blocks[expert::num_cols]])
     output_chunks = []
     start_idx = 0
     for i, size in enumerate(group_sizes):

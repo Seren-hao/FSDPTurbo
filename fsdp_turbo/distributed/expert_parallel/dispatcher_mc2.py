@@ -61,7 +61,11 @@ def mc2_experts_forward_fn(
     gate_up_weights, down_weights = weights
 
     send_counts, recv_counts, recv_totals, has_empty_source = dispatch_preprocess(
-        ep_group, top_k_index, num_global_experts, expert_module
+        ep_group,
+        top_k_index,
+        num_global_experts,
+        expert_module,
+        need_weight_grad=gate_up_weights.requires_grad or down_weights.requires_grad,
     )
     if has_empty_source:
         return all2all_experts_forward_fn(
@@ -130,8 +134,10 @@ def dispatch_preprocess(
     top_k_index: torch.Tensor,
     num_global_experts: int,
     expert_module: Optional[torch.nn.Module] = None,
-) -> tuple[list[int], list[int], torch.Tensor, bool]:
-    """Gather expert counts and return MC2 splits plus a rank-consistent empty-source flag."""
+    *,
+    need_weight_grad: bool = True,
+) -> tuple[list[int], list[int], torch.Tensor | None, bool]:
+    """Gather MC2 splits and an empty-source flag, omitting expert totals when both projections are frozen."""
     # Recompute reuses the forward-cached host splits, skipping the counting
     # op, the EP all-gather and the D2H syncs; all EP ranks skip symmetrically.
     cached_splits = pop_dispatch_splits(expert_module, MC2_DISPATCH_SPLIT_CACHE_ATTR)
@@ -158,7 +164,7 @@ def dispatch_preprocess(
     ].reshape(-1)
     # Device-side per-expert totals ([E_local]), elementwise equal to the
     # backward host sums; serves both wgrad GMMs as group_list.
-    recv_totals = recv_counts.reshape(ep_size, -1).sum(0).to(torch.int64)
+    recv_totals = recv_counts.reshape(ep_size, -1).sum(0).to(torch.int64) if need_weight_grad else None
     splits = (
         send_counts.to(torch.int64).tolist(),
         recv_counts.to(torch.int64).tolist(),

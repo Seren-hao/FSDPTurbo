@@ -44,18 +44,20 @@ class AllToAllGroupedMatmul(torch.autograd.Function):
             mm_weight=shared_weight,
             trans_gmm_weight=True,
             trans_mm_weight=shared_weight is not None,
-            permute_out_flag=True,
+            permute_out_flag=ctx.needs_input_grad[1],
         )
 
-        ctx.save_for_backward(weights, shared_inputs, shared_weight, permute_output)
+        ctx.save_for_backward(
+            weights if ctx.needs_input_grad[0] else None,
+            shared_inputs if ctx.needs_input_grad[6] else None,
+            shared_weight if ctx.needs_input_grad[5] else None,
+            permute_output if ctx.needs_input_grad[1] else None,
+        )
         ctx.hcomm = hcomm
         ctx.ep_world_size = ep_world_size
         ctx.send_counts = send_counts
         ctx.recv_counts = recv_counts
-        # Device-side per-expert totals ([E_local] int64, KB-sized): reused
-        # directly as the backward wgrad group_list, skipping the host rebuild
-        # and the pageable H2D sync.
-        ctx.group_list_device = group_list_device
+        ctx.group_list_device = group_list_device if ctx.needs_input_grad[1] else None
         return output, shared_output
 
     @staticmethod
@@ -67,35 +69,43 @@ class AllToAllGroupedMatmul(torch.autograd.Function):
         send_counts = ctx.send_counts
         recv_counts = ctx.recv_counts
 
-        if ctx.group_list_device is not None:
-            group_list = ctx.group_list_device
-        else:
-            num_cols = len(recv_counts) // ep_world_size
-            group_list_chunk = [recv_counts[i * num_cols : (i + 1) * num_cols] for i in range(ep_world_size)]
-            group_list = [sum(col) for col in zip(*group_list_chunk)]
-            group_list = torch.tensor(group_list, dtype=torch.int64, device=weights.device)
+        inputs_grad = shared_inputs_grad = None
+        if weights is not None:
+            inputs_grad, shared_inputs_grad = torch_npu.npu_gmm_alltoallv(
+                output_grad,
+                weights,
+                hcomm,
+                ep_world_size,
+                recv_counts,
+                send_counts,
+                mm_x=shared_output_grad if shared_weight is not None else None,
+                mm_weight=shared_weight,
+            )
+            if shared_weight is None:
+                shared_inputs_grad = None
+        elif shared_weight is not None:
+            shared_inputs_grad = shared_output_grad @ shared_weight
 
-        inputs_grad, shared_inputs_grad = torch_npu.npu_gmm_alltoallv(
-            output_grad,
-            weights,
-            hcomm,
-            ep_world_size,
-            recv_counts,
-            send_counts,
-            mm_x=shared_output_grad,
-            mm_weight=shared_weight,
-        )
+        weights_grad = None
+        if permute_output is not None:
+            if ctx.group_list_device is not None:
+                group_list = ctx.group_list_device
+            else:
+                num_cols = len(recv_counts) // ep_world_size
+                group_list_chunk = [recv_counts[i * num_cols : (i + 1) * num_cols] for i in range(ep_world_size)]
+                group_list = [sum(col) for col in zip(*group_list_chunk)]
+                group_list = torch.tensor(group_list, dtype=torch.int64, device=output_grad.device)
+            weights_grad = torch_npu.npu_grouped_matmul(
+                [output_grad.T],
+                [permute_output],
+                bias=None,
+                group_list=group_list,
+                split_item=3,
+                group_type=2,
+                group_list_type=1,
+            )[0]
 
-        weights_grad = torch_npu.npu_grouped_matmul(
-            [output_grad.T],
-            [permute_output],
-            bias=None,
-            group_list=group_list,
-            split_item=3,
-            group_type=2,
-            group_list_type=1,
-        )[0]
-        shared_weight_grad = None if shared_inputs is None else torch.matmul(shared_inputs.T, shared_output_grad)
+        shared_weight_grad = None if shared_inputs is None else torch.matmul(shared_output_grad.T, shared_inputs)
         return inputs_grad, weights_grad, None, None, None, shared_inputs_grad, shared_weight_grad, None
 
 

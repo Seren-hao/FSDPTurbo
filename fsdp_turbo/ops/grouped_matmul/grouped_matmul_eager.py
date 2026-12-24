@@ -31,7 +31,10 @@ class _GroupedMatmulCPU(torch.autograd.Function):
     def forward(ctx, inputs, m_split, weights):
         ctx.matmul_dtype = inputs.dtype
         ctx.group_list = [0] + torch.cumsum(m_split, dim=0).tolist()
-        ctx.save_for_backward(inputs, weights)
+        ctx.input_shape = inputs.shape
+        ctx.weight_shape = weights.shape
+        ctx.weight_dtype = weights.dtype
+        ctx.save_for_backward(inputs if ctx.needs_input_grad[2] else None, weights if ctx.needs_input_grad[0] else None)
         output = torch.zeros((inputs.size(0), weights.size(1)), dtype=inputs.dtype, device=inputs.device)
         for group_index in range(len(ctx.group_list) - 1):
             start_index = ctx.group_list[group_index]
@@ -47,8 +50,8 @@ class _GroupedMatmulCPU(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         inputs, weights = ctx.saved_tensors
-        grad_inputs = torch.zeros_like(inputs) if ctx.needs_input_grad[0] else None
-        grad_weights = torch.zeros_like(weights) if ctx.needs_input_grad[2] else None
+        grad_inputs = grad_output.new_zeros(ctx.input_shape) if weights is not None else None
+        grad_weights = grad_output.new_zeros(ctx.weight_shape, dtype=ctx.weight_dtype) if inputs is not None else None
         for group_index in range(len(ctx.group_list) - 1):
             start_index = ctx.group_list[group_index]
             end_index = ctx.group_list[group_index + 1]
@@ -124,7 +127,10 @@ class GroupedMatmulCUDA(torch.autograd.Function):
     ) -> torch.Tensor:
         # offs[i] marks the end of group i; the kernel requires int32 offsets.
         offs = torch.cumsum(m_split, dim=0).to(torch.int32)
-        ctx.save_for_backward(input_tensor, weights, offs)
+        ctx.weight_shape = weights.shape
+        ctx.save_for_backward(
+            input_tensor if ctx.needs_input_grad[1] else None, weights if ctx.needs_input_grad[0] else None, offs
+        )
         if input_tensor.shape[0] == 0:
             return input_tensor.new_empty((0, weights.shape[1]))
 
@@ -135,22 +141,27 @@ class GroupedMatmulCUDA(torch.autograd.Function):
         return output
 
     @staticmethod
-    def backward(ctx: FunctionCtx, grad_output: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, None]:
+    def backward(ctx: FunctionCtx, grad_output: torch.Tensor) -> tuple[torch.Tensor | None, torch.Tensor | None, None]:
         input_tensor, weights, offs = ctx.saved_tensors
+        grad_input = None
+        grad_weight = grad_output.new_zeros(ctx.weight_shape) if input_tensor is not None else None
         if grad_output.shape[0] == 0:
-            return torch.zeros_like(input_tensor), torch.zeros_like(weights), None
+            if weights is not None:
+                grad_input = grad_output.new_empty((0, weights.shape[2]))
+            return grad_input, grad_weight, None
         grad_output = grad_output.contiguous()
 
         # grad_input = grad_output @ weight  (per group) -> mat_b = [num_groups, N, K]
-        grad_input = _grouped_mm(grad_output, weights, offs)
+        if weights is not None:
+            grad_input = _grouped_mm(grad_output, weights, offs)
 
         # grad_weight = grad_output_g.T @ input_g (per group) -> [num_groups, N, K]
-        grad_weight = torch.zeros_like(weights)
-        start = 0
-        for group_index in range(weights.shape[0]):
-            end = offs[group_index].item()
-            grad_weight[group_index] = grad_output[start:end].T @ input_tensor[start:end]
-            start = end
+        if grad_weight is not None:
+            start = 0
+            for group_index in range(ctx.weight_shape[0]):
+                end = offs[group_index].item()
+                grad_weight[group_index] = grad_output[start:end].T @ input_tensor[start:end]
+                start = end
 
         return grad_input, grad_weight, None
 

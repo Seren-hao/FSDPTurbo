@@ -22,6 +22,7 @@ loudly instead of producing silently wrong gradients.
 """
 
 from contextlib import contextmanager
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -30,6 +31,7 @@ import torch.distributed as dist
 from fsdp_turbo.utils.device import get_accelerator_name, set_accelerator_compatible
 
 mc2_module = pytest.importorskip("fsdp_turbo.ops.all2all_grouped_matmul.all2all_grouped_matmul_ascendc")
+combine_module = pytest.importorskip("fsdp_turbo.ops.grouped_matmul_all2all.grouped_matmul_all2all_ascendc")
 torch_npu = mc2_module.torch_npu
 try:
     device = torch.device(get_accelerator_name())
@@ -52,9 +54,10 @@ def _npu_alltoallv_gmm_identity(
     inputs, weights, hcomm, ep_world_size, send_counts, recv_counts, mm_x=None, mm_weight=None, **kwargs
 ):
     """Grouped linear under identity routing: ``y_e = x_e @ W_e.T``."""
-    output = torch.cat([x @ w.t() for x, w in zip(_rows(inputs, recv_counts), weights)])
-    shared_output = None if mm_x is None else mm_x @ mm_weight
-    return output, shared_output, inputs  # permute_output: identity permutation
+    weights = weights.transpose(-1, -2) if kwargs.get("trans_gmm_weight") else weights
+    output = torch.cat([x @ w for x, w in zip(_rows(inputs, recv_counts), weights)])
+    shared_output = None if mm_x is None else mm_x @ (mm_weight.t() if kwargs.get("trans_mm_weight") else mm_weight)
+    return output, shared_output, inputs if kwargs["permute_out_flag"] else None
 
 
 def _npu_gmm_alltoallv_identity(
@@ -68,7 +71,9 @@ def _npu_gmm_alltoallv_identity(
     """
     weights = weights.transpose(-1, -2) if kwargs.get("trans_gmm_weight") else weights
     inputs_grad = torch.cat([dy @ w for dy, w in zip(_rows(output_grad, recv_counts), weights)])
-    shared_inputs_grad = None if mm_x is None else mm_x @ mm_weight.t()
+    shared_inputs_grad = (
+        None if mm_x is None else mm_x @ (mm_weight.t() if kwargs.get("trans_mm_weight") else mm_weight)
+    )
     return inputs_grad, shared_inputs_grad
 
 
@@ -118,13 +123,13 @@ def test_expert_backward_matches_analytic_gradients(monkeypatch):
 
 def test_shared_expert_backward_matches_analytic_gradients(monkeypatch):
     """With a shared expert the shared path must additionally produce the
-    gradients of ``shared_inputs @ shared_weight`` on both operands.
+    gradients of ``shared_inputs @ shared_weight.T`` on both operands.
     """
     torch.manual_seed(0)
     inputs = torch.randn(T, K, device=device, dtype=torch.bfloat16, requires_grad=True)
     weights = torch.randn(E, N, K, device=device, dtype=torch.bfloat16, requires_grad=True)
     shared_inputs = torch.randn(T, K, device=device, dtype=torch.bfloat16, requires_grad=True)
-    shared_weight = torch.randn(K, N, device=device, dtype=torch.bfloat16, requires_grad=True)
+    shared_weight = torch.randn(N, K, device=device, dtype=torch.bfloat16, requires_grad=True)
     output_mask = torch.randn(T, N, device=device, dtype=torch.bfloat16)
     shared_mask = torch.randn(T, N, device=device, dtype=torch.bfloat16)
 
@@ -138,9 +143,46 @@ def test_shared_expert_backward_matches_analytic_gradients(monkeypatch):
 
     expected_dx = torch.cat([m @ w for m, w in zip(_rows(output_mask, COUNTS), weights)])
     expected_dw = torch.stack([m.t() @ x for m, x in zip(_rows(output_mask, COUNTS), _rows(inputs, COUNTS))])
-    expected_shared_dx = (shared_mask @ shared_weight.t()).float()
-    expected_shared_dw = (shared_inputs.t() @ shared_mask).float()
+    expected_shared_dx = (shared_mask @ shared_weight).float()
+    expected_shared_dw = (shared_mask.t() @ shared_inputs).float()
     assert torch.allclose(inputs.grad.float(), expected_dx.float(), rtol=2e-2, atol=2e-2)
     assert torch.allclose(weights.grad.float(), expected_dw.float(), rtol=2e-2, atol=2e-2)
     assert torch.allclose(shared_inputs.grad.float(), expected_shared_dx, rtol=2e-2, atol=2e-2)
     assert torch.allclose(shared_weight.grad.float(), expected_shared_dw, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("function", [mc2_module.AllToAllGroupedMatmul, combine_module.GroupedMatmulAllToAll])
+@pytest.mark.parametrize("need_input,need_weight", [(True, False), (False, True)])
+@pytest.mark.parametrize("need_shared_input,need_shared_weight", [(True, False), (False, True)])
+def test_frozen_experts_skip_gradients(
+    monkeypatch, function, need_input, need_weight, need_shared_input, need_shared_weight
+):
+    torch.manual_seed(7)
+    inputs = torch.randn(T, K, device=device, dtype=torch.bfloat16, requires_grad=need_input)
+    weights = torch.randn(E, N, K, device=device, dtype=torch.bfloat16, requires_grad=need_weight)
+    shared_inputs = torch.randn(T, K, device=device, dtype=torch.bfloat16, requires_grad=need_shared_input)
+    shared_weight = torch.randn(N, K, device=device, dtype=torch.bfloat16, requires_grad=need_shared_weight)
+    output_mask = torch.randn(T, N, device=device, dtype=torch.bfloat16)
+    shared_mask = torch.randn_like(output_mask)
+
+    dispatch = Mock(side_effect=_npu_alltoallv_gmm_identity)
+    combine = Mock(side_effect=_npu_gmm_alltoallv_identity)
+    wgrad = Mock(wraps=torch_npu.npu_grouped_matmul)
+    monkeypatch.setattr(torch_npu, "npu_alltoallv_gmm", dispatch)
+    monkeypatch.setattr(torch_npu, "npu_gmm_alltoallv", combine)
+    monkeypatch.setattr(torch_npu, "npu_grouped_matmul", wgrad)
+    with _single_rank_hccl_group() as group:
+        output, shared_output = function.apply(inputs, weights, group, COUNTS, COUNTS, shared_inputs, shared_weight)
+        ((output * output_mask).sum() + (shared_output * shared_mask).sum()).backward()
+
+    inverse = combine if function is mc2_module.AllToAllGroupedMatmul else dispatch
+    assert inverse.call_count == int(need_input or (function is combine_module.GroupedMatmulAllToAll and need_weight))
+    if dispatch.called:
+        assert dispatch.call_args.kwargs["permute_out_flag"] == need_weight
+    assert wgrad.call_count == int(need_weight)
+    expected = torch.cat([chunk @ weight.t() for chunk, weight in zip(_rows(inputs, COUNTS), weights)])
+    expected_shared = shared_inputs @ shared_weight.t()
+    trainable = [tensor for tensor in (inputs, weights, shared_inputs, shared_weight) if tensor.requires_grad]
+    gradients = torch.autograd.grad((expected * output_mask).sum() + (expected_shared * shared_mask).sum(), trainable)
+    for tensor, grad in zip(trainable, gradients):
+        torch.testing.assert_close(tensor.grad, grad, rtol=2e-2, atol=2e-2)

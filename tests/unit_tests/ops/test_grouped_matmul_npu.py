@@ -168,6 +168,29 @@ def test_four_dim_legacy_layout_is_supported():
     assert dw.shape == w_4d.shape
 
 
+@pytest.mark.parametrize("need_input,need_weight", [(True, False), (False, True)])
+@pytest.mark.parametrize("weights_layout", ["linear", "input_major"])
+@pytest.mark.parametrize("legacy_shape", [False, True])
+def test_only_requested_gradients(need_input, need_weight, weights_layout, legacy_shape):
+    inputs = torch.randn(5, 4, requires_grad=need_input)
+    counts = torch.tensor([2, 0, 3])
+    shape = (3, 6, 4) if weights_layout == "linear" else (3, 4, 6)
+    weights = torch.randn((3, 1, *shape[1:]) if legacy_shape else shape, requires_grad=need_weight)
+    expected = grouped_matmul_eager(inputs, counts, weights.reshape(shape), weights_layout=weights_layout)
+    fake = _FakeNpuGroupedMatmul()
+    with mock.patch.object(gm, "torch_npu", types.SimpleNamespace(npu_grouped_matmul=fake)):
+        output = gm.grouped_matmul_ascendc(inputs, counts, weights, weights_layout)
+        saved_inputs, saved_weights = output.grad_fn.saved_tensors
+        assert (saved_inputs is not None) == need_weight
+        assert (saved_weights is not None) == need_input
+        trainable = inputs if need_input else weights
+        upstream = torch.randn_like(output)
+        actual_grad = torch.autograd.grad(output, trainable, upstream)
+    torch.testing.assert_close(output, expected)
+    torch.testing.assert_close(actual_grad, torch.autograd.grad(expected, trainable, upstream))
+    assert [call["group_type"] for call in fake.calls] == [0, 0 if need_input else 2]
+
+
 def test_invalid_weights_layout_is_rejected():
     with pytest.raises(ValueError, match="weights_layout"):
         grouped_matmul(

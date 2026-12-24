@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import torch
+import torch.distributed.nn.functional as dist_nn
 
 from fsdp_turbo.ops.registry import register_op
 
@@ -81,15 +82,16 @@ def grouped_matmul_all2all_eager(
     gmm_output = torch.cat(output_chunks, dim=0)
 
     # Perform all-to-all communication
-    send_tensor = gmm_output
+    blocks = gmm_output.split([count for column in zip(*group_list_chunk) for count in column])
+    send_tensor = torch.cat([block for rank in range(world_size) for block in blocks[rank::world_size]])
     total_recv = sum(recv_counts_per_rank)
     recv_tensor = torch.empty(
         (total_recv,) + tuple(send_tensor.shape[1:]), dtype=send_tensor.dtype, device=send_tensor.device
     )
 
     # Perform all-to-all
-    torch.distributed.all_to_all_single(
-        recv_tensor, send_tensor, recv_counts_per_rank, send_counts_per_rank, group=group
+    recv_tensor = dist_nn.all_to_all_single(
+        recv_tensor, send_tensor.contiguous(), recv_counts_per_rank, send_counts_per_rank, group=group
     )
 
     output = recv_tensor
