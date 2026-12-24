@@ -21,6 +21,8 @@ from torch.optim import AdamW
 from fsdp_turbo.utils.log import print_rank
 from fsdp_turbo.utils.str_match import module_name_match
 
+from .state_buffers import _StateBuffers
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
     from torch.utils.hooks import RemovableHandle
@@ -84,6 +86,7 @@ class SwapOptimizerOperate:
         prefetch_budget_ratio=0.7,
         prefetch_batches=8,
         backend=None,
+        reuse_state_buffers: bool = False,
     ):
         if SwapOptimizerOperate.swap_to_device_stream is None:
             SwapOptimizerOperate.swap_to_device_stream = torch.accelerator.Stream()
@@ -113,6 +116,9 @@ class SwapOptimizerOperate:
             self.state_keys = state_keys
 
         self._backend = backend
+        if reuse_state_buffers and backend is not None:
+            raise ValueError("Reusable state buffers require the local CPU backend")
+        self._state_buffers = _StateBuffers() if reuse_state_buffers else None
         if self._backend is not None:
             self._backend.set_streams(self.swap_to_device_stream, self.swap_to_host_stream)
 
@@ -263,6 +269,9 @@ class SwapOptimizerOperate:
     def get_swap_numel_from_unused_memory(self):
         used_memory = self._memory_allocated()
         unused_memory = self.total_memory - used_memory
+        if self._state_buffers is not None:
+            # The allocator counts both slots as used, but the next step can reuse them.
+            unused_memory += self._state_buffers.allocated_bytes
 
         divisor = self.byte_param * (len(self.swap_state_keys) + self._extra_state_slots)
         swap_numel = unused_memory * self.mem_fraction_static // divisor
@@ -301,7 +310,9 @@ class SwapOptimizerOperate:
                     # The backend restores the device storage before the batch load.
                     remote_pairs.append((param, key, dev))
                 else:
-                    dev.storage().resize_(src.numel())
+                    # With reusable slots, bind() assigns storage once the full batch is known.
+                    if self._state_buffers is None:
+                        dev.storage().resize_(src.numel())
                     state_copies.append((dev, src))
 
             # cpu_offload: prefetch param into a device buffer
@@ -313,6 +324,8 @@ class SwapOptimizerOperate:
                 param_copies.append((self.param_to_device_buffer[param], _local(param)))
         if remote_pairs:
             self._backend.load_states(remote_pairs)
+        elif self._state_buffers is not None:
+            self._state_buffers.bind(state_copies, self.swap_to_device_stream)
         self._batch_copy(state_copies)
         self._batch_copy(param_copies)
         return len(remote_pairs) + len(state_copies) + len(param_copies)
@@ -366,6 +379,9 @@ class SwapOptimizerOperate:
         sub-batches, each with its own event, so step() waits only what its
         chunk needs. A drain gate orders the first H2D after the trigger point.
         """
+        if self._state_buffers is not None:
+            # Backward prefetch can queue more than two batches before step() releases a slot.
+            raise ValueError("Reusable state buffers do not support backward state prefetch")
         if self._states_prefetch_fired:
             return
         self._states_prefetch_fired = True
@@ -532,8 +548,10 @@ class SwapOptimizerOperate:
                 maximize=group['maximize'],
             )
 
-    def close(self):
-        """Release the remote backend (leave the remote pool) when no longer used."""
+    def close(self) -> None:
+        """Release reusable state buffers or the remote offload backend."""
+        if self._state_buffers is not None:
+            self._state_buffers.close()
         if self._backend is not None:
             self._drain_offloads()
             self._prev_step_d2h_event = None
@@ -576,6 +594,7 @@ class AdamWSwap(AdamW, SwapOptimizerOperate):
         resident_states_ratio: float = 0.0,
         prefetch_budget_ratio: float = 0.7,
         prefetch_batches: int = 8,
+        reuse_state_buffers: bool = False,
     ):
         """
         AdamWSwap swaps optimizer states to host memory to reduce peak device memory usage.
@@ -597,6 +616,8 @@ class AdamWSwap(AdamW, SwapOptimizerOperate):
                 point used for prefetch; the rest is left to later backward allocations, default 0.7.
             prefetch_batches(int): Number of ordered sub-batches the backward prefetch is split
                 into, default 8.
+            reuse_state_buffers(bool): Reuse two persistent state slots on the local CPU
+                backend. Incompatible with backward state prefetch; disabled by default.
             Other parameters: Refer to torch.optim.AdamW.
 
         Example:
@@ -627,10 +648,12 @@ class AdamWSwap(AdamW, SwapOptimizerOperate):
             prefetch_budget_ratio=prefetch_budget_ratio,
             prefetch_batches=prefetch_batches,
             backend=backend,
+            reuse_state_buffers=reuse_state_buffers,
         )
 
     @torch.no_grad()
-    def step(self, closure=None):
+    def step(self, closure: Optional["Callable[[], Tensor]"] = None) -> Optional[Tensor]:
+        """Update parameters; reusable slots remain event-ordered across steps."""
         loss = None
         if closure is not None:
             with torch.enable_grad():
@@ -663,6 +686,12 @@ class AdamWSwap(AdamW, SwapOptimizerOperate):
         # Ping-pong double buffering: two adjacent chunks of states are resident at once
         budget = min(self.chunk_numel, max(self.swap_numel // 2, 1))
         chunks = self._chunk_by_numel(self._swap_order, budget)
+        if self._state_buffers is not None:
+            budget_bytes = self.swap_numel * self.byte_param * len(self.swap_state_keys)
+            # Capture the compute stream before switching to H2D for slot allocation.
+            consumer_streams = (torch.accelerator.current_stream(), self.swap_to_host_stream)
+            with torch.accelerator.stream(self.swap_to_device_stream):
+                self._state_buffers.prepare(chunks, self.param_to_cpu_states_map, budget_bytes, consumer_streams)
 
         chunk_events = []
         if chunks:
@@ -760,9 +789,13 @@ class AdamWSwap(AdamW, SwapOptimizerOperate):
                                 state_copies.append((_local(cpu_state[key]), dev_local))
                                 dev_tensors.append(dev_local)
                         self._batch_copy(state_copies)
-                        for dev_local in dev_tensors:
-                            dev_local.record_stream(self.swap_to_host_stream)
-                            dev_local.storage().resize_(0)
+                        if self._state_buffers is not None and dev_tensors:
+                            # Detach the views now. The next H2D into this slot must wait for its D2H event.
+                            self._state_buffers.release(dev_tensors, self.swap_to_host_stream.record_event())
+                        else:
+                            for dev_local in dev_tensors:
+                                dev_local.record_stream(self.swap_to_host_stream)
+                                dev_local.storage().resize_(0)
                 # param D2H stays blocking (pageable host memory: non_blocking still synchronizes)
                 for param, param_local, param_was_cpu in updated:
                     if param_was_cpu:

@@ -261,6 +261,7 @@ def _create_legacy_optimizer(
             "state_keys": config.state_keys,
             "param_prefetch": config.param_prefetch,
             "chunk_numel": config.swap_chunk_numel,
+            "reuse_state_buffers": config.reuse_state_buffers,
             "resident_states_ratio": config.resident_states_ratio,
             "prefetch_budget_ratio": config.swap_prefetch_budget_ratio,
             "prefetch_batches": config.swap_prefetch_batches,

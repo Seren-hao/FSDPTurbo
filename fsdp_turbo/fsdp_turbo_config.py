@@ -230,6 +230,7 @@ class OptimizerConfig:
     # Swap optimizer (AdamWSwap) only: chunk budget cap in numel; effective
     # budget is min(swap_chunk_numel, swap_numel // 2) under ping-pong. Default 4M.
     swap_chunk_numel: Optional[int] = None
+    reuse_state_buffers: bool = False
     # Swap optimizer (AdamWSwap) only: smallest params (ascending numel) keep
     # their states permanently on device; 0 disables.
     resident_states_ratio: Optional[float] = None
@@ -782,6 +783,12 @@ class FSDPTurboConfig:
         ):
             raise ValueError("optimizer.swap_chunk_numel must be a positive integer when provided.")
         pattern = self.optimizer.prefetch_states_at_backward
+        if not isinstance(self.optimizer.reuse_state_buffers, bool):
+            raise ValueError("optimizer.reuse_state_buffers must be a boolean.")
+        if self.optimizer.reuse_state_buffers and (
+            self.optimizer.optimizer_type != "AdamWSwap" or self.optimizer.backend != "local" or pattern is not None
+        ):
+            raise ValueError("optimizer.reuse_state_buffers requires local AdamWSwap without backward state prefetch.")
         if pattern is not None and (not isinstance(pattern, str) or not pattern.strip()):
             raise ValueError("optimizer.prefetch_states_at_backward must be a non-empty string when provided.")
         ratio = self.optimizer.resident_states_ratio
