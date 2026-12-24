@@ -593,7 +593,7 @@ class Glm54Indexer(hf.GlmLoopIndexer):
         ):
             cos_half = cos[0, :, :32]
             sin_half = sin[0, :, :32]
-            if self.n_heads == 64:
+            if self.n_heads == 32:
                 query_index = fused_idx_rope_hadamard(query, cos_half, sin_half)
                 key_index = hadamard_fn(idx_partial_rope(key, cos_half, sin_half).squeeze(2)).unsqueeze(2)
             else:
