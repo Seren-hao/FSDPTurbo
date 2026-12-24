@@ -59,12 +59,9 @@ from fsdp_turbo.ops.grouped_matmul import grouped_matmul
 from fsdp_turbo.ops.moe import clamp_swiglu, permute, swiglu, unpermute
 from fsdp_turbo.ops.einsum import einsum
 from fsdp_turbo.models.glm.glm54.glm54_ops import (
-    HAS_TORCH_NPU,
     HAS_TRITON,
     dual_swiglu,
     fused_bf16_to_fp32_linear,
-    fused_dual_linear,
-    fused_gate_up_swiglu,
     fused_idx_rope_hadamard,
     idx_partial_rope,
     split_partial_rope_bsnd,
@@ -284,26 +281,11 @@ class Glm54VisionModel(hf.GlmLoopVisionModel):
 
 
 class Glm54MLP(hf.GlmLoopMLP):
-    """Dense/shared MLP with fused SwiGLU and optional gate+up fusion on NPU."""
-
-    def _can_fuse_gate_up(self, x: torch.Tensor) -> bool:
-        return (
-            HAS_TORCH_NPU
-            and x.dtype == torch.bfloat16
-            and x.device.type != "cpu"
-            and self.gate_proj.bias is None
-            and self.up_proj.bias is None
-            and not isinstance(self.gate_proj.weight, DTensor)
-            and not isinstance(self.up_proj.weight, DTensor)
-            and self.gate_proj.weight.dtype == torch.bfloat16
-            and self.up_proj.weight.dtype == torch.bfloat16
-        )
+    """Dense/shared MLP with fused Triton dual-input SwiGLU on NPU."""
 
     def input_projections(self, x: torch.Tensor):
         if x.device.type == "cpu":
             return (self.gate_proj(x), self.up_proj(x), 0)
-        if self._can_fuse_gate_up(x):
-            return (fused_gate_up_swiglu(x, self.gate_proj.weight, self.up_proj.weight), None, 3)
         if HAS_TRITON and x.dtype == torch.bfloat16:
             return (self.gate_proj(x), self.up_proj(x), 2)
         return (torch.cat((self.gate_proj(x), self.up_proj(x)), dim=-1), None, 1)
@@ -314,15 +296,11 @@ class Glm54MLP(hf.GlmLoopMLP):
             return self.down_proj(self.act_fn(first) * second)
         if mode == 2:
             return self.down_proj(dual_swiglu(first, second))
-        if mode == 3:
-            return self.down_proj(first)
         return self.down_proj(swiglu(first, dim=-1, fused=True))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if x.device.type == "cpu":
             return super().forward(x)
-        if self._can_fuse_gate_up(x):
-            return self.down_proj(fused_gate_up_swiglu(x, self.gate_proj.weight, self.up_proj.weight))
         if HAS_TRITON and x.dtype == torch.bfloat16:
             return self.down_proj(dual_swiglu(self.gate_proj(x), self.up_proj(x)))
         merged = torch.cat((self.gate_proj(x), self.up_proj(x)), dim=-1)
@@ -715,26 +693,11 @@ class Glm54Attention(hf.GlmLoopAttention):
             )
         batch, sequence = hidden_states.shape[:-1]
         cos, sin = position_embeddings
-        if (
-            hidden_states.dtype == torch.bfloat16
-            and hidden_states.device.type != "cpu"
-            and self.q_a_proj.bias is None
-            and self.kv_a_proj_with_mqa.bias is None
-            and not isinstance(self.q_a_proj.weight, DTensor)
-            and not isinstance(self.kv_a_proj_with_mqa.weight, DTensor)
-            and self.q_a_proj.weight.dtype == torch.bfloat16
-            and self.kv_a_proj_with_mqa.weight.dtype == torch.bfloat16
-        ):
-            qa_out, kva_out = fused_dual_linear(hidden_states, self.q_a_proj.weight, self.kv_a_proj_with_mqa.weight)
-            query_residual = self.q_a_layernorm(qa_out)
-            query_bsnd = self.q_b_proj(query_residual).view(batch, sequence, -1, self.qk_head_dim)
-            latent, key_rope_raw = kva_out.split([self.kv_lora_rank, self.qk_rope_head_dim], -1)
-        else:
-            query_residual = self.q_a_layernorm(self.q_a_proj(hidden_states))
-            query_bsnd = self.q_b_proj(query_residual).view(batch, sequence, -1, self.qk_head_dim)
-            latent, key_rope_raw = self.kv_a_proj_with_mqa(hidden_states).split(
-                [self.kv_lora_rank, self.qk_rope_head_dim], -1
-            )
+        query_residual = self.q_a_layernorm(self.q_a_proj(hidden_states))
+        query_bsnd = self.q_b_proj(query_residual).view(batch, sequence, -1, self.qk_head_dim)
+        latent, key_rope_raw = self.kv_a_proj_with_mqa(hidden_states).split(
+            [self.kv_lora_rank, self.qk_rope_head_dim], -1
+        )
         latent = self.kv_a_layernorm(latent)
         key_rope_bsnd = key_rope_raw.view(batch, sequence, 1, self.qk_rope_head_dim)
 
@@ -928,26 +891,11 @@ class Glm54Attention(hf.GlmLoopAttention):
         if batch != 1:
             raise ValueError(f"Glm54Attention TND forward requires batch size 1, got {batch}.")
         cos, sin = position_embeddings
-        if (
-            hidden_states.dtype == torch.bfloat16
-            and hidden_states.device.type != "cpu"
-            and self.q_a_proj.bias is None
-            and self.kv_a_proj_with_mqa.bias is None
-            and not isinstance(self.q_a_proj.weight, DTensor)
-            and not isinstance(self.kv_a_proj_with_mqa.weight, DTensor)
-            and self.q_a_proj.weight.dtype == torch.bfloat16
-            and self.kv_a_proj_with_mqa.weight.dtype == torch.bfloat16
-        ):
-            qa_out, kva_out = fused_dual_linear(hidden_states, self.q_a_proj.weight, self.kv_a_proj_with_mqa.weight)
-            query_residual = self.q_a_layernorm(qa_out)
-            query_bsnd = self.q_b_proj(query_residual).view(1, sequence, -1, self.qk_head_dim)
-            latent, key_rope_raw = kva_out.split([self.kv_lora_rank, self.qk_rope_head_dim], -1)
-        else:
-            query_residual = self.q_a_layernorm(self.q_a_proj(hidden_states))
-            query_bsnd = self.q_b_proj(query_residual).view(1, sequence, -1, self.qk_head_dim)
-            latent, key_rope_raw = self.kv_a_proj_with_mqa(hidden_states).split(
-                [self.kv_lora_rank, self.qk_rope_head_dim], -1
-            )
+        query_residual = self.q_a_layernorm(self.q_a_proj(hidden_states))
+        query_bsnd = self.q_b_proj(query_residual).view(1, sequence, -1, self.qk_head_dim)
+        latent, key_rope_raw = self.kv_a_proj_with_mqa(hidden_states).split(
+            [self.kv_lora_rank, self.qk_rope_head_dim], -1
+        )
         latent = self.kv_a_layernorm(latent)
         key_rope_bsnd = key_rope_raw.view(1, sequence, 1, self.qk_rope_head_dim)
 

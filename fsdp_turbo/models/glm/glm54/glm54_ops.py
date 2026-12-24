@@ -2,7 +2,6 @@
 """GLM54 dedicated NPU/Triton fused operators."""
 
 import torch
-import torch.nn.functional as F
 
 try:
     import triton
@@ -21,13 +20,6 @@ except ImportError:
 
     def _triton_jit(fn):
         return fn
-
-try:
-    import torch_npu
-except ImportError:
-    torch_npu = None
-
-HAS_TORCH_NPU = torch_npu is not None
 
 
 # ==============================================================================
@@ -384,59 +376,7 @@ def fused_bf16_to_fp32_linear(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
 
 
 # ==============================================================================
-# 5. Fused Dual Linear (Q_A + KV_A) & Fused Gate+Up+SwiGLU
-# ==============================================================================
-class _FusedDualLinear(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor):
-        n1 = w1.shape[0]
-        w_cat = torch.cat((w1, w2), dim=0)
-        y = F.linear(x, w_cat)
-        ctx.save_for_backward(x, w_cat)
-        ctx.n1 = n1
-        return y[..., :n1], y[..., n1:]
-
-    @staticmethod
-    def backward(ctx, gy1: torch.Tensor, gy2: torch.Tensor):
-        x, w_cat = ctx.saved_tensors
-        n1 = ctx.n1
-        gy = torch.cat((gy1, gy2), dim=-1)
-        dx = torch.matmul(gy, w_cat)
-        dw_cat = torch.matmul(gy.reshape(-1, gy.shape[-1]).t(), x.reshape(-1, x.shape[-1]))
-        return dx, dw_cat[:n1].contiguous(), dw_cat[n1:].contiguous()
-
-
-class _FusedGateUpSwiGLU(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x: torch.Tensor, wg: torch.Tensor, wu: torch.Tensor):
-        n = wg.shape[0]
-        w_cat = torch.cat((wg, wu), dim=0)
-        gu = F.linear(x, w_cat)
-        out = torch_npu.npu_swiglu(gu, dim=-1)
-        ctx.save_for_backward(x, w_cat, gu)
-        ctx.n = n
-        return out
-
-    @staticmethod
-    def backward(ctx, grad_out: torch.Tensor):
-        x, w_cat, gu = ctx.saved_tensors
-        n = ctx.n
-        d_gu = torch_npu.npu_swiglu_backward(grad_out, gu, dim=-1)
-        dx = torch.matmul(d_gu, w_cat)
-        dw_cat = torch.matmul(d_gu.reshape(-1, d_gu.shape[-1]).t(), x.reshape(-1, x.shape[-1]))
-        return dx, dw_cat[:n].contiguous(), dw_cat[n:].contiguous()
-
-
-def fused_dual_linear(x: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor):
-    return _FusedDualLinear.apply(x, w1, w2)
-
-
-def fused_gate_up_swiglu(x: torch.Tensor, wg: torch.Tensor, wu: torch.Tensor) -> torch.Tensor:
-    return _FusedGateUpSwiGLU.apply(x, wg, wu)
-
-
-# ==============================================================================
-# 6. Bit-Exact Single-Kernel Fused IdxPartialRoPE + Hadamard128
+# 5. Bit-Exact Single-Kernel Fused IdxPartialRoPE + Hadamard128
 # ==============================================================================
 _HADAMARD_128_CACHE = {}
 
