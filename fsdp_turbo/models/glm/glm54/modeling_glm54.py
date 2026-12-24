@@ -13,6 +13,7 @@
 # limitations under the License.
 """Subclass the supplied GLM54 model with Turbo fused operators and Expert Parallelism."""
 
+import os
 from dataclasses import dataclass
 from functools import lru_cache, partial
 
@@ -57,7 +58,15 @@ from fsdp_turbo.ops.glm_indexer import (
 from fsdp_turbo.ops.grouped_matmul import grouped_matmul
 from fsdp_turbo.ops.moe import clamp_swiglu, permute, swiglu, unpermute
 from fsdp_turbo.ops.einsum import einsum
-from fsdp_turbo.ops.npu.glm54_ops import split_partial_rope_bsnd
+from fsdp_turbo.models.glm.glm54.glm54_ops import (
+    dual_swiglu,
+    fused_bf16_to_fp32_linear,
+    fused_dual_linear,
+    fused_gate_up_swiglu,
+    fused_idx_rope_hadamard,
+    idx_partial_rope,
+    split_partial_rope_bsnd,
+)
 from fsdp_turbo.ops.rms_norm import rms_norm
 from fsdp_turbo.ops.rope import partial_rope, rope
 from fsdp_turbo.ops.flash_attention import flash_attention
@@ -273,11 +282,46 @@ class Glm54VisionModel(hf.GlmLoopVisionModel):
 
 
 class Glm54MLP(hf.GlmLoopMLP):
-    """Dense/shared MLP with fused SwiGLU on NPU."""
+    """Dense/shared MLP with fused SwiGLU and optional gate+up fusion on NPU."""
+
+    def _can_fuse_gate_up(self, x: torch.Tensor) -> bool:
+        return (
+            x.dtype == torch.bfloat16
+            and x.device.type != "cpu"
+            and self.gate_proj.bias is None
+            and self.up_proj.bias is None
+            and not isinstance(self.gate_proj.weight, DTensor)
+            and not isinstance(self.up_proj.weight, DTensor)
+            and self.gate_proj.weight.dtype == torch.bfloat16
+            and self.up_proj.weight.dtype == torch.bfloat16
+        )
+
+    def input_projections(self, x: torch.Tensor):
+        if x.device.type == "cpu":
+            return (self.gate_proj(x), self.up_proj(x), 0)
+        if self._can_fuse_gate_up(x):
+            return (fused_gate_up_swiglu(x, self.gate_proj.weight, self.up_proj.weight), None, 3)
+        if x.dtype == torch.bfloat16:
+            return (self.gate_proj(x), self.up_proj(x), 2)
+        return (torch.cat((self.gate_proj(x), self.up_proj(x)), dim=-1), None, 1)
+
+    def output_projection(self, proj) -> torch.Tensor:
+        first, second, mode = proj
+        if mode == 0:
+            return self.down_proj(self.act_fn(first) * second)
+        if mode == 2:
+            return self.down_proj(dual_swiglu(first, second))
+        if mode == 3:
+            return self.down_proj(first)
+        return self.down_proj(swiglu(first, dim=-1, fused=True))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if x.device.type == "cpu":
             return super().forward(x)
+        if self._can_fuse_gate_up(x):
+            return self.down_proj(fused_gate_up_swiglu(x, self.gate_proj.weight, self.up_proj.weight))
+        if x.dtype == torch.bfloat16:
+            return self.down_proj(dual_swiglu(self.gate_proj(x), self.up_proj(x)))
         merged = torch.cat((self.gate_proj(x), self.up_proj(x)), dim=-1)
         return self.down_proj(swiglu(merged, dim=-1, fused=True))
 
@@ -483,21 +527,59 @@ class Glm54MoE(hf.GlmLoopMoE):
             config=config, intermediate_size=config.moe_intermediate_size * config.n_shared_experts
         )
 
+    def _run_gate(self, hidden_states: torch.Tensor):
+        if (
+            self.gate.router_dtype == "float32"
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.device.type != "cpu"
+        ):
+            w = self.gate.weight
+            if not isinstance(w, DTensor):
+                flat_h = hidden_states.reshape(-1, self.gate.hidden_dim)
+                if flat_h.shape[0] % 64 == 0 and flat_h.shape[1] % 256 == 0 and w.shape[0] in (16, 32, 64):
+                    w_f32 = w if w.dtype == torch.float32 else w.float()
+                    router_logits = fused_bf16_to_fp32_linear(flat_h, w_f32)
+                    scores = router_logits.sigmoid()
+                    topk_indices = (
+                        (scores + self.gate.e_score_correction_bias)
+                        .topk(self.gate.top_k, dim=-1, sorted=False)
+                        .indices
+                    )
+                    topk_weights = scores.gather(1, topk_indices)
+                    topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-20)
+                    return router_logits, (topk_weights * self.gate.routed_scaling_factor).float(), topk_indices
+        return self.gate(hidden_states)
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         residuals = hidden_states
         orig_shape = hidden_states.shape
-        _, topk_weights, topk_indices = self.gate(hidden_states)
+        _, topk_weights, topk_indices = self._run_gate(hidden_states)
         flat = hidden_states.view(-1, hidden_states.shape[-1])
         if isinstance(getattr(self.experts.forward, "__func__", None), partial):
+            shared_proj = None
             shared_output = None
 
-            def _compute_shared() -> None:
-                nonlocal shared_output
-                shared_output = self.shared_experts(residuals)
+            def _project_shared() -> None:
+                nonlocal shared_proj
+                shared_proj = self.shared_experts.input_projections(residuals)
 
-            routed = self.experts(flat, topk_indices, topk_weights, dispatch_overlap=_compute_shared).view(*orig_shape)
+            def _finish_shared() -> None:
+                nonlocal shared_proj, shared_output
+                if shared_proj is None:
+                    shared_output = self.shared_experts(residuals)
+                else:
+                    shared_output = self.shared_experts.output_projection(shared_proj)
+                    shared_proj = None
+
+            routed = self.experts(
+                flat,
+                topk_indices,
+                topk_weights,
+                dispatch_overlap=_project_shared,
+                combine_overlap=_finish_shared,
+            ).view(*orig_shape)
             if shared_output is None:
-                shared_output = self.shared_experts(residuals)
+                _finish_shared()
             return routed + shared_output
         routed = self.experts(flat, topk_indices, topk_weights).view(*orig_shape)
         return routed + self.shared_experts(residuals)
@@ -517,24 +599,56 @@ class Glm54Indexer(hf.GlmLoopIndexer):
         cos, sin = position_embeddings
         query = self.wq_b(query_residual).view(batch, sequence, self.n_heads, self.head_dim)
         key = self.k_norm(self.wk(hidden_states)).unsqueeze(2)
-        query_rope, query_nope = query.split([self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], -1)
-        key_rope, key_nope = key.split([self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], -1)
         on_cpu = hidden_states.device.type == "cpu"
-        if not on_cpu:
-            # HF apply_rotary_pos_emb_interleave outputs half-split [even_rot, odd_rot];
-            # preserve this exact channel layout before the permutation-sensitive Hadamard transform.
-            cos_half = cos[..., : cos.shape[-1] // 2].unsqueeze(2)
-            sin_half = sin[..., : sin.shape[-1] // 2].unsqueeze(2)
-            query_rope = torch.cat((query_rope[..., ::2], query_rope[..., 1::2]), dim=-1)
-            key_rope = torch.cat((key_rope[..., ::2], key_rope[..., 1::2]), dim=-1)
-            query_rope = rope(query_rope, cos_half, sin_half, interleaved=False)
-            key_rope = rope(key_rope, cos_half, sin_half, interleaved=False)
-        else:
-            query_rope, key_rope = hf.apply_rotary_pos_emb_interleave(query_rope, key_rope, cos, sin, unsqueeze_dim=2)
         hadamard_fn = hf.normalized_hadamard if on_cpu else _fused_hadamard
-        query_index = hadamard_fn(torch.cat((query_rope, query_nope), -1))
-        key_index = hadamard_fn(torch.cat((key_rope, key_nope), -1).squeeze(2)).unsqueeze(2)
-        weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype))
+        if (
+            not on_cpu
+            and batch == 1
+            and self.head_dim == 128
+            and self.qk_rope_head_dim == 64
+            and query.dtype == torch.bfloat16
+        ):
+            cos_half = cos[0, :, :32]
+            sin_half = sin[0, :, :32]
+            if self.n_heads == 64:
+                query_index = fused_idx_rope_hadamard(query, cos_half, sin_half)
+                key_index = hadamard_fn(idx_partial_rope(key, cos_half, sin_half).squeeze(2)).unsqueeze(2)
+            else:
+                query_index = hadamard_fn(idx_partial_rope(query, cos_half, sin_half))
+                key_index = hadamard_fn(idx_partial_rope(key, cos_half, sin_half).squeeze(2)).unsqueeze(2)
+        else:
+            query_rope, query_nope = query.split([self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], -1)
+            key_rope, key_nope = key.split([self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], -1)
+            if not on_cpu:
+                # HF apply_rotary_pos_emb_interleave outputs half-split [even_rot, odd_rot];
+                # preserve this exact channel layout before the permutation-sensitive Hadamard transform.
+                cos_half = cos[..., : cos.shape[-1] // 2].unsqueeze(2)
+                sin_half = sin[..., : sin.shape[-1] // 2].unsqueeze(2)
+                query_rope = torch.cat((query_rope[..., ::2], query_rope[..., 1::2]), dim=-1)
+                key_rope = torch.cat((key_rope[..., ::2], key_rope[..., 1::2]), dim=-1)
+                query_rope = rope(query_rope, cos_half, sin_half, interleaved=False)
+                key_rope = rope(key_rope, cos_half, sin_half, interleaved=False)
+            else:
+                query_rope, key_rope = hf.apply_rotary_pos_emb_interleave(
+                    query_rope, key_rope, cos, sin, unsqueeze_dim=2
+                )
+            query_index = hadamard_fn(torch.cat((query_rope, query_nope), -1))
+            key_index = hadamard_fn(torch.cat((key_rope, key_nope), -1).squeeze(2)).unsqueeze(2)
+        if (
+            hidden_states.dtype == torch.bfloat16
+            and not on_cpu
+            and not isinstance(self.weights_proj.weight, DTensor)
+            and self.weights_proj.weight.dtype == torch.float32
+            and self.weights_proj.bias is None
+            and (batch * sequence) % 64 == 0
+            and hidden_states.shape[-1] % 256 == 0
+            and self.weights_proj.weight.shape[0] in (16, 32, 64)
+        ):
+            weights = fused_bf16_to_fp32_linear(
+                hidden_states.reshape(-1, hidden_states.shape[-1]), self.weights_proj.weight
+            ).view(batch, sequence, -1)
+        else:
+            weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype))
         weights = weights * self.n_heads**-0.5 * self.softmax_scale
         return query_index, key_index, weights
 
@@ -595,11 +709,26 @@ class Glm54Attention(hf.GlmLoopAttention):
             )
         batch, sequence = hidden_states.shape[:-1]
         cos, sin = position_embeddings
-        query_residual = self.q_a_layernorm(self.q_a_proj(hidden_states))
-        query_bsnd = self.q_b_proj(query_residual).view(batch, sequence, -1, self.qk_head_dim)
-        latent, key_rope_raw = self.kv_a_proj_with_mqa(hidden_states).split(
-            [self.kv_lora_rank, self.qk_rope_head_dim], -1
-        )
+        if (
+            hidden_states.dtype == torch.bfloat16
+            and hidden_states.device.type != "cpu"
+            and self.q_a_proj.bias is None
+            and self.kv_a_proj_with_mqa.bias is None
+            and not isinstance(self.q_a_proj.weight, DTensor)
+            and not isinstance(self.kv_a_proj_with_mqa.weight, DTensor)
+            and self.q_a_proj.weight.dtype == torch.bfloat16
+            and self.kv_a_proj_with_mqa.weight.dtype == torch.bfloat16
+        ):
+            qa_out, kva_out = fused_dual_linear(hidden_states, self.q_a_proj.weight, self.kv_a_proj_with_mqa.weight)
+            query_residual = self.q_a_layernorm(qa_out)
+            query_bsnd = self.q_b_proj(query_residual).view(batch, sequence, -1, self.qk_head_dim)
+            latent, key_rope_raw = kva_out.split([self.kv_lora_rank, self.qk_rope_head_dim], -1)
+        else:
+            query_residual = self.q_a_layernorm(self.q_a_proj(hidden_states))
+            query_bsnd = self.q_b_proj(query_residual).view(batch, sequence, -1, self.qk_head_dim)
+            latent, key_rope_raw = self.kv_a_proj_with_mqa(hidden_states).split(
+                [self.kv_lora_rank, self.qk_rope_head_dim], -1
+            )
         latent = self.kv_a_layernorm(latent)
         key_rope_bsnd = key_rope_raw.view(batch, sequence, 1, self.qk_rope_head_dim)
 
@@ -784,11 +913,26 @@ class Glm54Attention(hf.GlmLoopAttention):
         if batch != 1:
             raise ValueError(f"Glm54Attention TND forward requires batch size 1, got {batch}.")
         cos, sin = position_embeddings
-        query_residual = self.q_a_layernorm(self.q_a_proj(hidden_states))
-        query_bsnd = self.q_b_proj(query_residual).view(1, sequence, -1, self.qk_head_dim)
-        latent, key_rope_raw = self.kv_a_proj_with_mqa(hidden_states).split(
-            [self.kv_lora_rank, self.qk_rope_head_dim], -1
-        )
+        if (
+            hidden_states.dtype == torch.bfloat16
+            and hidden_states.device.type != "cpu"
+            and self.q_a_proj.bias is None
+            and self.kv_a_proj_with_mqa.bias is None
+            and not isinstance(self.q_a_proj.weight, DTensor)
+            and not isinstance(self.kv_a_proj_with_mqa.weight, DTensor)
+            and self.q_a_proj.weight.dtype == torch.bfloat16
+            and self.kv_a_proj_with_mqa.weight.dtype == torch.bfloat16
+        ):
+            qa_out, kva_out = fused_dual_linear(hidden_states, self.q_a_proj.weight, self.kv_a_proj_with_mqa.weight)
+            query_residual = self.q_a_layernorm(qa_out)
+            query_bsnd = self.q_b_proj(query_residual).view(1, sequence, -1, self.qk_head_dim)
+            latent, key_rope_raw = kva_out.split([self.kv_lora_rank, self.qk_rope_head_dim], -1)
+        else:
+            query_residual = self.q_a_layernorm(self.q_a_proj(hidden_states))
+            query_bsnd = self.q_b_proj(query_residual).view(1, sequence, -1, self.qk_head_dim)
+            latent, key_rope_raw = self.kv_a_proj_with_mqa(hidden_states).split(
+                [self.kv_lora_rank, self.qk_rope_head_dim], -1
+            )
         latent = self.kv_a_layernorm(latent)
         key_rope_bsnd = key_rope_raw.view(1, sequence, 1, self.qk_rope_head_dim)
 

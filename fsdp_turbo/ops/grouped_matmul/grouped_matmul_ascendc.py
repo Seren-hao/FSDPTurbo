@@ -75,19 +75,28 @@ class GroupedMatmul(torch.autograd.Function):
             )[0]
 
         if inp is not None:
-            # dW = inp^T @ grad_output is produced input-major [G, K, N]; transpose
-            # it back when the caller passed linear-convention weights.
-            grad_weight = torch_npu.npu_grouped_matmul(
-                [inp.T],
-                [grad_output],
-                bias=None,
-                group_list=group_list,
-                split_item=3,
-                group_type=2,
-                group_list_type=group_list_type,
-            )[0]
             if ctx.weights_layout == "linear":
-                grad_weight = grad_weight.transpose(1, 2)
+                # dW = grad_output^T @ inp produces contiguous [G, N, K] directly.
+                grad_weight = torch_npu.npu_grouped_matmul(
+                    [grad_output.T],
+                    [inp],
+                    bias=None,
+                    group_list=group_list,
+                    split_item=3,
+                    group_type=2,
+                    group_list_type=group_list_type,
+                )[0]
+            else:
+                # dW = inp^T @ grad_output produces input-major [G, K, N].
+                grad_weight = torch_npu.npu_grouped_matmul(
+                    [inp.T],
+                    [grad_output],
+                    bias=None,
+                    group_list=group_list,
+                    split_item=3,
+                    group_type=2,
+                    group_list_type=group_list_type,
+                )[0]
             if grad_weight.shape != ctx.weight_shape:
                 grad_weight = grad_weight.reshape(ctx.weight_shape)
         return grad, grad_weight, None, None, None, None
