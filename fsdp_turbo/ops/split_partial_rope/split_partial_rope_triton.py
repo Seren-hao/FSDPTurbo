@@ -157,6 +157,21 @@ class _SplitPartialRoPEBSND(torch.autograd.Function):
         return dq, None, None
 
 
+def _is_supported_split_partial_rope(
+    query: torch.Tensor,
+    cos_half: torch.Tensor,
+    sin_half: torch.Tensor,
+) -> bool:
+    if query.ndim != 4 or query.dtype != torch.bfloat16:
+        return False
+    batch, seq_len, heads, head_dim = query.shape
+    if batch != 1 or seq_len <= 0 or (heads, head_dim) != (64, 256):
+        return False
+    cos_ok = cos_half.ndim == 2 and cos_half.shape[0] >= seq_len and cos_half.shape[-1] == 32
+    sin_ok = sin_half.ndim == 2 and sin_half.shape[0] >= seq_len and sin_half.shape[-1] == 32
+    return cos_ok and sin_ok
+
+
 @register_op("split_partial_rope", "triton", devices=("npu",))
 def split_partial_rope_triton(
     query: torch.Tensor,
@@ -164,19 +179,6 @@ def split_partial_rope_triton(
     sin_half: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run fused split + trailing interleaved RoPE on BF16 ``[1, S, 64, 256]`` queries."""
-    if (
-        query.ndim == 4
-        and query.shape[0] == 1
-        and query.shape[1] > 0
-        and query.shape[2] == 64
-        and query.shape[3] == 256
-        and query.dtype == torch.bfloat16
-        and cos_half.ndim == 2
-        and cos_half.shape[0] >= query.shape[1]
-        and cos_half.shape[-1] == 32
-        and sin_half.ndim == 2
-        and sin_half.shape[0] >= query.shape[1]
-        and sin_half.shape[-1] == 32
-    ):
+    if _is_supported_split_partial_rope(query, cos_half, sin_half):
         return _SplitPartialRoPEBSND.apply(query, cos_half, sin_half)
     return split_partial_rope_eager(query, cos_half, sin_half)

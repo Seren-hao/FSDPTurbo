@@ -714,9 +714,7 @@ class Glm54Attention(hf.GlmLoopAttention):
             )
             with torch.no_grad():
                 topk_count = min(self.indexer.index_topk, sequence)
-                indices, _ = causal_lightning_indexer(
-                    query_index, key_index, weights, topk_count, use_flashinfer=True
-                )
+                indices, _ = causal_lightning_indexer(query_index, key_index, weights, topk_count, use_flashinfer=True)
         else:
             if prev_topk_indices is None:
                 raise ValueError("Shared or looped DSA attention requires Top-K indices from the first cycle.")

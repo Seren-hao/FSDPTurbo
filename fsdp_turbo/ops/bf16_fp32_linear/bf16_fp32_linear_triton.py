@@ -126,19 +126,18 @@ class _FusedBF16ToFP32Linear(torch.autograd.Function):
         return dx, dw
 
 
+def _is_supported_bf16_fp32_linear(inputs: torch.Tensor, weight: torch.Tensor) -> bool:
+    if inputs.ndim != 2 or weight.ndim != 2 or inputs.shape[1] != weight.shape[1]:
+        return False
+    if inputs.dtype != torch.bfloat16 or weight.dtype != torch.float32:
+        return False
+    rows, hidden_dim = inputs.shape
+    return rows > 0 and rows % 128 == 0 and hidden_dim % 256 == 0 and weight.shape[0] in (16, 32, 64)
+
+
 @register_op("bf16_fp32_linear", "triton", devices=("npu",))
 def bf16_fp32_linear_triton(inputs: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """Run fused BF16-to-FP32 linear via Triton on aligned shapes, falling back to eager otherwise."""
-    if (
-        inputs.ndim == 2
-        and weight.ndim == 2
-        and inputs.shape[1] == weight.shape[1]
-        and inputs.dtype == torch.bfloat16
-        and weight.dtype == torch.float32
-        and inputs.shape[0] > 0
-        and inputs.shape[0] % 128 == 0
-        and inputs.shape[1] % 256 == 0
-        and weight.shape[0] in (16, 32, 64)
-    ):
+    if _is_supported_bf16_fp32_linear(inputs, weight):
         return _FusedBF16ToFP32Linear.apply(inputs, weight)
     return bf16_fp32_linear_eager(inputs, weight)

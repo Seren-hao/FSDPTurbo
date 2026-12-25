@@ -136,6 +136,23 @@ class _IdxPartialRoPE(torch.autograd.Function):
         return dx, None, None
 
 
+def _is_supported_leading_partial_rope(
+    hidden_states: torch.Tensor,
+    cos_half: torch.Tensor,
+    sin_half: torch.Tensor,
+) -> bool:
+    if hidden_states.ndim != 4 or hidden_states.dtype != torch.bfloat16:
+        return False
+    batch, seq_len, heads, head_dim = hidden_states.shape
+    if batch != 1 or seq_len <= 0 or head_dim != 128:
+        return False
+    if heads <= 0 or (heads & (heads - 1)) != 0:
+        return False
+    cos_ok = cos_half.ndim == 2 and cos_half.shape[0] >= seq_len and cos_half.shape[-1] == 32
+    sin_ok = sin_half.ndim == 2 and sin_half.shape[0] >= seq_len and sin_half.shape[-1] == 32
+    return cos_ok and sin_ok
+
+
 @register_op("leading_partial_rope", "triton", devices=("npu",))
 def leading_partial_rope_triton(
     hidden_states: torch.Tensor,
@@ -143,21 +160,6 @@ def leading_partial_rope_triton(
     sin_half: torch.Tensor,
 ) -> torch.Tensor:
     """Run fused leading partial RoPE via Triton on BF16 ``[1, S, H, 128]`` tensors."""
-    heads = hidden_states.shape[2] if hidden_states.ndim == 4 else 0
-    if (
-        hidden_states.ndim == 4
-        and hidden_states.shape[0] == 1
-        and hidden_states.shape[1] > 0
-        and heads > 0
-        and (heads & (heads - 1)) == 0
-        and hidden_states.shape[3] == 128
-        and hidden_states.dtype == torch.bfloat16
-        and cos_half.ndim == 2
-        and cos_half.shape[0] >= hidden_states.shape[1]
-        and cos_half.shape[-1] == 32
-        and sin_half.ndim == 2
-        and sin_half.shape[0] >= hidden_states.shape[1]
-        and sin_half.shape[-1] == 32
-    ):
+    if _is_supported_leading_partial_rope(hidden_states, cos_half, sin_half):
         return _IdxPartialRoPE.apply(hidden_states, cos_half, sin_half)
     return leading_partial_rope_eager(hidden_states, cos_half, sin_half)

@@ -394,7 +394,7 @@ def test_sparse_indexer_and_attention_eager_bsnd_and_tnd_cpu():
     k_sfa = torch.randn(1, 4, 1, 8, requires_grad=True)
     qr_sfa = torch.randn(1, 4, 2, 4, requires_grad=True)
     kr_sfa = torch.randn(1, 4, 1, 4, requires_grad=True)
-    idx_bsnd = torch.tensor([[[[0, -1], [0, 1], [0, 2], [1, 3]]]], dtype=torch.int32)
+    idx_bsnd = torch.tensor([[[[0, -1]], [[0, 1]], [[0, 2]], [[1, 3]]]], dtype=torch.int32)
     out_sfa, smax, ssum = absorbed_sparse_flash_attention(q_sfa, k_sfa, qr_sfa, kr_sfa, idx_bsnd, 0.25)
     assert out_sfa.shape == q_sfa.shape
     assert smax.shape == (1, 1, 4, 2) and ssum.shape == (1, 1, 4, 2)
