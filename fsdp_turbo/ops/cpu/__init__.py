@@ -20,7 +20,6 @@ from fsdp_turbo.ops.cpu.payload_quant import (
 )
 from fsdp_turbo.ops.cpu.attn_res import attn_res_cpu
 from fsdp_turbo.ops.cpu.causal_conv1d import causal_conv1d_cpu, causal_conv1d_update_cpu
-from fsdp_turbo.ops.cpu.glm_indexer import lightning_indexer_cpu, indexer_kl_loss_cpu
 from fsdp_turbo.ops.cpu.grouped_matmul import w4a16_grouped_matmul_cpu
 from fsdp_turbo.ops.cpu.lightning_indexer_score import lightning_indexer_score_torch
 from fsdp_turbo.ops.cpu.moonep_grouped_matmul import (
@@ -44,8 +43,6 @@ from fsdp_turbo.ops.cpu.sparse_indexer_loss import sparse_indexer_gradient_torch
 
 
 __all__ = [
-    'lightning_indexer_cpu',
-    'indexer_kl_loss_cpu',
     'sparse_indexer_gradient_torch',
     'dequant_fp8_blockwise_cpu',
     'dequant_int8_per_row_cpu',

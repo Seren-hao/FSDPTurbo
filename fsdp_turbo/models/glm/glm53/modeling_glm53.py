@@ -28,11 +28,13 @@ from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutpu
 from transformers.models.glm_moe_dsa import modeling_glm_moe_dsa as hf
 from transformers.models.glm_moe_dsa.configuration_glm_moe_dsa import GlmMoeDsaConfig
 
-from fsdp_turbo.ops.glm_indexer import attach_indexer_loss, indexer_kl_loss, lightning_indexer
+from fsdp_turbo.ops.causal_lightning_indexer import causal_lightning_indexer
 from fsdp_turbo.ops.grouped_matmul import grouped_matmul
+from fsdp_turbo.ops.indexer_kl_loss import indexer_kl_loss
 from fsdp_turbo.ops.rms_norm import rms_norm
 from fsdp_turbo.ops.rope import rotary_mul
 from fsdp_turbo.ops.flash_attention import flash_attention
+from fsdp_turbo.utils.model import attach_indexer_loss
 
 
 def _selected_attention(query, key, value, indices, scale):
@@ -156,7 +158,7 @@ class Glm53Attention(hf.GlmMoeDsaAttention):
                 position_embeddings,
             )
             with torch.no_grad():
-                indices, _ = lightning_indexer(query_index, key_index, weights, self.indexer.index_topk)
+                indices, _ = causal_lightning_indexer(query_index, key_index, weights, self.indexer.index_topk)
         else:
             if prev_topk_indices is None:
                 raise ValueError("Shared Indexer layers require indices from a preceding full layer.")

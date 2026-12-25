@@ -30,15 +30,20 @@ class OpsPolicyConfig:
 class OpsConfig:
     """Per-operator backend selections and fallback policy."""
 
+    absorbed_sparse_flash_attention: Backend | None = None
     add_rms_norm: Backend | None = None
     all2all_grouped_matmul: Backend | None = None
+    bf16_fp32_linear: Backend | None = None
     block_sparse_attention: Backend | None = None
     block_sparse_attention_tnd: Backend | None = None
     causal_flash_attention: Backend | None = None
+    causal_lightning_indexer: Backend | None = None
     chunk_gated_delta_rule: Backend | None = None
     clipped_swiglu: Backend | None = None
     compressor: Backend | None = None
     csa_compress_regions: Backend | None = None
+    dual_bank_sparse_flash_mla: Backend | None = None
+    dual_swiglu: Backend | None = None
     einsum: Backend | None = None
     engram_gate: Backend | None = None
     flash_attention: Backend | None = None
@@ -48,7 +53,9 @@ class OpsConfig:
     hf32_linear: Backend | None = None
     ihc_post: Backend | None = None
     ihc_pre: Backend | None = None
+    indexer_kl_loss: Backend | None = None
     inplace_rope: Backend | None = None
+    leading_partial_rope: Backend | None = None
     lightning_indexer: Backend | None = None
     lightning_indexer_kl_loss: Backend | None = None
     lightning_indexer_v2: Backend | None = None
@@ -61,6 +68,7 @@ class OpsConfig:
     mx_to_block_mx_quant: Backend | None = None
     nz_linear: Backend | None = None
     partial_rope: Backend | None = None
+    partial_rope_hadamard: Backend | None = None
     qsa_id2mask: Backend | None = None
     quant_lightning_indexer_v2: Backend | None = None
     quant_sparse_lightning_indexer: Backend | None = None
@@ -74,6 +82,7 @@ class OpsConfig:
     sparse_flash_mla: Backend | None = None
     sparse_lightning_indexer: Backend | None = None
     sparse_lightning_indexer_kl_loss_grad: Backend | None = None
+    split_partial_rope: Backend | None = None
     sqrtsoftplus_router: Backend | None = None
     text_gated_residual: Backend | None = None
     transpose_batch_matmul: Backend | None = None

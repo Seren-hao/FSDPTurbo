@@ -41,7 +41,6 @@ from fsdp_turbo.ops.npu.mx_quant import (
     get_e8m0_dtype,
 )
 from fsdp_turbo.ops.npu.permute import permute_npu, unpermute_npu
-from fsdp_turbo.ops.npu.glm_indexer import lightning_indexer_npu, indexer_kl_loss_npu
 from fsdp_turbo.ops.npu.qsa import qsa_compress_block_keys_npu, qsa_selected_token_mask_npu
 
 from fsdp_turbo.ops.npu.situ_glu import situ_glu_npu
@@ -67,8 +66,6 @@ except ImportError:  # triton is optional; the package must still load without i
     lightning_indexer_score_npu = None
 
 __all__ = [
-    'lightning_indexer_npu',
-    'indexer_kl_loss_npu',
     'sparse_indexer_gradient_npu',
     'dequant_fp8_blockwise_npu',
     'dequant_int8_per_row_npu',

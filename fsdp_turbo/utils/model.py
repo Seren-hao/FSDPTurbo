@@ -232,3 +232,30 @@ class PackedAttentionMetadata(Protocol):
 
     def compressed(self, ratio: int) -> CompressedKVMetadata:
         """Return cached per-document bounds for this compression ratio."""
+
+
+class _AttachIndexerLoss(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, output: torch.Tensor, loss: torch.Tensor, backward_scale: float) -> torch.Tensor:
+        ctx.save_for_backward(loss)
+        ctx.backward_scale = backward_scale
+        return output
+
+    @staticmethod
+    def backward(ctx, output_gradient: torch.Tensor):
+        (loss,) = ctx.saved_tensors
+        return output_gradient, torch.ones_like(loss) * ctx.backward_scale, None
+
+
+def attach_indexer_loss(output: torch.Tensor, loss: torch.Tensor, backward_scale: float) -> torch.Tensor:
+    """Attach an auxiliary indexer loss gradient without altering attention output values.
+
+    Args:
+        output: Attention output tensor passed forward unchanged.
+        loss: Scalar auxiliary indexer loss to differentiate during backward.
+        backward_scale: Gradient scale applied to ``loss`` during backward.
+
+    Returns:
+        ``output`` with ``loss`` attached in the autograd graph.
+    """
+    return _AttachIndexerLoss.apply(output, loss, backward_scale)

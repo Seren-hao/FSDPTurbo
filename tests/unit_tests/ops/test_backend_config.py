@@ -24,6 +24,10 @@ from fsdp_turbo.ops import registry
             "ops:\n  grouped_matmul: eager\n  all2all_grouped_matmul: ascendc\n  grouped_matmul_all2all: ascendc",
             {"grouped_matmul": "eager", "all2all_grouped_matmul": "ascendc", "grouped_matmul_all2all": "ascendc"},
         ),
+        (
+            "ops:\n  causal_lightning_indexer: ascendc\n  indexer_kl_loss: eager\n  dual_swiglu: triton",
+            {"causal_lightning_indexer": "ascendc", "indexer_kl_loss": "eager", "dual_swiglu": "triton"},
+        ),
     ],
 )
 def test_load_config_from_yaml_preserves_ops_without_setting_dispatch(tmp_path, monkeypatch, content, expected):

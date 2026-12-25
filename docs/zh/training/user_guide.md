@@ -113,6 +113,7 @@ EP 通信方式通过 `distributed.ep_plan.dispatcher` 选择（默认 `all2all`
 `use_fused_ops` 控制（默认 `true`）。
 无效 dispatcher 在配置初始化时直接报错，详细用法见 [专家并行](../features/expert_parallel.md)。
 GMM和MC2算子的后端不受`use_fused_ops`控制。在YAML顶层`ops`下分别设置`grouped_matmul`、`all2all_grouped_matmul`和`grouped_matmul_all2all`，NPU上可选`ascendc`或`eager`，未指定或设为`null`时自动选择。
+因果稀疏索引、稀疏注意力及配套融合算子统一通过顶层`ops`配置选择后端：`causal_lightning_indexer`、`indexer_kl_loss`、`absorbed_sparse_flash_attention`和`dual_bank_sparse_flash_mla`支持`ascendc`和`eager`；`dual_swiglu`、`bf16_fp32_linear`、`split_partial_rope`、`leading_partial_rope`和`partial_rope_hadamard`支持`triton`和`eager`。未指定或设为`null`时按设备与后端优先级自动选择。
 昇腾使用MoonEP时，可在`distributed.ep_plan.moonep_config`中按算子设置`*_use_udma`，例如`dispatch_use_udma: true`。各开关默认关闭。
 
 使用[MegaMoE](../features/expert_parallel.md#megamoe)进行BF16融合训练时，将`distributed.ep_plan.dispatcher`设为`mega_moe`。同级的`mega_moe_endpoint`指定启动地址，默认`tcp://auto:29742`。`mega_moe_redispatch`默认关闭，开启后通过反向重发和重计算减少激活显存占用。NPU默认选择`ascendc`，设置`ops.mega_moe: eager`可切换到参考路径。

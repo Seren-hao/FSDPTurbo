@@ -1,0 +1,42 @@
+# Copyright 2026 Huawei Technologies Co., Ltd.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Backend-dispatched leading partial RoPE fused with normalized Hadamard transform."""
+
+from importlib import import_module
+
+import torch
+
+from fsdp_turbo.ops.registry import dispatch_op, import_optional_backend
+
+import_module(".partial_rope_hadamard_eager", __package__)
+import_optional_backend("partial_rope_hadamard", "triton")
+
+
+def partial_rope_hadamard(
+    hidden_states: torch.Tensor,
+    cos_half: torch.Tensor,
+    sin_half: torch.Tensor,
+) -> torch.Tensor:
+    """Apply leading interleaved partial RoPE (half-split) followed by normalized Hadamard transform.
+
+    Args:
+        hidden_states: Input BSND tensor shaped ``[B, S, H, D]`` where ``D`` is a power of two.
+        cos_half: Half-width cosine table shaped ``[S, R // 2]`` or ``[B, S, R // 2]``.
+        sin_half: Half-width sine table shaped ``[S, R // 2]`` or ``[B, S, R // 2]``.
+
+    Returns:
+        Transformed tensor with the same shape and dtype as ``hidden_states``.
+    """
+    return dispatch_op("partial_rope_hadamard", hidden_states, cos_half, sin_half)

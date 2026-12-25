@@ -36,38 +36,28 @@ from fsdp_turbo.distributed.expert_parallel.dispatcher import (
     alltoall_dispatch,
     dispatch_preprocess,
 )
-from fsdp_turbo.models.glm.glm54.context_parallel import (
+from .context_parallel import (
     all_reduce_cp_scalar_detached,
     gather_tnd_prefix_kv,
     infer_mm_token_type_ids,
     merge_local_vision_embeds,
 )
-from fsdp_turbo.ops.glm_indexer import (
-    attach_indexer_loss,
-    indexer_kl_loss,
-    indexer_kl_loss_tnd,
-    lightning_indexer,
-    lightning_indexer_catlass,
-    lightning_indexer_tnd,
-    sparse_flash_attention_catlass,
-    sparse_flash_attention_tnd,
-    sparse_flash_mla_catlass,
-    sparse_flash_mla_tnd_op,
-)
-from fsdp_turbo.ops.grouped_matmul import grouped_matmul
-from fsdp_turbo.ops.moe import clamp_swiglu, permute, swiglu, unpermute
+from fsdp_turbo.ops.absorbed_sparse_flash_attention import absorbed_sparse_flash_attention
+from fsdp_turbo.ops.bf16_fp32_linear import bf16_fp32_linear
+from fsdp_turbo.ops.causal_lightning_indexer import causal_lightning_indexer
+from fsdp_turbo.ops.dual_bank_sparse_flash_mla import dual_bank_sparse_flash_mla
+from fsdp_turbo.ops.dual_swiglu import dual_swiglu
 from fsdp_turbo.ops.einsum import einsum
-from fsdp_turbo.models.glm.glm54.glm54_ops import (
-    HAS_TRITON,
-    dual_swiglu,
-    fused_bf16_to_fp32_linear,
-    fused_idx_rope_hadamard,
-    idx_partial_rope,
-    split_partial_rope_bsnd,
-)
+from fsdp_turbo.ops.flash_attention import flash_attention
+from fsdp_turbo.ops.grouped_matmul import grouped_matmul
+from fsdp_turbo.ops.indexer_kl_loss import indexer_kl_loss
+from fsdp_turbo.ops.leading_partial_rope import leading_partial_rope
+from fsdp_turbo.ops.moe import clamp_swiglu, permute, swiglu, unpermute
+from fsdp_turbo.ops.partial_rope_hadamard import partial_rope_hadamard
 from fsdp_turbo.ops.rms_norm import rms_norm
 from fsdp_turbo.ops.rope import partial_rope, rope
-from fsdp_turbo.ops.flash_attention import flash_attention
+from fsdp_turbo.ops.split_partial_rope import split_partial_rope
+from fsdp_turbo.utils.model import attach_indexer_loss
 
 
 def _selected_support_mask(indices: torch.Tensor, key_length: int) -> torch.Tensor:
@@ -275,30 +265,17 @@ class Glm54VisionModel(hf.GlmLoopVisionModel):
 
 
 class Glm54MLP(hf.GlmLoopMLP):
-    """Dense/shared MLP with fused Triton dual-input SwiGLU on NPU."""
+    """Dense/shared MLP with backend-dispatched dual-input SwiGLU."""
 
     def input_projections(self, x: torch.Tensor):
-        if x.device.type == "cpu":
-            return (self.gate_proj(x), self.up_proj(x), 0)
-        if HAS_TRITON and x.dtype == torch.bfloat16:
-            return (self.gate_proj(x), self.up_proj(x), 2)
-        return (torch.cat((self.gate_proj(x), self.up_proj(x)), dim=-1), None, 1)
+        return (self.gate_proj(x), self.up_proj(x))
 
     def output_projection(self, proj) -> torch.Tensor:
-        first, second, mode = proj
-        if mode == 0:
-            return self.down_proj(self.act_fn(first) * second)
-        if mode == 2:
-            return self.down_proj(dual_swiglu(first, second))
-        return self.down_proj(swiglu(first, dim=-1, fused=True))
+        gate, up = proj
+        return self.down_proj(dual_swiglu(gate, up))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if x.device.type == "cpu":
-            return super().forward(x)
-        if HAS_TRITON and x.dtype == torch.bfloat16:
-            return self.down_proj(dual_swiglu(self.gate_proj(x), self.up_proj(x)))
-        merged = torch.cat((self.gate_proj(x), self.up_proj(x)), dim=-1)
-        return self.down_proj(swiglu(merged, dim=-1, fused=True))
+        return self.down_proj(dual_swiglu(self.gate_proj(x), self.up_proj(x)))
 
 
 class Glm54Experts(hf.GlmLoopExperts):
@@ -482,7 +459,7 @@ class Glm54Experts(hf.GlmLoopExperts):
         if fused:
             out = alltoall_combine(ep_group, hidden_states, top_k_weights, unpermute_indices, split_sizes, True)
         else:
-            # Preserve exact HF FP32 routing multiplication & summation (avoid in-place bf16 truncation in unpermute_cpu).
+            # Preserve exact HF FP32 routing multiplication & summation (avoid in-place bf16 truncation).
             unpermute_indices1, unpermute_indices2 = unpermute_indices
             input_split, output_splits = split_sizes
             hidden_states = unpermute(hidden_states, unpermute_indices2, use_eager=True)
@@ -508,24 +485,21 @@ class Glm54MoE(hf.GlmLoopMoE):
 
     def _run_gate(self, hidden_states: torch.Tensor):
         if (
-            HAS_TRITON
-            and self.gate.router_dtype == "float32"
+            self.gate.router_dtype == "float32"
             and hidden_states.dtype == torch.bfloat16
-            and hidden_states.device.type != "cpu"
+            and not isinstance(self.gate.weight, DTensor)
         ):
+            flat_h = hidden_states.reshape(-1, self.gate.hidden_dim)
             w = self.gate.weight
-            if not isinstance(w, DTensor):
-                flat_h = hidden_states.reshape(-1, self.gate.hidden_dim)
-                if flat_h.shape[0] % 64 == 0 and flat_h.shape[1] % 256 == 0 and w.shape[0] in (16, 32, 64):
-                    w_f32 = w if w.dtype == torch.float32 else w.float()
-                    router_logits = fused_bf16_to_fp32_linear(flat_h, w_f32)
-                    scores = router_logits.sigmoid()
-                    topk_indices = (
-                        (scores + self.gate.e_score_correction_bias).topk(self.gate.top_k, dim=-1, sorted=False).indices
-                    )
-                    topk_weights = scores.gather(1, topk_indices)
-                    topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-20)
-                    return router_logits, (topk_weights * self.gate.routed_scaling_factor).float(), topk_indices
+            w_f32 = w if w.dtype == torch.float32 else w.float()
+            router_logits = bf16_fp32_linear(flat_h, w_f32)
+            scores = router_logits.sigmoid()
+            topk_indices = (
+                (scores + self.gate.e_score_correction_bias).topk(self.gate.top_k, dim=-1, sorted=False).indices
+            )
+            topk_weights = scores.gather(1, topk_indices)
+            topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-20)
+            return router_logits, (topk_weights * self.gate.routed_scaling_factor).float(), topk_indices
         return self.gate(hidden_states)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -579,23 +553,22 @@ class Glm54Indexer(hf.GlmLoopIndexer):
         key = self.k_norm(self.wk(hidden_states)).unsqueeze(2)
         on_cpu = hidden_states.device.type == "cpu"
         hadamard_fn = hf.normalized_hadamard if on_cpu else _fused_hadamard
-        use_triton_idx_rope = (
-            HAS_TRITON
-            and not on_cpu
+        use_fused_idx_rope = (
+            not on_cpu
             and batch == 1
             and self.head_dim == 128
             and self.qk_rope_head_dim == 64
             and query.dtype == torch.bfloat16
         )
-        if use_triton_idx_rope:
+        if use_fused_idx_rope:
             cos_half = cos[0, :, :32]
             sin_half = sin[0, :, :32]
             if self.n_heads == 32:
-                query_index = fused_idx_rope_hadamard(query, cos_half, sin_half)
-                key_index = hadamard_fn(idx_partial_rope(key, cos_half, sin_half).squeeze(2)).unsqueeze(2)
+                query_index = partial_rope_hadamard(query, cos_half, sin_half)
+                key_index = hadamard_fn(leading_partial_rope(key, cos_half, sin_half).squeeze(2)).unsqueeze(2)
             else:
-                query_index = hadamard_fn(idx_partial_rope(query, cos_half, sin_half))
-                key_index = hadamard_fn(idx_partial_rope(key, cos_half, sin_half).squeeze(2)).unsqueeze(2)
+                query_index = hadamard_fn(leading_partial_rope(query, cos_half, sin_half))
+                key_index = hadamard_fn(leading_partial_rope(key, cos_half, sin_half).squeeze(2)).unsqueeze(2)
         else:
             query_rope, query_nope = query.split([self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], -1)
             key_rope, key_nope = key.split([self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], -1)
@@ -614,19 +587,13 @@ class Glm54Indexer(hf.GlmLoopIndexer):
                 )
             query_index = hadamard_fn(torch.cat((query_rope, query_nope), -1))
             key_index = hadamard_fn(torch.cat((key_rope, key_nope), -1).squeeze(2)).unsqueeze(2)
-        use_fused_weights_proj = (
-            HAS_TRITON
-            and hidden_states.dtype == torch.bfloat16
-            and not on_cpu
+        if (
+            hidden_states.dtype == torch.bfloat16
             and not isinstance(self.weights_proj.weight, DTensor)
             and self.weights_proj.weight.dtype == torch.float32
             and self.weights_proj.bias is None
-            and (batch * sequence) % 64 == 0
-            and hidden_states.shape[-1] % 256 == 0
-            and self.weights_proj.weight.shape[0] in (16, 32, 64)
-        )
-        if use_fused_weights_proj:
-            weights = fused_bf16_to_fp32_linear(
+        ):
+            weights = bf16_fp32_linear(
                 hidden_states.reshape(-1, hidden_states.shape[-1]), self.weights_proj.weight
             ).view(batch, sequence, -1)
         else:
@@ -701,8 +668,7 @@ class Glm54Attention(hf.GlmLoopAttention):
 
         on_cpu = hidden_states.device.type == "cpu"
         use_fast_sfa_smla = (
-            HAS_TRITON
-            and not on_cpu
+            not on_cpu
             and _pure_causal_mask
             and (loop_prefix_key_values is None or prev_topk_indices is not None)
             and batch == 1
@@ -715,7 +681,7 @@ class Glm54Attention(hf.GlmLoopAttention):
             cos_half = cos[..., : cos.shape[-1] // 2]
             sin_half = sin[..., : sin.shape[-1] // 2]
             if use_fast_sfa_smla:
-                query_nope, query_rope_bsnd = split_partial_rope_bsnd(query_bsnd, cos_half[0], sin_half[0])
+                query_nope, query_rope_bsnd = split_partial_rope(query_bsnd, cos_half[0], sin_half[0])
             else:
                 query_bsnd = _apply_partial_rope_bsnd(query_bsnd, cos_half, sin_half)
                 query_nope = query_bsnd[..., : self.qk_nope_head_dim]
@@ -748,10 +714,9 @@ class Glm54Attention(hf.GlmLoopAttention):
             )
             with torch.no_grad():
                 topk_count = min(self.indexer.index_topk, sequence)
-                if not on_cpu:
-                    indices, _ = lightning_indexer_catlass(query_index, key_index, weights, topk_count)
-                else:
-                    indices, _ = lightning_indexer(query_index, key_index, weights, topk_count)
+                indices, _ = causal_lightning_indexer(
+                    query_index, key_index, weights, topk_count, use_flashinfer=True
+                )
         else:
             if prev_topk_indices is None:
                 raise ValueError("Shared or looped DSA attention requires Top-K indices from the first cycle.")
@@ -793,7 +758,7 @@ class Glm54Attention(hf.GlmLoopAttention):
             kr_contig = _contig(key_rope_bsnd)
             lat_4d = _contig(latent.unsqueeze(2))
             if use_catlass_sfa:
-                sfa_out, maximum, total = sparse_flash_attention_catlass(
+                sfa_out, maximum, total = absorbed_sparse_flash_attention(
                     absorbed_query_nope,
                     lat_4d,
                     qr_contig,
@@ -804,7 +769,7 @@ class Glm54Attention(hf.GlmLoopAttention):
                 output = einsum("bsgd,grd->bsgr", sfa_out, w_uv)
             else:
                 prefix_latent, prefix_key_rope = loop_prefix_key_values
-                smla_out = sparse_flash_mla_catlass(
+                smla_out = dual_bank_sparse_flash_mla(
                     absorbed_query_nope,
                     lat_4d,
                     _contig(prefix_latent.transpose(1, 2)),
@@ -813,7 +778,7 @@ class Glm54Attention(hf.GlmLoopAttention):
                     kr_contig,
                     _contig(prefix_key_rope.transpose(1, 2)),
                     self.scaling,
-                    1,
+                    cmp_ratio=1,
                 )
                 output = einsum("bsgd,grd->bsgr", smla_out, w_uv)
                 maximum = total = None
@@ -899,8 +864,7 @@ class Glm54Attention(hf.GlmLoopAttention):
 
         on_cpu = hidden_states.device.type == "cpu"
         use_fast_rope = (
-            HAS_TRITON
-            and not on_cpu
+            not on_cpu
             and query_bsnd.shape[2] == 64
             and self.qk_nope_head_dim == 192
             and self.qk_rope_head_dim == 64
@@ -910,7 +874,7 @@ class Glm54Attention(hf.GlmLoopAttention):
             cos_half = cos[..., : cos.shape[-1] // 2]
             sin_half = sin[..., : sin.shape[-1] // 2]
             if use_fast_rope:
-                query_nope, query_rope_bsnd = split_partial_rope_bsnd(query_bsnd, cos_half[0], sin_half[0])
+                query_nope, query_rope_bsnd = split_partial_rope(query_bsnd, cos_half[0], sin_half[0])
             else:
                 query_bsnd = _apply_partial_rope_bsnd(query_bsnd, cos_half, sin_half)
                 query_nope = query_bsnd[..., : self.qk_nope_head_dim]
@@ -977,8 +941,13 @@ class Glm54Attention(hf.GlmLoopAttention):
                 ki_packed, _, _ = gather_tnd_prefix_kv(runtime, key_index_local.squeeze(2), halo_only=False)
                 ki_tnd = ki_packed.unsqueeze(1).contiguous()
                 with torch.no_grad():
-                    indices_tnd, _ = lightning_indexer_tnd(
-                        qi_tnd, ki_tnd, w_tnd, self.indexer.index_topk, end_q, end_kv
+                    indices_tnd, _ = causal_lightning_indexer(
+                        qi_tnd,
+                        ki_tnd,
+                        w_tnd,
+                        self.indexer.index_topk,
+                        actual_seq_lengths_query=end_q,
+                        actual_seq_lengths_key=end_kv,
                     )
                 indices = indices_tnd.unsqueeze(0)
             else:
@@ -987,15 +956,15 @@ class Glm54Attention(hf.GlmLoopAttention):
                 indices = prev_topk_indices
                 indices_tnd = indices[0]
 
-            sfa_out, maximum, total = sparse_flash_attention_tnd(
+            sfa_out, maximum, total = absorbed_sparse_flash_attention(
                 q_tnd,
                 k_tnd,
                 qr_tnd,
                 kr_tnd,
                 indices_tnd.unsqueeze(1).contiguous(),
                 self.scaling,
-                end_q,
-                end_kv,
+                actual_seq_lengths_query=end_q,
+                actual_seq_lengths_kv=end_kv,
             )
 
             if train_indexer and runs_indexer:
@@ -1005,7 +974,7 @@ class Glm54Attention(hf.GlmLoopAttention):
                     if local_valid < sequence:
                         tnd_query_mask = torch.arange(sequence, device=q_tnd.device) < local_valid
                 loss = (
-                    indexer_kl_loss_tnd(
+                    indexer_kl_loss(
                         q_tnd,
                         k_tnd,
                         qi_tnd,
@@ -1017,8 +986,8 @@ class Glm54Attention(hf.GlmLoopAttention):
                         self.scaling,
                         qr_tnd,
                         kr_tnd,
-                        end_q,
-                        end_kv,
+                        actual_seq_qlen=end_q,
+                        actual_seq_klen=end_kv,
                         total_tokens=total_tokens,
                         query_mask=tnd_query_mask,
                     )
@@ -1046,7 +1015,7 @@ class Glm54Attention(hf.GlmLoopAttention):
             cmp_kv_tnd = cmp_all[:, : self.kv_lora_rank].unsqueeze(1).contiguous()
             cmp_r_tnd = cmp_all[:, self.kv_lora_rank :].unsqueeze(1).contiguous()
 
-            smla_out = sparse_flash_mla_tnd_op(
+            smla_out = dual_bank_sparse_flash_mla(
                 q_tnd,
                 ori_kv_tnd,
                 cmp_kv_tnd,
@@ -1055,10 +1024,10 @@ class Glm54Attention(hf.GlmLoopAttention):
                 ori_r_tnd,
                 cmp_r_tnd,
                 self.scaling,
-                cu_q,
-                cu_ori,
-                cu_cmp,
                 cmp_ratio=1,
+                cu_seqlens_q=cu_q,
+                cu_seqlens_ori_kv=cu_ori,
+                cu_seqlens_cmp_kv=cu_cmp,
                 ori_win_left=self.window_size - 1,
                 ori_win_right=0,
             )
