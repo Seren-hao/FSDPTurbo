@@ -32,6 +32,7 @@ class OpsConfig:
 
     absorbed_sparse_flash_attention: Backend | None = None
     add_rms_norm: Backend | None = None
+    add_rms_norm_backward: Backend | None = None
     all2all_grouped_matmul: Backend | None = None
     bf16_fp32_linear: Backend | None = None
     block_sparse_attention: Backend | None = None

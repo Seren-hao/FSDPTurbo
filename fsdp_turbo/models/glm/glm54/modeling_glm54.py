@@ -20,6 +20,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 from torch.distributed.tensor import DTensor
 from transformers.modeling_utils import slice_logits_to_keep
 from transformers.models.glm_loop import modeling_glm_loop as hf
@@ -43,6 +44,7 @@ from .context_parallel import (
     merge_local_vision_embeds,
 )
 from fsdp_turbo.ops.absorbed_sparse_flash_attention import absorbed_sparse_flash_attention
+from fsdp_turbo.ops.add_rms_norm import add_rms_norm
 from fsdp_turbo.ops.bf16_fp32_linear import bf16_fp32_linear
 from fsdp_turbo.ops.causal_lightning_indexer import causal_lightning_indexer
 from fsdp_turbo.ops.dual_bank_sparse_flash_mla import dual_bank_sparse_flash_mla
@@ -131,6 +133,84 @@ def _apply_partial_rope_bsnd(tensor: torch.Tensor, cosine_half: torch.Tensor, si
     return torch.cat(chunks, dim=0)
 
 
+class _LoopPV(torch.autograd.Function):
+    """Mirror single-pass BF16 dual-bank CCE rounding with the original FP32 attention VJP."""
+
+    @staticmethod
+    def forward(ctx, probs, values, scores, indices):
+        ctx.save_for_backward(probs, values)
+        # Select the first prefix tile in Top-K order, not in dense key order.
+        ids = indices[..., :128].long()
+        valid = (ids >= 0) & (ids < scores.size(-1) // 2)
+        safe = ids.masked_fill(~valid, 0)
+        tile = scores.gather(-1, safe.unsqueeze(2).expand(-1, -1, scores.size(2), -1))
+        ref = tile.masked_fill(~valid.unsqueeze(2), -torch.inf).amax(-1, keepdim=True)
+        peak = scores.amax(-1, keepdim=True)
+        # Empty initial tiles and extreme logits use the stable global reference.
+        ref = torch.where(peak - ref <= 60.0, ref, peak)
+        weights = (scores - ref).exp().flatten(1, 2)
+        denom = weights.sum(-1, keepdim=True)
+        acc = torch.bmm(weights.bfloat16().float(), values)
+        # Fully masked rows have zero probabilities despite the finite score sentinel.
+        return (acc / denom).masked_fill(probs.amax(-1, keepdim=True) == 0, 0.0)
+
+    @staticmethod
+    def backward(ctx, grad):
+        # Straight-through treatment of the forward rounding. Preserve dP and dV
+        # for the original unrounded softmax, including the shared K/V gradient.
+        probs, values = ctx.saved_tensors
+        with torch.autocast(device_type=grad.device.type, enabled=False):
+            return torch.bmm(grad, values.transpose(1, 2)), torch.bmm(probs.transpose(1, 2), grad), None, None
+
+
+def _latent_attention_block(query, key, latent, excluded, scale, need_stats, loop_indices=None):
+    batch, length, heads, width = query.shape
+    with torch.autocast(device_type=query.device.type, enabled=False):
+        dtype = torch.float64 if query.dtype == torch.float64 else torch.float32
+        scores = torch.bmm(query.reshape(batch, -1, width).to(dtype), key.to(dtype).transpose(1, 2))
+        scores = scores.view(batch, length, heads, -1) * scale
+        blocked = excluded.transpose(1, 2)
+        scores = scores.masked_fill(blocked, -torch.inf)
+        scores = scores.masked_fill(blocked.all(-1, keepdim=True), 0.0)
+        maximum = total = None
+        if need_stats:
+            maximum = scores.amax(-1, keepdim=True)
+            numerators = (scores - maximum).exp()
+            total = numerators.sum(-1, keepdim=True)
+            probs = numerators / total
+            maximum = maximum.transpose(2, 3).contiguous()
+            total = total.transpose(2, 3).contiguous()
+        else:
+            probs = scores.softmax(-1)
+        probs = probs.masked_fill(blocked, 0.0)
+        if loop_indices is not None and query.dtype == torch.bfloat16:
+            context = _LoopPV.apply(probs.flatten(1, 2), latent.float(), scores.detach(), loop_indices)
+        else:
+            context = torch.bmm(probs.flatten(1, 2), latent.to(dtype))
+    return context.view(batch, length, heads, -1).to(query.dtype), maximum, total
+
+
+def _absorbed_selected_attention(query, query_rope, latent, key_rope, excluded, scale, need_stats, loop_indices=None):
+    """Attend in latent space with FP32 scores and a single softmax across both banks."""
+    query = torch.cat((query, query_rope), -1)
+    key = torch.cat((latent, key_rope), -1)
+    batch, length, heads, _ = query.shape
+    # Bound one FP32 score tile to 64 MiB. Recompute large tiles during backward.
+    rows = max(1, (1 << 24) // (batch * heads * key.size(1)))
+    if length <= rows:
+        return _latent_attention_block(query, key, latent, excluded, scale, need_stats, loop_indices)
+    outputs = []
+    for start in range(0, length, rows):
+        block = slice(start, start + rows)
+        args = (query[:, block], key, latent, excluded[:, :, block], scale, need_stats,
+                None if loop_indices is None else loop_indices[:, block])
+        if torch.is_grad_enabled():
+            outputs.append(checkpoint(_latent_attention_block, *args, use_reentrant=False, preserve_rng_state=False))
+        else:
+            outputs.append(_latent_attention_block(*args))
+    return tuple(torch.cat(parts, 1) if parts[0] is not None else None for parts in zip(*outputs))
+
+
 def _eager_selected_attention(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -160,13 +240,27 @@ def _eager_selected_attention(
 class Glm54FusedRMSNorm(hf.GlmLoopRMSNorm):
     """Dispatch RMSNorm through the semantic fused kernel on accelerator devices."""
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if hidden_states.device.type == "cpu":
-            return super().forward(hidden_states)
+    def forward(
+        self,
+        hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        *,
+        return_residual: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Normalize a tensor or fuse a pending (update, residual) pair before BF16 rounding."""
         weight = self.weight
         if isinstance(weight, DTensor):
             weight = weight.to_local()
-        return rms_norm(hidden_states, weight, self.variance_epsilon)
+        if isinstance(hidden_states, tuple):
+            update, residual = hidden_states
+            flat = residual.reshape(-1, residual.size(-1)).contiguous()
+            normalized, summed = add_rms_norm(flat, update.reshape_as(flat).contiguous(), weight, self.variance_epsilon)
+            normalized = normalized.view_as(residual)
+            return (normalized, summed.view_as(residual)) if return_residual else normalized
+        if hidden_states.device.type == "cpu":
+            normalized = super().forward(hidden_states)
+        else:
+            normalized = rms_norm(hidden_states, weight, self.variance_epsilon)
+        return (normalized, hidden_states) if return_residual else normalized
 
 
 def swap_fused_rms_norm(root: nn.Module) -> int:
@@ -473,11 +567,16 @@ class Glm54Experts(hf.GlmLoopExperts):
         return out.view(orig_shape)
 
 
+from contextvars import ContextVar
+_glm54_slot = ContextVar("glm54_execution_slot", default=None)
+
+
 class Glm54MoE(hf.GlmLoopMoE):
     """Assemble the grouped expert and optional fused shared expert subclasses."""
 
     def __init__(self, config: GlmLoopTextConfig) -> None:
         super().__init__(config)
+        self.replay_extra_slots = (config.loop_cycles - 1) * config.loop_layers
         self.experts = Glm54Experts(config)
         self.shared_experts = Glm54MLP(
             config=config, intermediate_size=config.moe_intermediate_size * config.n_shared_experts
@@ -497,10 +596,29 @@ class Glm54MoE(hf.GlmLoopMoE):
             topk_indices = (
                 (scores + self.gate.e_score_correction_bias).topk(self.gate.top_k, dim=-1, sorted=False).indices
             )
-            topk_weights = scores.gather(1, topk_indices)
-            topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-20)
-            return router_logits, (topk_weights * self.gate.routed_scaling_factor).float(), topk_indices
-        return self.gate(hidden_states)
+        else:
+            router_logits, scaled_weights, topk_indices = self.gate(hidden_states)
+            scores = None
+
+        from fsdp_turbo.rl_accelerate.router_replay.router_replay import resolve_router_replay
+
+        selected = resolve_router_replay(topk_indices, execution_slot=_glm54_slot.get())
+        if hidden_states.dtype != torch.bfloat16 and selected is topk_indices:
+            return router_logits, scaled_weights, selected
+        if scores is None:
+            scores = router_logits.float().sigmoid()
+        weights = self._expert_weights(scores, selected, hidden_states.dtype)
+        return router_logits, weights, selected
+
+    def _expert_weights(self, scores: torch.Tensor, selected: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        weights = scores.gather(1, selected.long())
+        weights = weights / (weights.sum(-1, keepdim=True) + 1e-20)
+        if dtype == torch.bfloat16:
+            # SGLang rounds normalized probabilities before combining the experts.
+            weights = weights.bfloat16().float()
+        else:
+            weights = weights * self.gate.routed_scaling_factor
+        return weights
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         residuals = hidden_states
@@ -532,13 +650,31 @@ class Glm54MoE(hf.GlmLoopMoE):
             ).view(*orig_shape)
             if shared_output is None:
                 _finish_shared()
-            return routed + shared_output
-        routed = self.experts(flat, topk_indices, topk_weights).view(*orig_shape)
-        return routed + self.shared_experts(residuals)
+        else:
+            routed = self.experts(flat, topk_indices, topk_weights).view(*orig_shape)
+            shared_output = self.shared_experts(residuals)
+        if hidden_states.dtype == torch.bfloat16:
+            routed = routed * self.gate.routed_scaling_factor
+        return routed + shared_output
 
 
 class Glm54Indexer(hf.GlmLoopIndexer):
     """Retain differentiable Indexer inputs while detaching token selection."""
+
+    def _project_weights(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if (
+            hidden_states.dtype == torch.bfloat16
+            and not isinstance(self.weights_proj.weight, DTensor)
+            and self.weights_proj.weight.dtype == torch.float32
+            and self.weights_proj.bias is None
+        ):
+            weights = bf16_fp32_linear(
+                hidden_states.reshape(-1, hidden_states.shape[-1]), self.weights_proj.weight
+            ).view(*hidden_states.shape[:-1], -1)
+        else:
+            weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype))
+        # Match the BF16 projection output before FP32 head and attention scaling.
+        return weights.bfloat16().float() if hidden_states.dtype == torch.bfloat16 else weights
 
     def build_index_tensors(
         self,
@@ -587,23 +723,37 @@ class Glm54Indexer(hf.GlmLoopIndexer):
                 )
             query_index = hadamard_fn(torch.cat((query_rope, query_nope), -1))
             key_index = hadamard_fn(torch.cat((key_rope, key_nope), -1).squeeze(2)).unsqueeze(2)
-        if (
-            hidden_states.dtype == torch.bfloat16
-            and not isinstance(self.weights_proj.weight, DTensor)
-            and self.weights_proj.weight.dtype == torch.float32
-            and self.weights_proj.bias is None
-        ):
-            weights = bf16_fp32_linear(
-                hidden_states.reshape(-1, hidden_states.shape[-1]), self.weights_proj.weight
-            ).view(batch, sequence, -1)
-        else:
-            weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype))
+        weights = self._project_weights(hidden_states)
         weights = weights * self.n_heads**-0.5 * self.softmax_scale
         return query_index, key_index, weights
 
 
+class _TP4Output(torch.autograd.Function):
+    """Keep split rounding in forward and use dense GEMMs for the linear VJP."""
+
+    @staticmethod
+    def forward(ctx, x, weight):
+        ctx.save_for_backward(x, weight)
+        # Use strided views so the four projections share one batched GEMM.
+        width = x.shape[-1] // 4
+        xs = x.reshape(-1, 4, width).transpose(0, 1)
+        ws = weight.reshape(weight.shape[0], 4, width).permute(1, 2, 0)
+        a, b, c, d = torch.bmm(xs, ws).unbind(0)
+        return ((a + c) + (b + d)).reshape(*x.shape[:-1], weight.shape[0])
+
+    @staticmethod
+    def backward(ctx, grad):
+        x, weight = ctx.saved_tensors
+        # Every summand gets the same upstream gradient. Concatenate all four column blocks implicitly.
+        dx = grad @ weight if ctx.needs_input_grad[0] else None
+        dw = None
+        if ctx.needs_input_grad[1]:
+            dw = grad.reshape(-1, grad.shape[-1]).T @ x.reshape(-1, x.shape[-1])
+        return dx, dw
+
+
 class Glm54Attention(hf.GlmLoopAttention):
-    """Expanded selected-support attention over the current cycle, prefixed by the cycle-0 KV bank when looping.
+    """Absorbed selected-support attention over the current cycle, prefixed by the cycle-0 KV bank when looping.
 
     The indexer forward stays under ``no_grad`` for token selection; a differentiable KL term against the
     attention statistics trains the indexer parameters only when ``indexer_loss_coeff`` is positive.
@@ -620,7 +770,49 @@ class Glm54Attention(hf.GlmLoopAttention):
         self.indexer_loss = None
         self.cp_runtime = None
         self.window_size = int(getattr(config, "loop_swa_window", 128))
+        self.align_mla = getattr(config, "align_mla", True)
+        # Diagnostic only: CCE rounding improves rollout parity at a cost to FP64 accuracy and throughput.
+        self.align_loop_pv = getattr(config, "align_loop_pv", False)
+        self.align_qkv_a = getattr(config, "align_qkv_a", True)
+        tp = getattr(config, "rollout_tp_size", 4)
+        dp = getattr(config, "rollout_attn_dp_size", 1)
+        cp = getattr(config, "rollout_attn_cp_size", 1)
+        self.align_o_proj = getattr(config, "enable_rollout_o_proj_alignment", True) and tp == 4 * dp * cp
         self.compress_ratio = 1
+
+    def _project_qkv_a(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Match the merged rollout GEMM without changing parameter or checkpoint names."""
+        q, kv = self.q_a_proj, self.kv_a_proj_with_mqa
+        if (
+            not self.align_qkv_a
+            or x.dtype != torch.bfloat16
+            or type(q) is not nn.Linear
+            or type(kv) is not nn.Linear
+            or q.weight.dtype != x.dtype
+            or kv.weight.dtype != x.dtype
+            or isinstance(q.weight, DTensor)
+            or isinstance(kv.weight, DTensor)
+            or q.bias is not None
+            or kv.bias is not None
+        ):
+            return q(x), kv(x)
+        merged = F.linear(x, torch.cat((q.weight, kv.weight), dim=0))
+        return merged.split((q.out_features, kv.out_features), dim=-1)
+
+    def _project_output(self, x: torch.Tensor) -> torch.Tensor:
+        """Emulate the four attention ranks and their pairwise BF16 reduction."""
+        proj = self.o_proj
+        if (
+            not self.align_o_proj
+            or x.dtype != torch.bfloat16
+            or type(proj) is not nn.Linear
+            or proj.weight.dtype != x.dtype
+            or isinstance(proj.weight, DTensor)
+            or proj.bias is not None
+            or proj.in_features % 4
+        ):
+            return proj(x)
+        return _TP4Output.apply(x, proj.weight)
 
     def _project_kv(self, latent: torch.Tensor, key_rope: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Expand BSND latents ``[B, (1,) S, R]`` into per-head key ``[B,S,H,nope+rope]`` and value ``[B,S,H,v]``."""
@@ -658,9 +850,10 @@ class Glm54Attention(hf.GlmLoopAttention):
             )
         batch, sequence = hidden_states.shape[:-1]
         cos, sin = position_embeddings
-        query_residual = self.q_a_layernorm(self.q_a_proj(hidden_states))
+        query_a, kv_a = self._project_qkv_a(hidden_states)
+        query_residual = self.q_a_layernorm(query_a)
         query_bsnd = self.q_b_proj(query_residual).view(batch, sequence, -1, self.qk_head_dim)
-        latent, key_rope_raw = self.kv_a_proj_with_mqa(hidden_states).split(
+        latent, key_rope_raw = kv_a.split(
             [self.kv_lora_rank, self.qk_rope_head_dim], -1
         )
         latent = self.kv_a_layernorm(latent)
@@ -742,7 +935,7 @@ class Glm54Attention(hf.GlmLoopAttention):
             and prev_topk_indices.shape[-1] <= 2048
         )
         absorbed_query_nope = None
-        if use_catlass_sfa or use_catlass_smla:
+        if self.align_mla or use_catlass_sfa or use_catlass_smla:
             projection_weight = self.kv_b_proj.weight
             if isinstance(projection_weight, DTensor):
                 projection_weight = projection_weight.to_local()
@@ -755,51 +948,57 @@ class Glm54Attention(hf.GlmLoopAttention):
             qr_contig = _contig(query_rope_bsnd)
             kr_contig = _contig(key_rope_bsnd)
             lat_4d = _contig(latent.unsqueeze(2))
-            if use_catlass_sfa:
-                sfa_out, maximum, total = absorbed_sparse_flash_attention(
-                    absorbed_query_nope,
-                    lat_4d,
-                    qr_contig,
-                    kr_contig,
-                    _contig(indices.unsqueeze(2)),
-                    self.scaling,
-                )
-                output = einsum("bsgd,grd->bsgr", sfa_out, w_uv)
-            else:
-                prefix_latent, prefix_key_rope = loop_prefix_key_values
-                smla_out = dual_bank_sparse_flash_mla(
-                    absorbed_query_nope,
-                    lat_4d,
-                    _contig(prefix_latent.transpose(1, 2)),
-                    _contig(prev_topk_indices.unsqueeze(2).to(torch.int32)),
-                    qr_contig,
-                    kr_contig,
-                    _contig(prefix_key_rope.transpose(1, 2)),
-                    self.scaling,
-                    cmp_ratio=1,
-                )
-                output = einsum("bsgd,grd->bsgr", smla_out, w_uv)
-                maximum = total = None
-        else:
-            key, values = self._project_kv(latent, key_rope)
-            blocked = None if attention_mask is None else attention_mask != 0
-            if loop_prefix_key_values is None:
-                excluded = _selected_support_mask(indices, sequence)
-                if blocked is not None:
-                    excluded = excluded | blocked
-            else:
-                if loop_window_mask is None:
-                    raise ValueError("Looped cycles require the sliding-window mask over the cycle-0 KV bank.")
-                prefix_key, prefix_values = self._project_kv(*loop_prefix_key_values)
-                key = torch.cat((prefix_key, key), 1)
-                values = torch.cat((prefix_values, values), 1)
-                current = _selected_support_mask(prev_topk_indices, sequence)
-                if blocked is not None:
-                    current = current | blocked
-                excluded = torch.cat((current, loop_window_mask != 0), -1)
-            output, maximum, total = _eager_selected_attention(
-                query_bsnd, key, values, excluded, self.scaling, need_stats=(train_indexer and runs_indexer)
+        if use_catlass_sfa:
+            sfa_out, maximum, total = absorbed_sparse_flash_attention(
+                absorbed_query_nope,
+                lat_4d,
+                qr_contig,
+                kr_contig,
+                _contig(indices.unsqueeze(2)),
+                self.scaling,
             )
+            output = einsum("bsgd,grd->bsgr", sfa_out, w_uv)
+        elif use_catlass_smla:
+            prefix_latent, prefix_key_rope = loop_prefix_key_values
+            smla_out = dual_bank_sparse_flash_mla(
+                absorbed_query_nope,
+                lat_4d,
+                _contig(prefix_latent.transpose(1, 2)),
+                _contig(prev_topk_indices.unsqueeze(2).to(torch.int32)),
+                qr_contig,
+                kr_contig,
+                _contig(prefix_key_rope.transpose(1, 2)),
+                self.scaling,
+                cmp_ratio=1,
+            )
+            output = einsum("bsgd,grd->bsgr", smla_out, w_uv)
+            maximum = total = None
+        else:
+            excluded = _selected_support_mask(indices, sequence)
+            if attention_mask is not None:
+                excluded = excluded | (attention_mask != 0)
+            if loop_prefix_key_values is not None:
+                if loop_window_mask is None:
+                    raise ValueError("Looped cycles require the sliding-window mask over the current KV bank.")
+                prefix_latent, prefix_rope = loop_prefix_key_values
+                latent_bank = torch.cat((prefix_latent.squeeze(1), latent), 1)
+                rope_bank = torch.cat((prefix_rope, key_rope), 2)
+                excluded = torch.cat((excluded, loop_window_mask != 0), -1)
+            else:
+                latent_bank, rope_bank = latent, key_rope
+            need_stats = train_indexer and runs_indexer
+            if self.align_mla:
+                context, maximum, total = _absorbed_selected_attention(
+                    absorbed_query_nope, query_rope_bsnd, latent_bank, rope_bank.squeeze(1),
+                    excluded, self.scaling, need_stats,
+                    loop_indices=indices if self.align_loop_pv and loop_prefix_key_values is not None else None,
+                )
+                output = einsum("bsgd,grd->bsgr", context, w_uv)
+            else:
+                key, values = self._project_kv(latent_bank.unsqueeze(1), rope_bank)
+                output, maximum, total = _eager_selected_attention(
+                    torch.cat((query_nope, query_rope_bsnd), -1), key, values, excluded, self.scaling, need_stats
+                )
         if train_indexer and runs_indexer:
             with torch.no_grad():
                 if absorbed_query_nope is not None:
@@ -837,7 +1036,7 @@ class Glm54Attention(hf.GlmLoopAttention):
             )
             self.indexer_loss = loss.detach()
             output = attach_indexer_loss(output, loss, self.indexer_backward_scale)
-        attn_output = self.o_proj(output.reshape(batch, sequence, -1).contiguous())
+        attn_output = self._project_output(output.reshape(batch, sequence, -1).contiguous())
         return attn_output, None, indices, key_values
 
     def _forward_tnd(
@@ -852,9 +1051,10 @@ class Glm54Attention(hf.GlmLoopAttention):
         if batch != 1:
             raise ValueError(f"Glm54Attention TND forward requires batch size 1, got {batch}.")
         cos, sin = position_embeddings
-        query_residual = self.q_a_layernorm(self.q_a_proj(hidden_states))
+        query_a, kv_a = self._project_qkv_a(hidden_states)
+        query_residual = self.q_a_layernorm(query_a)
         query_bsnd = self.q_b_proj(query_residual).view(1, sequence, -1, self.qk_head_dim)
-        latent, key_rope_raw = self.kv_a_proj_with_mqa(hidden_states).split(
+        latent, key_rope_raw = kv_a.split(
             [self.kv_lora_rank, self.qk_rope_head_dim], -1
         )
         latent = self.kv_a_layernorm(latent)
@@ -1036,15 +1236,59 @@ class Glm54Attention(hf.GlmLoopAttention):
                 else torch.einsum("bshr,hvr->bshv", smla_out_bsnd, w_uv)
             )
 
-        attn_output = self.o_proj(output.reshape(1, sequence, -1).contiguous())
+        attn_output = self._project_output(output.reshape(1, sequence, -1).contiguous())
         return attn_output, None, indices, key_values
 
 
 class Glm54DecoderLayer(hf.GlmLoopDecoderLayer):
-    """Assemble optimized attention, dense MLP and experts without replacing the parent forward."""
+    """Pass the actual execution slot to MoE, including during checkpoint recomputation."""
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
+        cache: object | None = None,
+        use_cache: bool = False,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+        prev_topk_indices: torch.Tensor | None = None,
+        *,
+        _defer_mlp_add: bool = False,
+        **kwargs: object,
+    ) -> tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor], torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        """Carry unrounded addends within a region and materialize the residual before loop gates."""
+        token = _glm54_slot.set(kwargs.get("loop_cache_idx"))
+        try:
+            if not self.use_fused_add_norm:
+                return super().forward(
+                    hidden_states, attention_mask, position_ids, cache, use_cache,
+                    position_embeddings, prev_topk_indices, **kwargs,
+                )
+            normalized, residual = self.input_layernorm(hidden_states, return_residual=True)
+            update, _, indices, key_values = self.self_attn(
+                normalized,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                position_embeddings=position_embeddings,
+                prev_topk_indices=prev_topk_indices,
+                **kwargs,
+            )
+            normalized, residual = self.post_attention_layernorm((update, residual), return_residual=True)
+            update = self.mlp(normalized)
+            if _defer_mlp_add and not self.ends_region:
+                return (update, residual), indices, key_values
+            return residual + update, indices, key_values
+        finally:
+            _glm54_slot.reset(token)
 
     def __init__(self, config: GlmLoopTextConfig, layer_idx: int, indexer_backward_scale: float = 1.0) -> None:
         super().__init__(config, layer_idx)
+        self.use_fused_add_norm = getattr(config, "use_fused_add_norm", True)
+        prelude = config.loop_prelude_layers
+        self.ends_region = layer_idx + 1 in (prelude, prelude + config.loop_layers)
+        self.input_layernorm = Glm54FusedRMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.post_attention_layernorm = Glm54FusedRMSNorm(config.hidden_size, config.rms_norm_eps)
         self.self_attn = Glm54Attention(config, layer_idx, indexer_backward_scale)
         if config.mlp_layer_types[layer_idx] == "sparse":
             self.mlp = Glm54MoE(config)
@@ -1084,7 +1328,7 @@ class Glm54TextModel(hf.GlmLoopTextModel):
             Glm54DecoderLayer(config, layer_idx, indexer_backward_scale)
             for layer_idx in range(config.num_hidden_layers)
         )
-        self.norm = hf.GlmLoopRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.norm = Glm54FusedRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.rotary_emb = hf.GlmLoopRotaryEmbedding(config=config)
         self.gradient_checkpointing = False
         self.effective_num_hidden_layers = config.effective_num_hidden_layers
@@ -1143,6 +1387,9 @@ class Glm54TextModel(hf.GlmLoopTextModel):
                     if can_skip_4d_mask:
                         dummy = torch.empty((0,), dtype=torch.bfloat16, device=dev)
                         attention_mask = {"indexed_attention": dummy, "sliding_attention": dummy}
+        # HF hidden-state collectors and reentrant checkpointing require tensor boundaries.
+        collect = kwargs.get("output_hidden_states", getattr(self.config, "output_hidden_states", False))
+        kwargs["_defer_mlp_add"] = not collect and not (self.training and self.gradient_checkpointing)
         return super().forward(
             input_ids=input_ids,
             attention_mask=attention_mask,

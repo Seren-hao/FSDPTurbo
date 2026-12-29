@@ -74,6 +74,7 @@ from fsdp_turbo.ops import (
     transpose_batch_matmul,
     nz_linear,
     add_rms_norm,
+    add_rms_norm_backward,
     moe_topk_softmax,
 )
 from fsdp_turbo.utils.device import get_accelerator_name
@@ -155,5 +156,6 @@ __all__ = [
     'transpose_batch_matmul',
     'nz_linear',
     'add_rms_norm',
+    'add_rms_norm_backward',
     'moe_topk_softmax',
 ]

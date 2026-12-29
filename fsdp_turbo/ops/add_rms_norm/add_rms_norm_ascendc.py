@@ -14,6 +14,7 @@
 
 import torch
 
+from fsdp_turbo.ops.add_rms_norm_backward import add_rms_norm_backward
 from fsdp_turbo.ops.registry import register_op
 
 
@@ -30,17 +31,10 @@ class _AddRMSNorm(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output, grad_sum):
         x, residual, weight, rstd = ctx.saved_tensors
-        grad = grad_sum
-        grad_weight = None
-        if grad_output is not None:
-            # The kernel normalizes the FP32 sum before rounding the residual output.
-            norm = (x.float() + residual.float()) * rstd
-            weighted = grad_output.float() * weight.float()
-            grad = (weighted - norm * (weighted * norm).mean(-1, keepdim=True)) * rstd
-            if grad_sum is not None:
-                grad = grad + grad_sum.float()
-            grad_weight = (grad_output.float() * norm).sum_to_size(weight.shape).to(weight.dtype)
-        return grad.to(x.dtype), grad.to(residual.dtype), grad_weight, None
+        if grad_output is None:
+            return grad_sum, grad_sum, None, None
+        grad, grad_weight = add_rms_norm_backward(x, residual, weight, rstd, grad_output, grad_sum)
+        return grad, grad.to(residual.dtype), grad_weight, None
 
 
 @register_op("add_rms_norm", "ascendc", devices=("npu",))

@@ -64,6 +64,10 @@ def router_replay_modules(
         raise RuntimeError("Rollout Routing Replay is already installed on this model.")
 
     targets_and_mods, total_decoder_layers = _resolve_router_targets(model, plan.apply_modules, plan.num_experts)
+    extra_slots = {getattr(mod, "replay_extra_slots", 0) for _, mod in targets_and_mods}
+    if len(extra_slots) != 1:
+        raise ValueError("Mixed loop layouts in router replay targets")
+    total_decoder_layers += extra_slots.pop()
     owned_ids = _collect_owned_module_ids(model, [t.fqn for t, _ in targets_and_mods])
     controller = RouterReplayController(
         [t for t, _ in targets_and_mods],
@@ -102,6 +106,7 @@ def resolve_router_replay(
     native_indices: torch.Tensor,
     layer_idx: Optional[int] = None,
     *,
+    execution_slot: Optional[int] = None,
     controller: Optional["RouterReplayController"] = None,
 ) -> torch.Tensor:
     """Replace native top-k expert indices with active rollout routes."""
@@ -112,6 +117,11 @@ def resolve_router_replay(
         target = _ACTIVE_TARGET.get()
         if target is None:
             raise ValueError("layer_idx is required when calling resolve_router_replay() outside a wrapped router.")
+        if execution_slot is not None:
+            from dataclasses import replace
+            if not controller._current_snapshot().use_absolute_layer_idx:
+                raise ValueError("Loop replay requires absolute execution slots")
+            target = replace(target, layer_idx=execution_slot)
         return controller.resolve_experts(native_indices, target)
     return controller.resolve_by_layer_index(native_indices, layer_idx)
 
@@ -266,7 +276,25 @@ class RouterReplayController:
         if replayed.dtype != native_indices.dtype:
             replayed = replayed.to(dtype=native_indices.dtype)
         self._resolve_count += 1
-        return torch.where(fallback_mask, native_indices, replayed)
+        selected = torch.where(fallback_mask, native_indices, replayed)
+        import os
+        if os.getenv("GLM54_R3_AUDIT") == "1":
+            with torch.no_grad():
+                valid = ~fallback_mask.squeeze(-1)
+                different = (native_indices.sort(-1).values != replayed.sort(-1).values).any(-1)
+                mismatch = (selected != replayed).any(-1)
+                if not hasattr(self, "_glm_audit"):
+                    self._glm_audit = []
+                self._glm_audit.append((slot_idx, torch.stack([valid.sum(), (~valid).sum(),
+                    (valid & different).sum(), (valid & mismatch).sum(), (replayed >= self.num_experts).any(-1).sum()])))
+                if len(self._glm_audit) == self.total_decoder_layers - 3:
+                    slots, counts = zip(*self._glm_audit)
+                    valid_n, fallback, changed, errors, oob = torch.stack(counts).sum(0).tolist()
+                    print(f"R3_VERIFY slots={len(set(slots))} first={slots[0]} last={slots[-1]} valid={valid_n} fallback={fallback} changed={changed} errors={errors} oob={oob}", flush=True)
+                    self._glm_audit.clear()
+                    if errors or oob or not valid_n or set(slots) != set(range(3,self.total_decoder_layers)):
+                        raise ValueError("GLM54 replay verification failed")
+        return selected
 
     def resolve_by_layer_index(self, native_indices: torch.Tensor, layer_idx: int) -> torch.Tensor:
         """Resolve replay indices by registered decoder ``layer_idx``."""
